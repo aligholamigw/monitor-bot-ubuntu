@@ -8,9 +8,9 @@ return [
     'source_name' => 'sub.zarvanta.com',
     'monitor_socks_proxy' => '', // Optional: socks5h://host:port, or credentials in this private file only.
     'domains' => ['ip1.arvesta.ir', 'ip2.arvesta.ir'],
-    'workers' => ['mci-thr', 'mkh-thr'],
+    'workers' => ['mci-thr', 'mkh-thr', 'rightel'],
     'failure_threshold' => 3,       // /threshold 2 or /threshold 3
-    'operator_policy' => 'any',     // any: either operator; all: both operators
+    'operator_policy' => 'any',     // any: one primary network, all: every responding primary network
     'red_statuses' => ['down', 'blocked'],
     'max_sample_age' => 300,
     'max_sample_gap' => 360,
@@ -20,7 +20,7 @@ return [
     'alert_repeat_seconds' => 21600,
     'require_live_preflight' => true,
     'live_template' => 'vless://CHANGE_ME@ip1.arvesta.ir:2053?security=tls&type=xhttp&sni=YOUR_SNI&host=YOUR_HOST&path=%2F',
-    'live_workers' => ['mtn-mashhad', 'mci-thr', 'mkh-thr', 'mtn-asiatech'],
+    'live_workers' => ['mtn-mashhad', 'mci-thr', 'mkh-thr', 'mtn-asiatech', 'rightel'],
     'live_checks' => ['upload', 'download', 'jitter'],
     'live_interval_seconds' => 10,
     'live_hourly_limit' => 60,

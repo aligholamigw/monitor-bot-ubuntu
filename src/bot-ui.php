@@ -6,7 +6,7 @@ trait BotUi
     private function keyboard(array $rows): array
     {
         return ['inline_keyboard' => array_map(
-            fn($row) => array_map(fn($button) => ['text' => $button[0], 'callback_data' => $button[1]], $row),
+            fn($row) => array_map(fn($button) => ['text' => $button[0], 'callback_data' => $button[1]] + (isset($button[2]) ? ['style' => $button[2]] : []), $row),
             $rows
         )];
     }
@@ -30,12 +30,14 @@ trait BotUi
         $this->api->telegram('sendMessage', $data);
     }
 
-    private function screen(string $text, array $rows, array $previous = []): void
+    private function screen(string $text, array $rows, array $previous = [], bool $html = false): void
     {
         $markup = $this->keyboard($rows);
-        if (($previous['text'] ?? null) === $text && ($previous['reply_markup'] ?? null) === $markup) { return; }
+        $visible = $html ? html_entity_decode(strip_tags($text), ENT_QUOTES, 'UTF-8') : $text;
+        if (($previous['text'] ?? null) === $visible && ($previous['reply_markup'] ?? null) === $markup) { return; }
         if (count($this->state['outbox']) >= 150) { array_shift($this->state['outbox']); }
         $data = ['text' => $text, 'reply_markup' => $markup];
+        if ($html) { $data['parse_mode'] = 'HTML'; }
         if (!empty($previous['message_id'])) { $data['message_id'] = (int)$previous['message_id']; }
         array_unshift($this->state['outbox'], $data);
     }
@@ -107,7 +109,7 @@ trait BotUi
     {
         $prompts = [
             'input-scan' => ['scan', "یک IPv4 یا رنج بفرستید.\nنمونهٔ رنج: 104.16.0.0/24\nنمونهٔ بازه: 104.16.0.10-104.16.0.20"],
-            'input-add' => ['pool', 'آدرس‌های IPv4 عمومی را با فاصله یا سطر جدید بفرستید.'],
+            'input-add' => ['manual', "🧾 افزودن فهرست دستی\n\nتا ۱۰۰ نشانی IPv4 عمومی را با فاصله، ویرگول یا خط جدید بفرستید.\nبعد از ثبت، دکمهٔ «شروع تست» را بزنید."],
             'input-proxy' => ['connection', "آدرس SOCKS5 مورد اعتماد را با پورت بفرستید.\nقالب: socks5h://proxy.example.com:1080\nبرای پروکسی دارای رمز، از فایل خصوصی config.php استفاده کنید."],
         ];
         unset($this->state['ui']['input']);
@@ -116,6 +118,15 @@ trait BotUi
             return;
         }
         unset($this->state['ui']['pool_confirmation']);
+        if (preg_match('/^check-now:([01])$/D', $action, $match)) {
+            $this->showMenu('status', $message, $this->requestCheck($this->config['domains'][(int)$match[1]]));
+            return;
+        }
+        if (in_array($action, ['manual-start', 'manual-pause'], true)) {
+            $this->state['manual']['paused'] = $action === 'manual-pause' || !$this->manualIPs();
+            $this->showMenu('manual', $message);
+            return;
+        }
         if (isset($prompts[$action])) {
             [$back, $text] = $prompts[$action];
             $this->state['ui']['input'] = ['action' => $action, 'back' => $back, 'expires' => time() + 600];
@@ -185,7 +196,7 @@ trait BotUi
             $this->chooseProxy($proxy, $proxy, []);
             return;
         }
-        $parts = preg_split('/[\s,،]+/u', $text, -1, PREG_SPLIT_NO_EMPTY);
+        $parts = preg_split('/[\s,،;؛]+/u', $text, -1, PREG_SPLIT_NO_EMPTY);
         unset($this->state['ui']['input']);
         if ($input['action'] === 'input-add') {
             $this->addPoolIPs($parts);
@@ -201,11 +212,28 @@ trait BotUi
         $rows = [$home];
         switch ($page) {
             case 'status':
-                $text = "📊 وضعیت دامنه‌ها\n🟢 وصل   🔴 قطع   ⚪ کند یا بدون تست تازه\n\n" . $this->executeCommand('/status', []);
+                $text = $this->domainStatus();
+                $rows = [];
+                foreach ($this->config['domains'] as $index => $domain) {
+                    $rows[] = [['🔄 الان تعویض کن · ' . $domain, 'check-now:' . $index, 'primary']];
+                }
+                $rows[] = [['⚙️ تنظیمات DNS', 'dns'], ['🏠 خانه', 'home']];
                 array_unshift($rows, [['🔄 تازه‌سازی', 'status'], ['🔌 اتصال API', 'connection']]);
                 break;
             case 'scan':
-                $text = "🔎 اسکن IP\n\n" . $this->scanStatus();
+                $text = "🔎 تحلیل اسکن رنج‌ها\n\n" . $this->scanStatus();
+                $text .= "\n\n🕓 کل دوره‌ها  ·  تست {$this->state['scan']['tested']}  ·  پذیرفته {$this->state['scan']['passed']}";
+                $focus = null;
+                foreach ($this->state['scan']['ranges'] as $r) {
+                    if ($r['next'] <= $r['end']) { $focus = $r; break; }
+                }
+                if ($focus) {
+                    $text .= "\n\n📍 رنج جاری  " . $focus['label'];
+                    if (count($this->state['scan']['ranges']) > 1) { $text .= "\n" . $this->rangeProgress([$focus]); }
+                    $text .= "\nنشانی فعلی  " . long2ip($focus['next']);
+                    array_unshift($rows, [['📊 جزئیات رنج جاری', 'range-view:' . $this->scanRangeId($focus)]]);
+                }
+                array_unshift($rows, [['🧾 تست فهرست دستی', 'manual']]);
                 array_unshift($rows, [['➕ افزودن رنج', 'input-scan'], ['📋 مدیریت رنج‌ها', 'scan-ranges']], [
                     $this->state['scan']['paused'] ? ['▶️ ادامهٔ اسکن', 'scan-resume'] : ['⏸ توقف اسکن', 'scan-stop'],
                     ['🔄 تازه‌سازی', 'scan'],
@@ -218,13 +246,19 @@ trait BotUi
                 $rows = [];
                 foreach ($ranges as $range) {
                     $badge = $this->scanRangeRunning($range) ? '🔎' : ($range['next'] > $range['end'] ? '✓' : ($this->state['scan']['paused'] ? '⏸' : '⏳'));
-                    $rows[] = [[$badge . ' ' . $range['label'], 'range-view:' . $this->scanRangeId($range)]];
+                    $rows[] = [[$badge . ' ' . floor(100 * ($range['next'] - $range['start']) / ($range['end'] - $range['start'] + 1)) . '% · ' . $range['label'], 'range-view:' . $this->scanRangeId($range)]];
                 }
                 $rows[] = [['➕ افزودن رنج', 'input-scan'], ['↩️ اسکن', 'scan']];
                 break;
+            case 'manual':
+                $rows = [];
+                $text = $this->manualPanel($rows);
+                break;
             case 'pool':
-                $text = "📦 مخزن IP\n\n" . $this->executeCommand('/pool', []);
-                array_unshift($rows, [['➕ افزودن IP', 'input-add'], ['➖ حذف IP', 'remove']]);
+                $text = "📦 مخزن IP  ·  " . $this->readyCount() . " آماده\n\n" . $this->executeCommand('/pool', []);
+                $text .= "\n\n🧾 در صف دستی " . count($this->manualIPs());
+                array_unshift($rows, [['➕ افزودن فهرست', 'input-add'], ['🧾 صف و شروع تست', 'manual', 'primary']],
+                    [['➖ حذف IP', 'remove'], ['🔄 تازه‌سازی', 'pool']]);
                 break;
             case 'dns':
                 $mode = $this->state['dry_run'] ? '🧪 شبیه‌سازی' : '⚡ واقعی';
@@ -233,7 +267,7 @@ trait BotUi
                 $text = "⚙️ تنظیمات تعویض DNS\n\n{$mode} · تعویض {$running}\n"
                     . "آستانه: {$threshold} تست مستقل قرمزِ متوالی\n\n"
                     . "🧪 شبیه‌سازی: خرابی و IP پیشنهادی را گزارش می‌دهد. رکورد Cloudflare و موجودی مخزن تغییر نمی‌کنند.\n"
-                    . "⚡ واقعی: پس از خرابی تأییدشده، IP جایگزین را روی چهار نود تست می‌کند و با نتیجهٔ سبز DNS را تغییر می‌دهد.\n"
+                    . "⚡ واقعی: پس از خرابی تأییدشده، IP جایگزین را روی شبکه‌های آماده تست می‌کند و با نتیجهٔ سبز DNS را تغییر می‌دهد.\n"
                     . "⏸ توقف تعویض: پایش و اسکن ادامه دارند. برای تعویض دوباره «ادامهٔ تعویض» را بزنید.";
                 array_unshift($rows, [
                     $this->state['dry_run'] ? ['⚡ انتخاب حالت واقعی', 'dns-live'] : ['🧪 انتخاب شبیه‌سازی', 'dns-dry'],
@@ -261,11 +295,11 @@ trait BotUi
                 if ($this->configProxy() !== null) { array_unshift($rows, [['استفاده از پروکسی فایل تنظیمات', 'proxy-config']]); }
                 break;
             case 'help':
-                $text = "راهنمای ربات\n\n۱. در «اتصال API» از داخل هاست مسیر شبکه را آزمایش کنید.\n"
-                    . "۲. در «اسکن IP» رنج را وارد کنید. هر IP روی چهار نود تست می‌شود و نتیجهٔ سبز وارد مخزن می‌شود.\n"
-                    . "۳. در «مخزن IP» می‌توانید فهرست را ببینید یا دستی IP اضافه و حذف کنید.\n"
-                    . "۴. پایش دوره‌ای خرابی را روی MCI و MKH بررسی می‌کند. پس از رسیدن به آستانه، IP جایگزین یک بار دیگر روی چهار نود تست می‌شود. کرون سی‌پنل، پایش و اسکن را اجرا می‌کند.\n"
-                    . "۵. در «تعویض DNS» حالت شبیه‌سازی نتیجه را گزارش می‌کند. حالت واقعی می‌تواند رکورد دامنه را تغییر دهد. توقف اسکن و توقف تعویض مستقل‌اند.";
+                $text = "📖 راهنمای کار\n\n🔎 اسکن رنج\nرنج را ثبت کنید. در مدیریت رنج‌ها درصد، نتیجه‌های همین دور و دکمهٔ شروع مجدد را می‌بینید."
+                    . "\n\n🧾 فهرست دستی\nدر مخزن، فهرست را بفرستید و شروع تست را بزنید. IP با خطای دانلود و آپلود معتبر در گروه ذخیره اولویت دوم دارد."
+                    . "\n\n📡 وضعیت دامنه‌ها\nMCI، MKH و RIGHTEL برای تشخیص قطعی بررسی می‌شوند. تعویض فوری به قرمز تازه و تست نهایی جایگزین نیاز دارد."
+                    . "\n\n🔬 تأیید IP\nهر دو نود MTN و حداقل یک شبکهٔ اصلی باید پاسخ بدهند. از مشهد و رایتل فقط یکی می‌تواند کند باشد. قرمز قابل قبول نیست."
+                    . "\n\n⚙️ تنظیمات DNS\nدر شبیه‌سازی فقط پیشنهاد را می‌بینید. در حالت واقعی ربات پس از تأیید، DNS را به‌روز می‌کند.";
                 array_unshift($rows, [['🔌 اتصال API', 'connection'], ['🔎 اسکن IP', 'scan']], [['⚙️ تعویض DNS', 'dns']]);
                 break;
             default:
@@ -279,13 +313,27 @@ trait BotUi
                         : ($this->scanRemaining() ? 'اسکن فعال است.' : 'صف اسکن خالی است.'))
                     . "\n" . ($this->state['dry_run'] ? 'DNS در حالت شبیه‌سازی است.' : 'DNS در حالت واقعی است.')
                     . ($this->state['paused'] ? ' تعویض متوقف است.' : '');
+                $text .= "\n\n🧾 صف دستی  " . count($this->manualIPs()) . "   ·   🔍 رنج  " . $this->scanRemaining() . ' باقی‌مانده';
                 $rows = [
                     [['📊 وضعیت دامنه‌ها', 'status'], ['🔌 اتصال API', 'connection']],
                     [['🔎 اسکن IP', 'scan'], ['📦 مخزن IP', 'pool']],
                     [['⚙️ تعویض DNS', 'dns'], ['❔ راهنمای کار', 'help']],
                 ];
         }
-        $this->screen($notice === '' ? $text : $notice . "\n\n" . $text, $rows, $message);
+        $lines = explode("\n", self::html($text), 2);
+        $text = '<b>' . $lines[0] . '</b>';
+        if (isset($lines[1])) {
+            $body = preg_replace('/^([█░]+  [0-9.]+%)/mu', '<code>$1</code>', $lines[1]);
+            if ($page === 'pool' || $page === 'manual') {
+                $body = preg_replace('/^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?:\\n(?:[0-9]{1,3}\\.){3}[0-9]{1,3})*$/mu', '<pre>$0</pre>', $body);
+            }
+            if ($page === 'status') {
+                $body = preg_replace('/^🌐 (.+)$/mu', '🌐 <code>$1</code>', $body);
+                $body = preg_replace('/^🌐 [^\\n]+(?:\\n[^\\n]+)*/mu', '<blockquote>$0</blockquote>', $body);
+            }
+            $text .= "\n" . $body;
+        }
+        $this->screen(($notice === '' ? '' : self::html($notice) . "\n\n") . $text, $rows, $message, true);
     }
 
     private function removeRows(array $available, int $page): array
@@ -318,16 +366,16 @@ trait BotUi
             $size = $range['end'] - $range['start'] + 1;
             $visited = max(0, min($size, $range['next'] - $range['start']));
             $next = $visited < $size ? "\nIP بعدی: " . long2ip($range['next']) : "\n🏁 رنج کامل شده است.";
-            $text = $range['label'] . "\n\nپیشرفت این دور: {$visited} از {$size}" . $next;
-            $rows = [];
+            $text = '📊 <b>گزارش این دور</b> · <code>' . self::html($range['label']) . "</code>\n\n"
+                . $this->rangeProgress([$range]) . ($running ? "\n🔬 در حال تست " . long2ip($range['next']) : $next);
+            $rows = [[['🔄 تازه‌سازی', 'range-view:' . $id]]];
             if ($running) {
                 $text .= "\n\nیک تست از همین رنج در حال اجراست. پس از پایان تست می‌توانید رنج را حذف کنید یا از ابتدا شروع کنید.";
-                $rows[] = [['🔄 تازه‌سازی', 'range-view:' . $id]];
             } else {
                 $rows[] = [['🔁 شروع از ابتدا', 'range-restart:' . $id], ['🗑 حذف رنج', 'range-remove:' . $id]];
             }
             $rows[] = $back;
-            $this->screen($text, $rows, $message);
+            $this->screen($text, $rows, $message, true);
             return;
         }
         if ($action === 'restart' || $action === 'remove') {
@@ -342,6 +390,7 @@ trait BotUi
         }
         array_splice($ranges, $index, 1);
         if ($action === 'confirm-restart') {
+            unset($range['stats']);
             $range['next'] = $range['start'];
             array_unshift($ranges, $range);
             $this->state['scan']['paused'] = false;
@@ -377,16 +426,17 @@ trait BotUi
         foreach ($ips as $ip) {
             if ($this->poolIPProtected($ip)) { $protected++; continue; }
             if (isset($this->state['pool'][$ip])) { $duplicates[] = $ip; continue; }
-            $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => time()];
+            $this->queueManualIP($ip);
             $added++;
         }
-        $summary = "{$added} IP جدید اضافه شد." . ($protected ? "\n{$protected} IP در حال استفاده، تست یا رزرو بود." : '');
-        if (!$duplicates) { $this->showMenu('pool', [], $summary); return; }
+        $summary = "{$added} IP وارد صف دستی شد." . ($protected ? "\n{$protected} IP در حال استفاده، تست یا رزرو بود." : '');
+        if (count($parts) > count($ips)) { $summary .= "\nتکرارهای داخل پیام حذف شدند: " . (count($parts) - count($ips)); }
+        if (!$duplicates) { $this->showMenu('manual', [], $summary); return; }
         $token = bin2hex(random_bytes(8));
         $this->state['ui']['pool_confirmation'] = ['token' => $token, 'ips' => $duplicates, 'expires' => time() + 600];
         $list = implode("\n", array_slice($duplicates, 0, 20));
         if (count($duplicates) > 20) { $list .= "\n… و " . (count($duplicates) - 20) . ' مورد دیگر'; }
-        $this->screen($summary . "\n\n" . count($duplicates) . " IP قبلاً ثبت شده‌اند. با تأیید، IPهای قابل‌استفاده دوباره آماده می‌شوند و هر آدرس فقط یک بار در مخزن می‌ماند.\n\n" . $list,
+        $this->screen($summary . "\n\n" . count($duplicates) . " IP قبلاً ثبت شده‌اند. با تأیید، موارد ردشده برای تست مجدد به صف می‌روند. آدرس‌های آماده یا در صف تکرار نمی‌شوند.\n\n" . $list,
             [[['✅ تأیید افزودن دوباره', 'pool-confirm:' . $token]], [['انصراف', 'pool-cancel:' . $token]]]);
     }
 
@@ -398,17 +448,17 @@ trait BotUi
             return;
         }
         unset($this->state['ui']['pool_confirmation']);
-        if (!$confirm) { $this->showMenu('pool', $message, 'افزودن دوباره لغو شد.'); return; }
+        if (!$confirm) { $this->showMenu('manual', $message, 'موارد تکراری به صف اضافه نشدند.'); return; }
         $restored = 0;
         $already = 0;
         foreach ($request['ips'] as $ip) {
             if ($this->poolIPProtected($ip)) { continue; }
-            if (($this->state['pool'][$ip]['status'] ?? '') === 'available') { $already++; continue; }
-            $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => time()];
+            if (in_array($this->state['pool'][$ip]['status'] ?? '', ['available', 'queued'], true)) { $already++; continue; }
+            $this->queueManualIP($ip);
             $restored++;
         }
         $skipped = count($request['ips']) - $restored - $already;
-        $this->showMenu('pool', $message, "✅ {$restored} IP دوباره آماده شد. {$already} IP از قبل آماده بود."
+        $this->showMenu('manual', $message, "✅ {$restored} IP به صف تست رفت. {$already} IP قبلاً آماده یا در صف بود."
             . ($skipped ? " {$skipped} IP به دلیل استفاده یا رزرو قابل بازگردانی نبود." : ''));
     }
 

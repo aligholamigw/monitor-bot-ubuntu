@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/live.php';
 require_once __DIR__ . '/bot-ui.php';
+require_once __DIR__ . '/dashboard.php';
 
 interface Gateway
 {
@@ -170,9 +171,13 @@ final class App
 {
     use LiveOperations;
     use BotUi;
+    use Dashboard;
     public array $state;
     public function __construct(public array $config, private Store $store, private Gateway $api)
     {
+        // Upgrade existing installations without rewriting private configuration.
+        $this->config['workers'] = LiveResult::PRIMARY;
+        $this->config['live_workers'] = array_values(array_unique([...$config['live_workers'], 'rightel']));
         $store->acquire();
         $this->state = $store->read($config);
         $this->initLive();
@@ -266,37 +271,7 @@ final class App
                 if (!in_array($domain, $this->config['domains'], true) || empty($this->state['targets'][$domain]['pending'])) { $reply = 'عملیات معلقی برای این دامنه وجود ندارد.'; break; }
                 $this->state['targets'][$domain]['pending']['attempts'] = 0;
                 $reply = 'در کرون بعدی همان IP رزروشده دوباره بررسی می‌شود.'; break;
-            case '/status':
-                $policy = $this->config['operator_policy'] === 'all' ? 'هر دو نود' : 'یکی از دو نود';
-                $reply = ($this->state['paused'] ? '⏸ تعویض متوقف' : '▶️ تعویض فعال') . ' | ' . ($this->state['dry_run'] ? 'شبیه‌سازی' : 'واقعی') . "\nآستانهٔ خرابی: {$this->state['threshold']} نتیجهٔ قرمز متوالی روی {$policy}";
-                $lastRun = $this->state['last_run']
-                    ? (new DateTimeImmutable('@' . $this->state['last_run']))->setTimezone(new DateTimeZone('Asia/Tehran'))->format('Y-m-d H:i:s') . ' (تهران)'
-                    : 'دریافت موفق ثبت نشده';
-                $reply .= "\nآخرین دریافت موفق: " . $lastRun;
-                foreach ($this->config['domains'] as $domain) {
-                    $this->target($domain); $t = $this->state['targets'][$domain];
-                    $reply .= "\n\n{$domain}: " . ($t['current_ip'] ?? 'نامشخص') . (!empty($t['pending'])
-                        ? ($t['pending']['attempts'] === 0 ? ' [در انتظار تست نهایی/تغییر]' : ' [پاسخ DNS در انتظار تطبیق]') : '');
-                    if (!empty($t['rotation_note'])) { $reply .= "\nℹ️ " . $t['rotation_note']; }
-                    $wait = max(0, ($t['not_before'] ?? 0) - time());
-                    if ($wait > 0) { $reply .= "\n⏳ مهلت DNS: {$wait} ثانیه تا امکان تعویض"; }
-                    foreach ($this->config['workers'] as $worker) {
-                        $s = $t['samples'][$worker] ?? [];
-                        $age = isset($s['ts']) ? max(0, time() - $s['ts']) : null;
-                        $status = $s['status'] ?? '';
-                        $fresh = $age !== null && $age <= $this->config['max_sample_age'];
-                        $red = $fresh && in_array($status, $this->config['red_statuses'], true);
-                        $indicator = match (true) {
-                            $red => '🔴 قطع اتصال',
-                            $fresh && $status === 'ok' => '🟢 وصل',
-                            $fresh && $status === 'weak' => '⚪ کند',
-                            default => '⚪ بدون نتیجهٔ تازه',
-                        };
-                        $reply .= "\n{$indicator} · " . strtoupper($worker)
-                            . ($red ? ' · ' . ($s['count'] ?? 0) . ' قرمز متوالی' : '')
-                            . ($age !== null ? " · {$age} ثانیه قبل" : '');
-                    }
-                } break;
+            case '/status': return $this->domainStatus();
             default: $reply = 'از منوی اصلی یک گزینه را انتخاب کنید.';
         }
         return $reply;
@@ -329,6 +304,7 @@ final class App
         $this->state['pool'][$p['new']]['status'] = 'used';
         $this->state['pool'][$p['new']]['domain'] = $domain;
         $this->state['pool'][$p['old']] = ['status' => 'retired', 'domain' => $domain, 'retired_at' => $now];
+        unset($t['check_now']);
         $t['current_ip'] = $p['new']; $t['changed_at'] = $now;
         $ttl = (int)($record['ttl'] ?? 1); if ($ttl <= 1) { $ttl = 300; }
         $t['not_before'] = $now + max($this->config['cooldown_seconds'], $ttl + $this->config['dns_grace_seconds']);
@@ -352,6 +328,7 @@ final class App
         $ttl = (int)($record['ttl'] ?? 1);
         if ($ttl <= 1) { $ttl = 300; }
         $target['samples'] = [];
+        unset($target['check_now']);
         $target['awaiting_health'] = false;
         // A manual edit gets its DNS cache window, not the cooldown for repeated bot rotations.
         $target['not_before'] = $changed + $ttl + $this->config['dns_grace_seconds'];
@@ -394,6 +371,13 @@ final class App
     public function tick(?int $clock = null): void
     {
         $now = $clock ?? time();
+        foreach ($this->config['domains'] as $domain) {
+            $request = $this->state['targets'][$domain]['check_now'] ?? null;
+            if ($request && ($request['expires'] < $now || $this->state['paused'] || $this->state['dry_run'])) {
+                unset($this->state['targets'][$domain]['check_now']);
+                $this->queue("⏱ درخواست فوری {$domain} پایان یافت.");
+            }
+        }
         // Reconcile pending DNS actions even if monitoring becomes unavailable.
         $dns = [];
         foreach ($this->config['domains'] as $domain) {
@@ -455,8 +439,9 @@ final class App
             if (($t['config_key'] ?? '') !== $key) { $t['samples'] = []; $t['config_key'] = $key; }
             $dnsMatches = isset($dns[$domain]) && (!empty($dns[$domain]['proxied']) || ($c['entry_ip'] ?? '') === $dns[$domain]['content']);
             $sampleAfter = max($this->state['sample_floor'] ?? 0, $t['manual_sample_after'] ?? $t['not_before'] ?? 0);
-            $trigger = []; $healthy = 0;
-            foreach ($this->config['workers'] as $worker) {
+            $trigger = []; $healthy = 0; $responding = 0; $failures = []; $orange = 0;
+            $freshReplies = 0;
+            foreach ($this->config['live_workers'] as $worker) {
                 $sample = $data['latest'][$key][$worker] ?? [];
                 $w = $workers[$worker] ?? [];
                 $ts = (int)($sample['ts'] ?? 0); $status = (string)($sample['status'] ?? 'missing');
@@ -468,10 +453,13 @@ final class App
                     && $ts <= $now + 30 && $now - $ts <= $this->config['max_sample_age'];
                 if (!$valid) {
                     $t['samples'][$worker] = ['ts' => max($ts, (int)($previous['ts'] ?? 0)), 'count' => 0, 'status' => 'stale/offline'];
+                    if (!in_array($worker, LiveResult::PRIMARY, true)) { continue; }
                     $this->alert('stale-' . $domain . '-' . $worker, "⚠️ تست تازه در دسترس نیست: {$domain} / {$worker}. این وضعیت قرمز شمرده نمی‌شود."); continue;
                 }
                 if ($ts < (int)($previous['ts'] ?? 0)) {
-                    $t['samples'][$worker]['count'] = 0; continue;
+                    $t['samples'][$worker]['count'] = 0;
+                    $t['samples'][$worker]['status'] = 'stale/offline';
+                    continue;
                 }
                 if ($ts === (int)($previous['ts'] ?? 0) && $status !== ($previous['status'] ?? '')) {
                     // A corrected result for the same test is not another independent failure.
@@ -487,8 +475,18 @@ final class App
                     $t['samples'][$worker]['count'] = 0;
                 }
                 $s = $t['samples'][$worker] ?? [];
-                if (in_array($s['status'] ?? '', $this->config['red_statuses'], true) && ($s['count'] ?? 0) >= $this->state['threshold']) { $trigger[] = $worker; }
-                if (($s['status'] ?? '') === 'ok' && $ts > ($t['not_before'] ?? 0)) { $healthy++; }
+                $acceptedWeak = $status === 'weak' && in_array($worker, LiveResult::SOFT, true) && ++$orange <= 1;
+                if (!in_array($worker, LiveResult::PRIMARY, true) || $ts <= $sampleAfter) { continue; }
+                $red = in_array($status, $this->config['red_statuses'], true);
+                if ($red || in_array($status, ['ok', 'weak'], true)) {
+                    $responding++;
+                    if (isset($t['check_now']) && $ts > max($t['check_now']['requested'] - 1, $t['check_now']['after'][$worker] ?? 0)) {
+                        $freshReplies++;
+                        if ($red && $s['count'] > 0) { $failures[] = $worker; }
+                    }
+                }
+                if ($red && ($s['count'] ?? 0) >= $this->state['threshold']) { $trigger[] = $worker; }
+                if (($status === 'ok' || $acceptedWeak) && $ts > ($t['not_before'] ?? 0)) { $healthy++; }
             }
             if (!isset($dns[$domain])) {
                 $t['rotation_note'] = 'رکورد فعلی Cloudflare خوانده نشد.';
@@ -501,11 +499,31 @@ final class App
                 $this->alert('resolve-' . $domain, "⚠️ IP ثبت‌شده در مانیتورینگ با DNS فعلی {$domain} متفاوت است. شمارش تا تطبیق متوقف است.");
                 continue;
             }
-            if (!empty($t['awaiting_health']) && $healthy === count($this->config['workers'])) {
+            if (!empty($t['awaiting_health']) && $healthy > 0 && $healthy === $responding) {
                 $t['awaiting_health'] = false;
-                $this->queue("✅ اتصال {$domain} پس از تغییر IP روی MCI-THR و MKH-THR تأیید شد.");
+                $this->queue("✅ اتصال {$domain} پس از تغییر IP روی شبکه‌های اصلی پاسخ‌گو تأیید شد.");
             }
-            $shouldRotate = $this->config['operator_policy'] === 'all' ? count($trigger) === count($this->config['workers']) : count($trigger) > 0;
+            $all = $this->config['operator_policy'] === 'all';
+            $shouldRotate = $all ? $responding > 0 && count($trigger) === $responding : count($trigger) > 0;
+            $request = $t['check_now'] ?? null;
+            // An immediate check must see a new result for the requested address.
+            if ($request && !$shouldRotate && $request['ip'] === $t['current_ip'] && !$freshReplies) {
+                $this->cancelUnsent($domain);
+                $t['rotation_note'] = 'در انتظار تست جدید بعد از کلیک شما.';
+                continue;
+            }
+            $urgent = $request && $request['ip'] === $t['current_ip'] && $request['expires'] >= $now
+                && !$this->state['paused'] && !$this->state['dry_run'] && $now >= $t['not_before']
+                && !empty($failures) && (!$all || count($failures) === $responding);
+            if ($request && !$urgent) {
+                unset($t['check_now']);
+                $this->queue("ℹ️ {$domain} · تعویض فوری لغو شد. خرابی IP فعلی با دادهٔ تازه و شرایط تعویض تأیید نشد.");
+            }
+            if ($urgent) {
+                $shouldRotate = true;
+                $trigger = $failures;
+                $t['rotation_note'] = 'خرابی تأیید شد. در انتظار تست نهایی جایگزین.';
+            }
             if (!$shouldRotate) {
                 $t['rotation_note'] = 'در انتظار تعداد لازم از تست‌های تازه و مستقل.';
                 $this->cancelUnsent($domain);
@@ -534,7 +552,7 @@ final class App
                 $this->alert('no-ip', "⛔ IP آماده و متفاوت برای {$domain} موجود نیست. از «مخزن IP» یا «اسکن» استفاده کنید.");
                 continue;
             }
-            $reason = implode(', ', $trigger) . ' / ' . $this->state['threshold'] . ' قرمز متوالی';
+            $reason = $urgent ? 'بررسی فوری · ' . implode(', ', $trigger) : implode(', ', $trigger) . ' / ' . $this->state['threshold'] . ' قرمز متوالی';
             if ($this->state['dry_run']) {
                 $simulated[] = $candidate;
                 $this->alert('dry-' . $domain, "🧪 شبیه‌سازی: {$domain} باید از {$dns[$domain]['content']} به {$candidate} تغییر کند. علت: {$reason}"); continue;

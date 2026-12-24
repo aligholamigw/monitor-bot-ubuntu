@@ -25,9 +25,10 @@ function application(float $networkBudget = 45): array
         throw new RuntimeException('Missing live_template: enter the full private VLESS link.');
     }
     $liveWorkers = $config['live_workers'] ?? []; $liveChecks = $config['live_checks'] ?? [];
+    $liveWorkers = array_values(array_diff($liveWorkers, ['rightel']));
     sort($liveWorkers); sort($liveChecks);
     if ($liveWorkers !== ['mci-thr', 'mkh-thr', 'mtn-asiatech', 'mtn-mashhad'] || $liveChecks !== ['download', 'jitter', 'upload']) {
-        throw new RuntimeException('Live testing requires the four Iranian workers and upload/download/jitter.');
+        throw new RuntimeException('Live testing requires the baseline workers and upload/download/jitter.');
     }
     return [$config, new Store($config['data_dir']), new Network($config, $networkBudget)];
 }

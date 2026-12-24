@@ -49,6 +49,14 @@ enum LiveVerdict
 
 final class LiveResult
 {
+    public const PRIMARY = ['mci-thr', 'mkh-thr', 'rightel'];
+    public const SOFT = ['mtn-mashhad', 'rightel'];
+
+    public static function covered(array $workers): bool
+    {
+        return !array_diff(['mtn-mashhad', 'mtn-asiatech'], $workers) && array_intersect(self::PRIMARY, $workers);
+    }
+
     public static function green(array $job, array $active, array $workers, array $checks, int $now, int $timeout): bool
     {
         return self::verdict($job, $active, $workers, $checks, $now, $timeout) === LiveVerdict::Green;
@@ -57,22 +65,33 @@ final class LiveResult
     public static function verdict(array $job, array $active, array $workers, array $checks, int $now, int $timeout): LiveVerdict
     {
         if (($job['status'] ?? '') !== 'done' || (string)($job['id'] ?? '') !== (string)$active['job_id']
-            || ($job['workers_done'] ?? 0) !== count($workers) || ($job['workers_total'] ?? 0) !== count($workers)
+            || ($job['workers_done'] ?? 0) < 3 || ($job['workers_done'] ?? 0) > count($workers) || ($job['workers_total'] ?? 0) !== count($workers)
             || ($job['rounds'] ?? 0) !== 1 || (int)($job['created'] ?? 0) < $active['created_at'] - 30
             || (int)($job['created'] ?? 0) > $now + 30 || $now - $active['created_at'] > $timeout) { return LiveVerdict::Inconclusive; }
         $actualWorkers = $job['worker_ids'] ?? []; $expected = $workers;
-        if (!is_array($actualWorkers)) { return LiveVerdict::Inconclusive; }
+        if (!is_array($actualWorkers) || array_filter($actualWorkers, fn($id) => !is_string($id))) { return LiveVerdict::Inconclusive; }
         sort($actualWorkers); sort($expected);
         if ($actualWorkers !== $expected || !is_array($job['checks'] ?? null)
             || array_diff($checks, $job['checks'])) { return LiveVerdict::Inconclusive; }
         $results = $job['results'] ?? [];
-        if (!is_array($results) || count($results) !== count($workers)) { return LiveVerdict::Inconclusive; }
+        if (!is_array($results) || count($results) > $job['workers_done']
+            || count(array_filter($results, 'is_array')) !== count($results)) { return LiveVerdict::Inconclusive; }
         $seen = [];
+        $orange = 0;
+        foreach (array_diff($workers, array_column($results, 'worker_id')) as $missing) {
+            $claim = $job['claims'][$missing] ?? [];
+            if (!is_array($claim)) { return LiveVerdict::Inconclusive; }
+            if (!in_array($missing, self::PRIMARY, true) || ($claim['count'] ?? 0) !== 0
+                || !in_array($claim['status'] ?? 'missing', ['missing', 'offline', 'timeout', 'done', 'skipped'], true)) {
+                return LiveVerdict::Inconclusive;
+            }
+        }
         $unsuitable = false;
         $downloadError = false;
         foreach ($results as $r) {
             $worker = $r['worker_id'] ?? '';
-            if (!in_array($worker, $workers, true) || isset($seen[$worker])
+            if (!is_array($r['checks'] ?? null)) { return LiveVerdict::Inconclusive; }
+            if (!is_string($worker) || !in_array($worker, $workers, true) || isset($seen[$worker])
                 || ($r['round'] ?? 0) !== 1 || ($r['config']['address'] ?? '') !== $active['ip']
                 || ($r['config']['name'] ?? '') !== $active['tag'] || ($r['config']['protocol'] ?? '') !== 'vless'
                 || (int)($r['config']['port'] ?? 0) !== (int)$active['port']
@@ -81,8 +100,8 @@ final class LiveResult
             $byCheck = [];
             $explicitFailure = false;
             foreach ($r['checks'] ?? [] as $c) {
-                if (isset($byCheck[$c['name'] ?? ''])) { return LiveVerdict::Inconclusive; }
-                $byCheck[$c['name'] ?? ''] = $c;
+                if (!is_array($c) || !is_string($c['name'] ?? null) || isset($byCheck[$c['name']])) { return LiveVerdict::Inconclusive; }
+                $byCheck[$c['name']] = $c;
                 $detail = (string)($c['detail'] ?? '');
                 // The worker embeds the download service's HTTP error in this check.
                 // A quota error from the Live API itself is handled by the request code.
@@ -101,22 +120,25 @@ final class LiveResult
                 $unsuitable = true;
                 continue;
             }
-            if (!in_array($summary, ['ok', 'weak'], true)) { return LiveVerdict::Inconclusive; }
+            if ($explicitFailure || !in_array($summary, ['ok', 'weak'], true)) { return LiveVerdict::Inconclusive; }
             foreach (array_merge(['connect'], $checks) as $name) {
                 $c = $byCheck[$name] ?? [];
                 // Only a reported download error can qualify for the secondary group.
                 // Connection, upload and jitter still require numeric results on every node.
-                if ($name === 'download' && $summary === 'ok' && ($c['status'] ?? '') === 'error') {
+                if ($name === 'download' && ($c['status'] ?? '') === 'error') {
                     $downloadError = true;
                     continue;
                 }
-                $allowed = $name === 'connect' ? ['ok'] : ['ok', 'weak'];
+                $allowed = $name === 'connect' && $summary !== 'weak' ? ['ok'] : ['ok', 'weak'];
                 if (!in_array($c['status'] ?? '', $allowed, true) || !is_numeric($c['value'] ?? null)
                     || !is_finite((float)$c['value']) || (float)$c['value'] < 0
                     || (in_array($name, ['upload', 'download'], true) && (float)$c['value'] <= 0)) { return LiveVerdict::Inconclusive; }
             }
-            if ($summary === 'weak') { $unsuitable = true; }
+            if ($summary === 'weak' && (!in_array($worker, self::SOFT, true) || ++$orange > 1)) {
+                $unsuitable = true;
+            }
         }
+        if (!self::covered(array_keys($seen))) { return LiveVerdict::Inconclusive; }
         if ($unsuitable) { return LiveVerdict::Unsuitable; }
         return $downloadError ? LiveVerdict::GreenWithDownloadError : LiveVerdict::Green;
     }
@@ -128,6 +150,7 @@ trait LiveOperations
     {
         $this->state['live'] ??= ['active' => null, 'next_submit_at' => 0, 'blocked_until' => 0,
             'history' => [], 'observed_used' => 0, 'limit' => 60, 'needs_monitor' => false];
+        $this->state['manual'] ??= ['paused' => true, 'stats' => []];
         $this->state['scan'] ??= ['paused' => true, 'ranges' => [], 'tested' => 0, 'passed' => 0, 'failed' => 0,
             'skipped' => 0, 'last_report' => 0, 'completion_reported' => false];
     }
@@ -203,11 +226,22 @@ trait LiveOperations
     private function scanStatus(): string
     {
         $s = $this->state['scan']; $l = $this->state['live'];
-        $active = $l['active'] ? $l['active']['ip'] . ' / ' . $l['active']['purpose'] : 'ندارد';
-        return ($s['paused'] ? '⏸ اسکن متوقف' : '🔎 اسکن فعال') . "\nدر حال تست: {$active}\nمجموع تاریخچهٔ اسکن • تست‌شده: {$s['tested']} | پذیرفته: {$s['passed']} | رد/نامشخص: {$s['failed']} | ردشده بدون تست: {$s['skipped']}"
-            . "\nباقی‌مانده: " . $this->scanRemaining() . "\nمخزن آماده: " . $this->readyCount()
-            . "\nمصرف اعلام‌شده API در آخرین خواندن: {$l['observed_used']}/{$l['limit']}"
-            . "\n" . ($l['blocked_until'] > time() ? 'در انتظار بازشدن سهمیه/رفع خطای API' : 'شروع تست‌ها با فاصله حداقل ۱۰ ثانیه و رعایت سقف ساعتی');
+        $current = $l['active'];
+        $text = $this->scanRemaining() ? ($s['paused'] ? '⏸ توقف رنج‌ها' : '▶️ رنج‌ها فعال') : '🏁 صف رنج خالی است';
+        $text .= "\n" . $this->rangeProgress($s['ranges']);
+        if ($current) {
+            $kind = match ($current['purpose']) { 'preflight' => 'پیش از تعویض', 'manual' => 'دستی', 'scan' => 'رنج', default => 'مخزن' };
+            $text .= "\n\n🔬 تست جاری • {$kind} • {$current['ip']}";
+        }
+        $text .= "\n\n📦 آماده {$this->readyCount()}   ·   صف دستی " . count($this->manualIPs())
+            . "\nسهمیهٔ مصرفی در آخرین گزارش  {$l['observed_used']} / {$l['limit']}";
+        if ($l['blocked_until'] > time()) { $text .= "\n⏳ انتظار برای سهمیه یا پاسخ API"; }
+        elseif (!$this->state['manual']['paused']) { $text .= "\n⏳ فهرست دستی قبل از رنج اجرا می‌شود."; }
+        elseif ($this->scanRemaining() && !$s['paused']) {
+            $wait = max(0, $l['next_submit_at'] - time());
+            $text .= $wait ? "\n⏱ حداقل {$wait} ثانیه تا نوبت بعد" : "\n⏱ آمادهٔ نوبت بعدی";
+        }
+        return $text;
     }
     private function scanCommand(string $cmd, array $parts): string
     {
@@ -241,6 +275,7 @@ trait LiveOperations
                 $ip = long2ip($range['next']);
                 $inUse = in_array($ip, array_column($this->state['targets'], 'current_ip'), true);
                 if (!App::publicIPv4($ip) || isset($this->state['pool'][$ip]) || $inUse) {
+                    $range['stats']['skipped'] = ($range['stats']['skipped'] ?? 0) + 1;
                     $range['next']++; $this->state['scan']['skipped']++;
                     if (++$skips >= 512) { unset($range); return null; }
                     continue;
@@ -250,11 +285,15 @@ trait LiveOperations
         }
         unset($range); return null;
     }
-    private function advanceScan(string $ip): void
+    private function advanceScan(string $ip, string $outcome): void
     {
         $n = ip2long($ip);
         foreach ($this->state['scan']['ranges'] as &$range) {
-            if ($range['next'] === $n && $n <= $range['end']) { $range['next']++; break; }
+            if ($range['next'] === $n && $n <= $range['end']) {
+                $range['stats'][$outcome] = ($range['stats'][$outcome] ?? 0) + 1;
+                $range['next']++;
+                break;
+            }
         }
         unset($range);
     }
@@ -299,7 +338,7 @@ trait LiveOperations
                 } else {
                     $this->state['targets'][$domain]['pending']['proof'] = ['ip' => $ip, 'passed_at' => $now,
                         'job_id' => $active['job_id'], 'template_hash' => $this->templateHash(), 'download_group' => $group];
-                    $this->queue("✅ تست نهایی {$ip} برای {$domain}: هر چهار نود سبز · {$downloadLabel}. در انتظار تأیید تازهٔ خرابی.");
+                    $this->queue("✅ تست نهایی {$ip} برای {$domain}: تأیید شبکه‌ها · {$downloadLabel}. در انتظار تأیید تازهٔ خرابی.");
                 }
             } elseif ($verdict === LiveVerdict::Inconclusive) {
                 $this->deferPreflight($active, $now, 60);
@@ -307,7 +346,7 @@ trait LiveOperations
             } elseif ($pending['attempts'] === 0) {
                 $this->state['pool'][$ip]['status'] = 'rejected';
                 $this->state['targets'][$domain]['pending'] = null;
-                $this->queue("❌ IP {$ip} در تست نهایی چهار نت تأیید نشد؛ DNS تغییر نکرد. {$reason}\nمخزن آماده: " . $this->readyCount());
+                $this->queue("❌ IP {$ip} در تست نهایی شبکه‌ها تأیید نشد؛ DNS تغییر نکرد. {$reason}\nمخزن آماده: " . $this->readyCount());
             } else {
                 // A previous PATCH may have succeeded: never release its reservation.
                 $this->state['targets'][$domain]['pending']['proof'] = null;
@@ -321,16 +360,35 @@ trait LiveOperations
                 $status = $this->state['pool'][$ip]['status'] ?? '';
                 if (in_array($status, ['', 'testing'], true) && !in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => $now, 'verified_at' => $now,
-                        'via' => 'live-four-workers', 'download_group' => $group];
-                    $this->queue("💎 IP به مخزن اضافه شد: {$ip}\nچهار نود سبز · {$downloadLabel}\nموجودی آمادهٔ مخزن: " . $this->readyCount());
+                        'via' => 'live-network-policy', 'download_group' => $group];
+                    $this->queue("💎 IP به مخزن اضافه شد: {$ip}\nتأیید شبکه‌ها · {$downloadLabel}\nموجودی آمادهٔ مخزن: " . $this->readyCount());
                 } elseif ($status === 'testing' && in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip]['status'] = 'used';
                 }
             } elseif (($this->state['pool'][$ip]['status'] ?? '') === 'testing') { unset($this->state['pool'][$ip]); }
+            $outcome = match ($verdict) {
+                LiveVerdict::Green => 'green',
+                LiveVerdict::GreenWithDownloadError => 'fallback',
+                LiveVerdict::Unsuitable => 'failed',
+                LiveVerdict::Inconclusive => 'unknown',
+            };
+            if ($passed && ($this->state['pool'][$ip]['status'] ?? '') !== 'available') { $outcome = 'skipped'; }
+            if ($purpose === 'manual') {
+                $manual = &$this->state['manual'];
+                $label = match ($outcome) {
+                    'green' => '🟢 تأیید', 'fallback' => '🟡 ذخیره', 'failed' => '🔴 رد', 'unknown' => '⚪ نامشخص', 'skipped' => '⏭ در حال استفاده',
+                };
+                $manual['last'] = "{$label} · {$ip}";
+                $manual['stats'][$outcome] = ($manual['stats'][$outcome] ?? 0) + 1;
+                if (!$this->manualIPs()) {
+                    $manual['paused'] = true;
+                    $this->queue("🏁 فهرست دستی تمام شد.\n" . $this->progress($manual['stats'], 0));
+                }
+            }
             if ($purpose === 'scan') {
                 $this->state['scan']['tested']++;
                 $this->state['scan'][$passed ? 'passed' : 'failed']++;
-                $this->advanceScan($ip);
+                $this->advanceScan($ip, $outcome);
             }
         }
         $this->state['live']['active'] = null;
@@ -372,7 +430,7 @@ trait LiveOperations
     {
         $now = $clock ?? time();
         if (($this->config['live_template'] ?? '') === '' || str_contains($this->config['live_template'], 'CHANGE_ME')) {
-            if (!empty($this->state['live']['active']) || !$this->state['scan']['paused']) { $this->alert('live-template', '⛔ قالب خصوصی VLESS تنظیم نشده؛ اسکن و تست نهایی متوقف است.'); }
+            if (!empty($this->state['live']['active']) || !$this->state['scan']['paused'] || !$this->state['manual']['paused']) { $this->alert('live-template', '⛔ قالب خصوصی VLESS تنظیم نشده؛ اسکن و تست نهایی متوقف است.'); }
             $this->save(); return;
         }
         $a = $this->state['live']['active'];
@@ -389,8 +447,8 @@ trait LiveOperations
                 } else {
                     $job = $this->api->liveJob($a['job_id']);
                     if (($job['status'] ?? '') === 'done') {
-                        $verdict = LiveResult::verdict($job, $a, $this->config['live_workers'], $this->config['live_checks'], $now, $this->config['live_job_timeout']);
-                        $reason = $verdict === LiveVerdict::Unsuitable ? 'تست کامل بود و دست‌کم یک نود سبز نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
+                        $verdict = LiveResult::verdict($job, $a, $a['workers'] ?? $this->config['live_workers'], $this->config['live_checks'], $now, $this->config['live_job_timeout']);
+                        $reason = $verdict === LiveVerdict::Unsuitable ? 'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
                         $this->liveFinished($verdict, $now, $reason);
                         return;
                     }
@@ -417,6 +475,18 @@ trait LiveOperations
                 }
             }
         }
+        if (!$intent && !$this->state['manual']['paused']) {
+            foreach ($this->manualIPs() as $ip) {
+                if ($this->poolIPProtected($ip)) {
+                    unset($this->state['pool'][$ip]);
+                    $this->state['manual']['stats']['skipped'] = ($this->state['manual']['stats']['skipped'] ?? 0) + 1;
+                    continue;
+                }
+                $intent = ['purpose' => 'manual', 'domain' => null, 'ip' => $ip];
+                break;
+            }
+            if (!$intent) { $this->state['manual']['paused'] = true; $this->save(); }
+        }
         if (!$intent && !$this->state['scan']['paused']) {
             $ip = $this->scanIP();
             if ($ip !== null) { $intent = ['purpose' => 'scan', 'domain' => null, 'ip' => $ip]; }
@@ -438,7 +508,8 @@ trait LiveOperations
         $issue = $this->liveIssue($meta);
         if ($issue === null) {
             $offline = $this->offlineWorkers($meta);
-            if ($offline) { $issue = 'API پاسخ داد. نودهای آماده‌نبوده: ' . implode(', ', $offline); }
+            $online = array_values(array_diff($this->config['live_workers'], $offline));
+            if (!LiveResult::covered($online)) { $issue = 'API پاسخ داد. نودهای آماده‌نبوده: ' . implode(', ', $offline); }
         }
         if ($issue !== null) {
             $this->recordConnection('live', $issue, false);
@@ -447,14 +518,14 @@ trait LiveOperations
             $this->save();
             return;
         }
-        $this->recordConnection('live', 'پاسخ معتبر دریافت شد. هر چهار نود آماده‌اند.', true);
+        $this->recordConnection('live', 'پاسخ معتبر دریافت شد. تعداد نود آماده: ' . count($online) . ' از ۵.', true);
         $this->observeMeta($meta, $now);
         $used = max($this->state['live']['observed_used'], count($this->state['live']['history']));
-        $reserve = $intent['purpose'] === 'scan' ? $this->config['live_scan_reserve'] : 0;
+        $reserve = $intent['purpose'] !== 'preflight' ? $this->config['live_scan_reserve'] : 0;
         if ($used >= max(0, $this->state['live']['limit'] - $reserve)) {
             $this->deferPreflight($intent, $now, 60);
             // Do not hold emergency preflights behind a scan's reserved quota.
-            $this->state['live']['scan_quota_wait'] = $intent['purpose'] === 'scan';
+            $this->state['live']['scan_quota_wait'] = $intent['purpose'] !== 'preflight';
             $this->alert('live-quota-' . $intent['purpose'], '⏳ اسکن/تست در انتظار سهمیه API است؛ محدودیت ساعتی رعایت می‌شود. ' . ($reserve ? 'بخشی از سهمیه برای تست قبل از DNS رزرو است.' : ''));
             $this->save(); return;
         }
@@ -463,16 +534,16 @@ trait LiveOperations
         $this->state['live']['blocked_until'] = 0;
         try { $source = VlessTemplate::source($this->config['live_template'], $intent['ip'], $tag); }
         catch (Throwable $e) { $this->alert('bad-template', '⛔ قالب کانفیگ VLESS نامعتبر است؛ فایل خصوصی config.php را بررسی کنید.'); $this->save(); return; }
-        $active = $intent + ['job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
+        $active = $intent + ['workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
             'created_at' => $now, 'poll_at' => $now + 10, 'phase' => 'submitting', 'template_hash' => $this->templateHash()];
         $this->state['live']['active'] = $active;
-        if ($intent['purpose'] === 'scan') { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
+        if ($intent['purpose'] !== 'preflight') { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
         $this->state['live']['history'][] = $now;
         $this->state['live']['next_submit_at'] = $now + max(10, $this->config['live_interval_seconds'], (int)$meta['limits']['cooldown_s']);
         // Persist unique tag and spent quota BEFORE POST. Recover a lost response by recent jobs.
         $this->save();
         try {
-            $created = $this->api->liveCreate(['source' => $source, 'workers' => $this->config['live_workers'], 'rounds' => 1, 'checks' => $this->config['live_checks']]);
+            $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1, 'checks' => $this->config['live_checks']]);
             if (empty($created['job_id']) || !is_string($created['job_id'])) { throw new RuntimeException('Missing job ID.'); }
             $this->state['live']['active']['job_id'] = $created['job_id'];
             $this->state['live']['active']['phase'] = 'running';
@@ -480,10 +551,14 @@ trait LiveOperations
             if ($e instanceof HttpFailure && $e->status >= 400 && $e->status < 500 && $e->status !== 408) {
                 // A definite rejection is safe to retry later; do not consume/advance this IP.
                 if ($intent['purpose'] === 'scan') { unset($this->state['pool'][$intent['ip']]); }
+                if ($intent['purpose'] === 'manual') {
+                    $this->state['pool'][$intent['ip']]['status'] = 'queued';
+                    if ($e->status !== 429) { $this->state['manual']['paused'] = true; }
+                }
                 $this->state['live']['active'] = null;
                 $this->deferPreflight($intent, $now, max(60, $e->retryAfter));
                 if ($e->status === 429) { array_pop($this->state['live']['history']); }
-                if ($e->status !== 429) { $this->state['scan']['paused'] = true; }
+                if ($e->status !== 429 && $intent['purpose'] === 'scan') { $this->state['scan']['paused'] = true; }
                 $this->alert('live-create-rejected', '⚠️ API ایجاد تست را رد کرد (HTTP ' . $e->status . '). IP مصرف نشد؛ محدودیت یا تنظیمات را بررسی کنید.');
             } else {
                 $this->alert('live-create-unknown', '⚠️ پاسخ ایجاد تست نامشخص است؛ ربات ابتدا شناسه تست را از فهرست اخیر بازیابی می‌کند و فوراً تست تکراری نمی‌سازد.');
