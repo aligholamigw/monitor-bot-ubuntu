@@ -18,11 +18,23 @@ trait BotUi
             [['📦 مخزن IP', 'pool'], ['🔎 اسکن', 'scan']],
         ])] : $entry;
         $data['chat_id'] = $this->config['telegram_chat_id'];
+        if (isset($data['rich_message'])) {
+            $rich = array_intersect_key($data, array_flip(['chat_id', 'message_id', 'rich_message']));
+            try {
+                $this->api->telegram(isset($rich['message_id']) ? 'editMessageText' : 'sendRichMessage', $rich);
+                return;
+            } catch (HttpFailure $e) {
+                if ($e->notModified) { return; }
+                if (!in_array($e->status, [400, 404], true)) { throw $e; }
+                unset($data['rich_message']);
+            }
+        }
         if (isset($data['message_id'])) {
             try {
                 $this->api->telegram('editMessageText', $data);
                 return;
             } catch (HttpFailure $e) {
+                if ($e->notModified) { return; }
                 if ($e->status !== 400) { throw $e; }
                 unset($data['message_id']);
             }
@@ -30,14 +42,15 @@ trait BotUi
         $this->api->telegram('sendMessage', $data);
     }
 
-    private function screen(string $text, array $rows, array $previous = [], bool $html = false): void
+    private function screen(string $text, array $rows, array $previous = [], bool $html = false, ?string $rich = null): void
     {
         $markup = $this->keyboard($rows);
         $visible = $html ? html_entity_decode(strip_tags($text), ENT_QUOTES, 'UTF-8') : $text;
-        if (($previous['text'] ?? null) === $visible && ($previous['reply_markup'] ?? null) === $markup) { return; }
+        if ($rich === null && ($previous['text'] ?? null) === $visible && ($previous['reply_markup'] ?? null) === $markup) { return; }
         if (count($this->state['outbox']) >= 150) { array_shift($this->state['outbox']); }
         $data = ['text' => $text, 'reply_markup' => $markup];
         if ($html) { $data['parse_mode'] = 'HTML'; }
+        if ($rich !== null) { $data['rich_message'] = ['html' => $rich, 'is_rtl' => true, 'skip_entity_detection' => true]; }
         if (!empty($previous['message_id'])) { $data['message_id'] = (int)$previous['message_id']; }
         array_unshift($this->state['outbox'], $data);
     }
@@ -163,7 +176,7 @@ trait BotUi
             }
             return;
         }
-        if (preg_match('/^range-(view|restart|remove|confirm-restart|confirm-remove):([a-f0-9]{16})$/D', $action, $match)) {
+        if (preg_match('/^range-(view|restart|remove|confirm-restart|confirm-remove|pause|resume):([a-f0-9]{16})$/D', $action, $match)) {
             $this->scanRangeAction($match[1], $match[2], $message);
             return;
         }
@@ -208,48 +221,13 @@ trait BotUi
 
     private function showMenu(string $page, array $message = [], string $notice = ''): void
     {
+        if (in_array($page, ['status', 'scan', 'scan-ranges'], true)) {
+            $this->operationalScreen($page, $message, $notice);
+            return;
+        }
         $home = [['🏠 منوی اصلی', 'home']];
         $rows = [$home];
         switch ($page) {
-            case 'status':
-                $text = $this->domainStatus();
-                $rows = [];
-                foreach ($this->config['domains'] as $index => $domain) {
-                    $rows[] = [['🔄 الان تعویض کن · ' . $domain, 'check-now:' . $index, 'primary']];
-                }
-                $rows[] = [['⚙️ تنظیمات DNS', 'dns'], ['🏠 خانه', 'home']];
-                array_unshift($rows, [['🔄 تازه‌سازی', 'status'], ['🔌 اتصال API', 'connection']]);
-                break;
-            case 'scan':
-                $text = "🔎 تحلیل اسکن رنج‌ها\n\n" . $this->scanStatus();
-                $text .= "\n\n🕓 کل دوره‌ها  ·  تست {$this->state['scan']['tested']}  ·  پذیرفته {$this->state['scan']['passed']}";
-                $focus = null;
-                foreach ($this->state['scan']['ranges'] as $r) {
-                    if ($r['next'] <= $r['end']) { $focus = $r; break; }
-                }
-                if ($focus) {
-                    $text .= "\n\n📍 رنج جاری  " . $focus['label'];
-                    if (count($this->state['scan']['ranges']) > 1) { $text .= "\n" . $this->rangeProgress([$focus]); }
-                    $text .= "\nنشانی فعلی  " . long2ip($focus['next']);
-                    array_unshift($rows, [['📊 جزئیات رنج جاری', 'range-view:' . $this->scanRangeId($focus)]]);
-                }
-                array_unshift($rows, [['🧾 تست فهرست دستی', 'manual']]);
-                array_unshift($rows, [['➕ افزودن رنج', 'input-scan'], ['📋 مدیریت رنج‌ها', 'scan-ranges']], [
-                    $this->state['scan']['paused'] ? ['▶️ ادامهٔ اسکن', 'scan-resume'] : ['⏸ توقف اسکن', 'scan-stop'],
-                    ['🔄 تازه‌سازی', 'scan'],
-                ], [['🔌 اتصال API', 'connection']]);
-                break;
-            case 'scan-ranges':
-                $ranges = $this->state['scan']['ranges'];
-                $text = $ranges ? '📋 مدیریت رنج‌ها' . "\n\n" . 'برای دیدن پیشرفت، شروع از ابتدا یا حذف، یک رنج انتخاب کنید.'
-                    : 'هنوز رنجی برای اسکن ثبت نشده است.';
-                $rows = [];
-                foreach ($ranges as $range) {
-                    $badge = $this->scanRangeRunning($range) ? '🔎' : ($range['next'] > $range['end'] ? '✓' : ($this->state['scan']['paused'] ? '⏸' : '⏳'));
-                    $rows[] = [[$badge . ' ' . floor(100 * ($range['next'] - $range['start']) / ($range['end'] - $range['start'] + 1)) . '% · ' . $range['label'], 'range-view:' . $this->scanRangeId($range)]];
-                }
-                $rows[] = [['➕ افزودن رنج', 'input-scan'], ['↩️ اسکن', 'scan']];
-                break;
             case 'manual':
                 $rows = [];
                 $text = $this->manualPanel($rows);
@@ -327,13 +305,19 @@ trait BotUi
             if ($page === 'pool' || $page === 'manual') {
                 $body = preg_replace('/^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?:\\n(?:[0-9]{1,3}\\.){3}[0-9]{1,3})*$/mu', '<pre>$0</pre>', $body);
             }
-            if ($page === 'status') {
-                $body = preg_replace('/^🌐 (.+)$/mu', '🌐 <code>$1</code>', $body);
-                $body = preg_replace('/^🌐 [^\\n]+(?:\\n[^\\n]+)*/mu', '<blockquote>$0</blockquote>', $body);
-            }
             $text .= "\n" . $body;
         }
-        $this->screen(($notice === '' ? '' : self::html($notice) . "\n\n") . $text, $rows, $message, true);
+        $intro = $notice === '' ? '' : self::html($notice);
+        $rich = null;
+        if (in_array($page, ['home', 'pool', 'manual', 'connection', 'dns', 'help'], true)) {
+            $rich = '<h2>' . $lines[0] . '</h2>';
+            if ($intro !== '') { $rich .= '<p><b>' . nl2br($intro, false) . '</b></p>'; }
+            foreach (explode("\n\n", $lines[1] ?? '') as $section) {
+                if (trim($section) !== '') { $rich .= '<p>' . nl2br($section, false) . '</p>'; }
+            }
+            $rich .= self::embedded($rows);
+        }
+        $this->screen(($intro === '' ? '' : $intro . "\n\n") . $text, $rows, $message, true, $rich);
     }
 
     private function removeRows(array $available, int $page): array
@@ -359,23 +343,14 @@ trait BotUi
             $this->showMenu('scan-ranges', $message, 'این رنج دیگر در فهرست نیست.');
             return;
         }
+        if ($action === 'pause' || $action === 'resume') {
+            $ranges[$index]['paused'] = $action === 'pause';
+            $this->rangeScreen($ranges[$index], $message);
+            return;
+        }
         $range = $ranges[$index];
-        $running = $this->scanRangeRunning($range);
-        $back = [['↩️ فهرست رنج‌ها', 'scan-ranges']];
-        if ($action === 'view' || $running) {
-            $size = $range['end'] - $range['start'] + 1;
-            $visited = max(0, min($size, $range['next'] - $range['start']));
-            $next = $visited < $size ? "\nIP بعدی: " . long2ip($range['next']) : "\n🏁 رنج کامل شده است.";
-            $text = '📊 <b>گزارش این دور</b> · <code>' . self::html($range['label']) . "</code>\n\n"
-                . $this->rangeProgress([$range]) . ($running ? "\n🔬 در حال تست " . long2ip($range['next']) : $next);
-            $rows = [[['🔄 تازه‌سازی', 'range-view:' . $id]]];
-            if ($running) {
-                $text .= "\n\nیک تست از همین رنج در حال اجراست. پس از پایان تست می‌توانید رنج را حذف کنید یا از ابتدا شروع کنید.";
-            } else {
-                $rows[] = [['🔁 شروع از ابتدا', 'range-restart:' . $id], ['🗑 حذف رنج', 'range-remove:' . $id]];
-            }
-            $rows[] = $back;
-            $this->screen($text, $rows, $message, true);
+        if ($action === 'view' || $this->scanRangeRunning($range)) {
+            $this->rangeScreen($range, $message);
             return;
         }
         if ($action === 'restart' || $action === 'remove') {
@@ -390,7 +365,7 @@ trait BotUi
         }
         array_splice($ranges, $index, 1);
         if ($action === 'confirm-restart') {
-            unset($range['stats']);
+            unset($range['stats'], $range['paused']);
             $range['next'] = $range['start'];
             array_unshift($ranges, $range);
             $this->state['scan']['paused'] = false;

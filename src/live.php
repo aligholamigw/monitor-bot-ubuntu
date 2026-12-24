@@ -150,6 +150,7 @@ trait LiveOperations
     {
         $this->state['live'] ??= ['active' => null, 'next_submit_at' => 0, 'blocked_until' => 0,
             'history' => [], 'observed_used' => 0, 'limit' => 60, 'needs_monitor' => false];
+        $this->state['live']['backup'] ??= ['history' => [], 'observed_used' => 0, 'limit' => 0];
         $this->state['manual'] ??= ['paused' => true, 'stats' => []];
         $this->state['scan'] ??= ['paused' => true, 'ranges' => [], 'tested' => 0, 'passed' => 0, 'failed' => 0,
             'skipped' => 0, 'last_report' => 0, 'completion_reported' => false];
@@ -271,6 +272,7 @@ trait LiveOperations
         // Bounded per invocation even when a large segment is already in the pool.
         $skips = 0;
         foreach ($this->state['scan']['ranges'] as &$range) {
+            if (!empty($range['paused'])) { continue; }
             while ($range['next'] <= $range['end']) {
                 $ip = long2ip($range['next']);
                 $inUse = in_array($ip, array_column($this->state['targets'], 'current_ip'), true);
@@ -405,14 +407,93 @@ trait LiveOperations
             $this->queue("📊 گزارش پیشرفت\n" . $this->scanStatus());
         }
     }
-    private function observeMeta(array $meta, int $now): void
+    private function observeMeta(array $meta, int $now, bool $backup = false): void
     {
         if (!isset($meta['limits']['per_hour'], $meta['limits']['cooldown_s'], $meta['used_last_hour'], $meta['workers'])
             || !is_numeric($meta['used_last_hour']) || (int)$meta['limits']['per_hour'] < 1) { throw new RuntimeException('Invalid live limits.'); }
-        $this->state['live']['limit'] = min((int)$meta['limits']['per_hour'], $this->config['live_hourly_limit']);
-        $this->state['live']['observed_used'] = (int)$meta['used_last_hour'];
-        $this->state['live']['history'] = array_values(array_filter($this->state['live']['history'], fn($ts) => $ts > $now - 3600));
+        $route = &$this->state['live'];
+        if ($backup) { $route = &$route['backup']; }
+        $route['capacity'] = (int)$meta['limits']['per_hour'];
+        $route['limit'] = min($route['capacity'], $this->config['live_hourly_limit']);
+        $observed = (int)$meta['used_last_hour'];
+        $route['observed_used'] = $observed;
+        $route['observed_at'] = $now;
+        $route['history'] = array_values(array_filter($route['history'], fn($ts) => $ts > $now - 3600));
     }
+    private function liveRoute(array $intent, int $now): ?array
+    {
+        $live = &$this->state['live'];
+        $preflight = $intent['purpose'] === 'preflight';
+        $hasBackup = !empty($this->config['backup_monitor_url']);
+        $primaryFull = false;
+        $primaryReserved = false;
+        $reason = 'سهمیهٔ تست پر است.';
+        $retry = 30;
+        foreach ($hasBackup ? [false, true] : [false] as $backup) {
+            $route = &$live;
+            if ($backup) { $route = &$live['backup']; }
+            $blocked = ($route['blocked_until'] ?? 0) > $now;
+            if ($blocked && (!$preflight || empty($route['scan_quota_wait']) || ($backup && !$primaryFull))) {
+                if (!$backup) { $primaryFull = !empty($route['full']) && ($route['observed_at'] ?? 0) + 60 >= $now; }
+                continue;
+            }
+            try {
+                $meta = $this->api->liveMeta($backup);
+                $issue = $this->liveIssue($meta);
+                if ($issue !== null) { throw new RuntimeException($issue); }
+                $this->observeMeta($meta, $now, $backup);
+                $offline = $this->offlineWorkers($meta);
+                $online = array_values(array_diff($this->config['live_workers'], $offline));
+                if (!LiveResult::covered($online)) {
+                    $reason = 'نودهای آماده‌نبوده: ' . implode(', ', $offline);
+                    $route['blocked_until'] = $now + 30;
+                    $route['full'] = false;
+                    $route['scan_quota_wait'] = false;
+                    continue;
+                }
+            } catch (Throwable $e) {
+                $limited = $e instanceof HttpFailure && $e->status === 429;
+                $retry = $limited ? max(60, $e->retryAfter) : 30;
+                $route['blocked_until'] = $now + $retry;
+                $route['full'] = $limited && $route['observed_used'] >= ($route['capacity'] ?? $route['limit']);
+                $route['scan_quota_wait'] = false;
+                if (!$backup) { $primaryFull = $route['full']; }
+                $reason = $this->safeFailure($e);
+                continue;
+            }
+            $used = max($route['observed_used'], count($route['history']));
+            $full = $used >= $route['limit'];
+            if (!$backup) { $primaryFull = $route['observed_used'] >= ($route['capacity'] ?? $route['limit']); }
+            $ceiling = $backup
+                ? intdiv($route['limit'] * ($preflight && $primaryFull ? 60 : 50), 100)
+                : $route['limit'] - ($preflight ? 0 : $this->config['live_scan_reserve']);
+            if ($used < $ceiling) {
+                $route['blocked_until'] = 0;
+                $route['full'] = false;
+                $route['scan_quota_wait'] = false;
+                $this->recordConnection('live', 'نودهای آماده روی API ' . ($backup ? 'پشتیبان' : 'اصلی') . ': ' . count($online), true);
+                return [$backup, $meta, $online];
+            }
+            $reason = 'سهمیهٔ مجاز تست پر است.';
+            $retry = 60;
+            $route['full'] = $route['observed_used'] >= ($route['capacity'] ?? $route['limit']);
+            // Emergency preflights may use the primary reserve or the backup emergency allowance.
+            $reserved = !$preflight && !$full;
+            if (!$backup) { $primaryReserved = $reserved; }
+            $route['scan_quota_wait'] = $reserved;
+            $route['blocked_until'] = $now + $retry;
+        }
+        $live['waiting'] = $reason;
+        $this->recordConnection('live', $reason, false);
+        $this->alert(($retry === 60 ? 'live-quota-' : 'live-wait-') . $intent['purpose'], "⏳ تست در صف است. {$reason}");
+        if (!$hasBackup) {
+            $this->deferPreflight($intent, $now, $retry);
+            $live['scan_quota_wait'] = $primaryReserved;
+        }
+        $this->save();
+        return null;
+    }
+
     private function recoverSubmission(array $meta, int $now): void
     {
         $a =& $this->state['live']['active'];
@@ -429,12 +510,20 @@ trait LiveOperations
     public function liveStep(?int $clock = null): void
     {
         $now = $clock ?? time();
+        if ($now - ($this->state['live']['last_step'] ?? 0) >= 30) {
+            $this->state['live']['last_step'] = $now;
+            $this->save();
+        }
         if (($this->config['live_template'] ?? '') === '' || str_contains($this->config['live_template'], 'CHANGE_ME')) {
             if (!empty($this->state['live']['active']) || !$this->state['scan']['paused'] || !$this->state['manual']['paused']) { $this->alert('live-template', '⛔ قالب خصوصی VLESS تنظیم نشده؛ اسکن و تست نهایی متوقف است.'); }
             $this->save(); return;
         }
         $a = $this->state['live']['active'];
         if ($a) {
+            if (!empty($a['backup']) && ($a['route_id'] ?? '') !== hash('sha256', $this->config['backup_monitor_url'] ?? '')) {
+                $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نشانی API پشتیبان تغییر کرده است.');
+                return;
+            }
             if ($now - $a['created_at'] > $this->config['live_job_timeout']) {
                 $this->liveFinished(LiveVerdict::Inconclusive, $now, 'مهلت تست لایو تمام شد.');
                 return;
@@ -443,9 +532,10 @@ trait LiveOperations
             $this->state['live']['active']['poll_at'] = $now + 10;
             try {
                 if (empty($a['job_id'])) {
-                    $meta = $this->api->liveMeta(); $this->observeMeta($meta, $now); $this->recoverSubmission($meta, $now);
+                    $backup = $a['backup'] ?? false;
+                    $meta = $this->api->liveMeta($backup); $this->observeMeta($meta, $now, $backup); $this->recoverSubmission($meta, $now);
                 } else {
-                    $job = $this->api->liveJob($a['job_id']);
+                    $job = $this->api->liveJob($a['job_id'], $a['backup'] ?? false);
                     if (($job['status'] ?? '') === 'done') {
                         $verdict = LiveResult::verdict($job, $a, $a['workers'] ?? $this->config['live_workers'], $this->config['live_checks'], $now, $this->config['live_job_timeout']);
                         $reason = $verdict === LiveVerdict::Unsuitable ? 'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
@@ -457,8 +547,7 @@ trait LiveOperations
                 if ($e instanceof HttpFailure && $e->status === 429) {
                     $delay = max(60, $e->retryAfter);
                     $this->state['live']['active']['poll_at'] = $now + $delay;
-                    $this->state['live']['blocked_until'] = max($this->state['live']['blocked_until'], $now + $delay);
-                    $this->state['live']['scan_quota_wait'] = false;
+                    // Polling stays pinned to the original API and respects its Retry-After.
                 }
                 $this->alert('live-poll', '⚠️ دریافت نتیجه تست لایو با خطا مواجه شد؛ IP تأیید نشده و DNS از روی این تست تغییر نمی‌کند.');
             }
@@ -493,57 +582,28 @@ trait LiveOperations
             else { $this->scanReport($now); $this->save(); return; }
         }
         if (!$intent) { return; }
-        if ($now < $this->state['live']['blocked_until']
+        $hasBackup = !empty($this->config['backup_monitor_url']);
+        if (!$hasBackup && $now < $this->state['live']['blocked_until']
             && !(($this->state['live']['scan_quota_wait'] ?? false) && $intent['purpose'] === 'preflight')) { return; }
-        try {
-            $meta = $this->api->liveMeta();
-        } catch (Throwable $e) {
-            $delay = $e instanceof HttpFailure && $e->status === 429 ? max(60, $e->retryAfter) : 30;
-            $this->deferPreflight($intent, $now, $delay);
-            $cause = $this->connectionFailure('live', $e);
-            $this->alert('live-meta', "⚠️ دریافت اطلاعات API لایو ناموفق بود.\n{$cause}");
-            $this->save();
-            return;
-        }
-        $issue = $this->liveIssue($meta);
-        if ($issue === null) {
-            $offline = $this->offlineWorkers($meta);
-            $online = array_values(array_diff($this->config['live_workers'], $offline));
-            if (!LiveResult::covered($online)) { $issue = 'API پاسخ داد. نودهای آماده‌نبوده: ' . implode(', ', $offline); }
-        }
-        if ($issue !== null) {
-            $this->recordConnection('live', $issue, false);
-            $this->deferPreflight($intent, $now, 30);
-            $this->alert('live-meta', "⚠️ تست جدید به تعویق افتاد.\n{$issue}");
-            $this->save();
-            return;
-        }
-        $this->recordConnection('live', 'پاسخ معتبر دریافت شد. تعداد نود آماده: ' . count($online) . ' از ۵.', true);
-        $this->observeMeta($meta, $now);
-        $used = max($this->state['live']['observed_used'], count($this->state['live']['history']));
-        $reserve = $intent['purpose'] !== 'preflight' ? $this->config['live_scan_reserve'] : 0;
-        if ($used >= max(0, $this->state['live']['limit'] - $reserve)) {
-            $this->deferPreflight($intent, $now, 60);
-            // Do not hold emergency preflights behind a scan's reserved quota.
-            $this->state['live']['scan_quota_wait'] = $intent['purpose'] !== 'preflight';
-            $this->alert('live-quota-' . $intent['purpose'], '⏳ اسکن/تست در انتظار سهمیه API است؛ محدودیت ساعتی رعایت می‌شود. ' . ($reserve ? 'بخشی از سهمیه برای تست قبل از DNS رزرو است.' : ''));
-            $this->save(); return;
-        }
+        $selection = $this->liveRoute($intent, $now);
+        if ($selection === null) { return; }
+        [$backup, $meta, $online] = $selection;
+        $route = &$this->state['live'];
+        if ($backup) { $route = &$route['backup']; }
+        unset($this->state['live']['waiting']);
         $tag = 'mb-' . bin2hex(random_bytes(10));
-        $this->state['live']['scan_quota_wait'] = false;
-        $this->state['live']['blocked_until'] = 0;
         try { $source = VlessTemplate::source($this->config['live_template'], $intent['ip'], $tag); }
         catch (Throwable $e) { $this->alert('bad-template', '⛔ قالب کانفیگ VLESS نامعتبر است؛ فایل خصوصی config.php را بررسی کنید.'); $this->save(); return; }
-        $active = $intent + ['workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
+        $active = $intent + ['backup' => $backup, 'route_id' => $backup ? hash('sha256', $this->config['backup_monitor_url']) : null, 'workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
             'created_at' => $now, 'poll_at' => $now + 10, 'phase' => 'submitting', 'template_hash' => $this->templateHash()];
         $this->state['live']['active'] = $active;
         if ($intent['purpose'] !== 'preflight') { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
-        $this->state['live']['history'][] = $now;
+        $route['history'][] = $now;
         $this->state['live']['next_submit_at'] = $now + max(10, $this->config['live_interval_seconds'], (int)$meta['limits']['cooldown_s']);
         // Persist unique tag and spent quota BEFORE POST. Recover a lost response by recent jobs.
         $this->save();
         try {
-            $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1, 'checks' => $this->config['live_checks']]);
+            $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1, 'checks' => $this->config['live_checks']], $backup);
             if (empty($created['job_id']) || !is_string($created['job_id'])) { throw new RuntimeException('Missing job ID.'); }
             $this->state['live']['active']['job_id'] = $created['job_id'];
             $this->state['live']['active']['phase'] = 'running';
@@ -556,8 +616,12 @@ trait LiveOperations
                     if ($e->status !== 429) { $this->state['manual']['paused'] = true; }
                 }
                 $this->state['live']['active'] = null;
-                $this->deferPreflight($intent, $now, max(60, $e->retryAfter));
-                if ($e->status === 429) { array_pop($this->state['live']['history']); }
+                $delay = max(60, $e->retryAfter);
+                if (!$hasBackup || $e->status !== 429) { $this->deferPreflight($intent, $now, $delay); }
+                $route['blocked_until'] = $now + $delay;
+                $route['scan_quota_wait'] = false;
+                $route['full'] = $e->status === 429 && $route['observed_used'] >= ($route['capacity'] ?? $route['limit']);
+                if ($e->status === 429) { array_pop($route['history']); }
                 if ($e->status !== 429 && $intent['purpose'] === 'scan') { $this->state['scan']['paused'] = true; }
                 $this->alert('live-create-rejected', '⚠️ API ایجاد تست را رد کرد (HTTP ' . $e->status . '). IP مصرف نشد؛ محدودیت یا تنظیمات را بررسی کنید.');
             } else {

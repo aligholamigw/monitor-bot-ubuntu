@@ -10,14 +10,14 @@ interface Gateway
     public function records(string $domain): array;
     public function patch(string $id, string $ip): void;
     public function telegram(string $method, array $data): array;
-    public function liveMeta(): array;
-    public function liveCreate(array $body): array;
-    public function liveJob(string $id): array;
+    public function liveMeta(bool $backup = false): array;
+    public function liveCreate(array $body, bool $backup = false): array;
+    public function liveJob(string $id, bool $backup = false): array;
 }
 
 final class HttpFailure extends RuntimeException
 {
-    public function __construct(public int $status, public int $retryAfter = 0, public int $curlCode = 0)
+    public function __construct(public int $status, public int $retryAfter = 0, public int $curlCode = 0, public bool $notModified = false)
     {
         parent::__construct($curlCode ? "cURL {$curlCode}" : "HTTP {$status}");
     }
@@ -62,7 +62,9 @@ final class Network implements Gateway
         curl_close($curl);
         // Do not log URLs, headers or response bodies: they can contain credentials.
         if ($failed || $status < 200 || $status >= 300) {
-            throw new HttpFailure((int)$status, $retryAfter, $curlCode);
+            $notModified = $status === 400 && is_string($raw)
+                && str_starts_with(json_decode($raw, true)['description'] ?? '', 'Bad Request: message is not modified');
+            throw new HttpFailure((int)$status, $retryAfter, $curlCode, $notModified);
         }
         $data = json_decode($raw, true, 128, JSON_THROW_ON_ERROR);
         if (!is_array($data)) {
@@ -71,15 +73,27 @@ final class Network implements Gateway
         return $data;
     }
     public function monitor(): array { return $this->request($this->config['monitor_url'], monitor: true); }
-    private function liveUrl(): string
+    public static function validateBackupUrl(string $url, string $primary): void
     {
-        $url = preg_replace('~/status(?:\?.*)?$~', '/live', $this->config['monitor_url']);
-        if ($url === $this->config['monitor_url']) { throw new RuntimeException('Invalid monitoring status URL.'); }
+        $parts = parse_url($url);
+        $main = parse_url($primary);
+        if (!is_array($parts) || !isset($parts['host']) || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+            || isset($parts['user']) || isset($parts['fragment']) || !str_ends_with($parts['path'] ?? '', '/status')
+            || ($parts['path'] ?? '') === ($main['path'] ?? null)) {
+            throw new InvalidArgumentException('Use a distinct HTTP or HTTPS Status URL for the backup API.');
+        }
+    }
+
+    private function liveUrl(bool $backup): string
+    {
+        $status = $backup ? ($this->config['backup_monitor_url'] ?? '') : $this->config['monitor_url'];
+        $url = preg_replace('~/status(?:\?.*)?$~', '/live', $status);
+        if ($url === $status) { throw new RuntimeException('Invalid monitoring status URL.'); }
         return $url;
     }
-    public function liveMeta(): array { return $this->request($this->liveUrl(), monitor: true); }
-    public function liveCreate(array $body): array { return $this->request($this->liveUrl(), 'POST', $body, monitor: true); }
-    public function liveJob(string $id): array { return $this->request($this->liveUrl() . '/' . rawurlencode($id), monitor: true); }
+    public function liveMeta(bool $backup = false): array { return $this->request($this->liveUrl($backup), monitor: true); }
+    public function liveCreate(array $body, bool $backup = false): array { return $this->request($this->liveUrl($backup), 'POST', $body, monitor: true); }
+    public function liveJob(string $id, bool $backup = false): array { return $this->request($this->liveUrl($backup) . '/' . rawurlencode($id), monitor: true); }
     private function cf(string $path, string $method = 'GET', ?array $body = null): array
     {
         $data = $this->request('https://api.cloudflare.com/client/v4/zones/' . rawurlencode($this->config['cloudflare_zone_id']) . '/dns_records' . $path,
@@ -541,7 +555,7 @@ final class App
                 $dns[$domain]['content'] = $t['current_ip'];
                 continue;
             }
-            if (!$this->state['dry_run'] && $now < $this->state['live']['blocked_until']
+            if (empty($this->config['backup_monitor_url']) && !$this->state['dry_run'] && $now < $this->state['live']['blocked_until']
                 && !($this->state['live']['scan_quota_wait'] ?? false)) {
                 $t['rotation_note'] = 'در انتظار در دسترس شدن تست لایو یا سهمیهٔ API.';
                 continue;

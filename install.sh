@@ -5,11 +5,13 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 switch_webhook=0
 import_state=''
+configure_backup=0
 while (($#)); do
     case "$1" in
+        --configure-backup) configure_backup=1; shift ;;
         --switch-webhook) switch_webhook=1; shift ;;
         --state) (($# >= 2)) || fail '--state requires the path to state.json.'; import_state="$2"; shift 2 ;;
-        -h|--help) printf '%s\n' 'Usage: sudo bash install.sh [--switch-webhook] [--state /path/to/state.json]'; exit ;;
+        -h|--help) printf '%s\n' 'Usage: sudo bash install.sh [--configure-backup] [--switch-webhook] [--state /path/to/state.json]'; exit ;;
         *) fail "Unknown argument: $1" ;;
     esac
 done
@@ -63,6 +65,12 @@ if [[ ! -e "$config_dir/config.php" ]]; then
     unset status_url bot_token admin_id zone_id cf_token template socks
 fi
 [[ -f "$config_dir/config.php" && ! -L "$config_dir/config.php" ]] || fail 'Invalid private config path.'
+if ((configure_backup)); then
+    [[ -r /dev/tty ]] || fail 'Configuring a backup API needs an interactive terminal.'
+    read -r -s -p 'Backup Monitoring Status URL (Enter to keep current): ' backup_url </dev/tty; printf '\n'
+    printf '%s' "$backup_url" | /usr/bin/php "$source_dir/deploy/configure.php" backup "$config_dir/config.php"
+    unset backup_url
+fi
 chown root:monitorbot "$config_dir/config.php"
 chmod 0640 "$config_dir/config.php"
 

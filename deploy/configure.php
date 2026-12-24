@@ -33,6 +33,16 @@ try {
         privateWrite($argv[3], json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
         exit(0);
     }
+    if (($argv[1] ?? '') === 'backup') {
+        require_once dirname(__DIR__) . '/src/app.php';
+        $config = require $argv[2];
+        $backup = trim((string)stream_get_contents(STDIN));
+        if ($backup === '') { exit(0); }
+        Network::validateBackupUrl($backup, $config['monitor_url']);
+        $config['backup_monitor_url'] = $backup;
+        privateWrite($argv[2], "<?php\ndeclare(strict_types=1);\nreturn " . var_export($config, true) . ";\n");
+        exit(0);
+    }
     if (($argv[1] ?? '') !== 'new') { exit(2); }
     $config = require dirname(__DIR__) . '/config.example.php';
     $values = explode("\0", (string)stream_get_contents(STDIN));

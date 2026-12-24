@@ -5,6 +5,7 @@ return [
     // Keep this directory OUTSIDE public_html. See README.fa.md.
     'data_dir' => __DIR__ . '/var',
     'monitor_url' => 'http://MONITOR_HOST:PORT/api/u/CHANGE_ME/status?hours=1',
+    'backup_monitor_url' => '', // Optional private Status URL. Used for Live tests only.
     'source_name' => 'sub.zarvanta.com',
     'monitor_socks_proxy' => '', // Optional: socks5h://host:port, or credentials in this private file only.
     'domains' => ['ip1.arvesta.ir', 'ip2.arvesta.ir'],

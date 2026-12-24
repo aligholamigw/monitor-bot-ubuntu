@@ -30,5 +30,8 @@ function application(float $networkBudget = 45): array
     if ($liveWorkers !== ['mci-thr', 'mkh-thr', 'mtn-asiatech', 'mtn-mashhad'] || $liveChecks !== ['download', 'jitter', 'upload']) {
         throw new RuntimeException('Live testing requires the baseline workers and upload/download/jitter.');
     }
+    if (!empty($config['backup_monitor_url'])) {
+        Network::validateBackupUrl($config['backup_monitor_url'], $config['monitor_url']);
+    }
     return [$config, new Store($config['data_dir']), new Network($config, $networkBudget)];
 }
