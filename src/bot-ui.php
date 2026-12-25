@@ -1,12 +1,15 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__ . '/pool-ui.php';
 
 trait BotUi
 {
+    use PoolUi;
+
     private function keyboard(array $rows): array
     {
         return ['inline_keyboard' => array_map(
-            fn($row) => array_map(fn($button) => ['text' => $button[0], 'callback_data' => $button[1]] + (isset($button[2]) ? ['style' => $button[2]] : []), $row),
+            fn($row) => array_map(fn($button) => ['text' => $button[0]] + (is_array($button[1]) ? $button[1] : ['callback_data' => $button[1]]) + (isset($button[2]) ? ['style' => $button[2]] : []), $row),
             $rows
         )];
     }
@@ -20,6 +23,8 @@ trait BotUi
         $data['chat_id'] = $this->config['telegram_chat_id'];
         if (isset($data['rich_message'])) {
             $rich = array_intersect_key($data, array_flip(['chat_id', 'message_id', 'rich_message']));
+            $rich['reply_markup'] = $data['rich_reply_markup'] ?? $data['reply_markup'];
+            unset($data['rich_reply_markup']);
             try {
                 $this->api->telegram(isset($rich['message_id']) ? 'editMessageText' : 'sendRichMessage', $rich);
                 return;
@@ -42,7 +47,7 @@ trait BotUi
         $this->api->telegram('sendMessage', $data);
     }
 
-    private function screen(string $text, array $rows, array $previous = [], bool $html = false, ?string $rich = null): void
+    private function screen(string $text, array $rows, array $previous = [], bool $html = false, ?string $rich = null, ?array $richRows = null): void
     {
         $markup = $this->keyboard($rows);
         $visible = $html ? html_entity_decode(strip_tags($text), ENT_QUOTES, 'UTF-8') : $text;
@@ -51,6 +56,7 @@ trait BotUi
         $data = ['text' => $text, 'reply_markup' => $markup];
         if ($html) { $data['parse_mode'] = 'HTML'; }
         if ($rich !== null) { $data['rich_message'] = ['html' => $rich, 'is_rtl' => true, 'skip_entity_detection' => true]; }
+        if ($richRows !== null) { $data['rich_reply_markup'] = $this->keyboard($richRows); }
         if (!empty($previous['message_id'])) { $data['message_id'] = (int)$previous['message_id']; }
         array_unshift($this->state['outbox'], $data);
     }
@@ -70,6 +76,8 @@ trait BotUi
             try { $this->api->telegram('answerCallbackQuery', ['callback_query_id' => $callback['id']]); }
             catch (Throwable $e) { /* The menu can still be updated after the callback expires. */ }
             $this->menuAction((string)($callback['data'] ?? ''), $message);
+        } elseif (is_array($message['document'] ?? null)) {
+            $this->importPoolDocument($message['document']);
         } elseif (is_string($message['text'] ?? null)) {
             $this->menuText(trim($message['text']));
         } else { return; }
@@ -122,7 +130,7 @@ trait BotUi
     {
         $prompts = [
             'input-scan' => ['scan', "یک IPv4 یا رنج بفرستید.\nنمونهٔ رنج: 104.16.0.0/24\nنمونهٔ بازه: 104.16.0.10-104.16.0.20"],
-            'input-add' => ['manual', "🧾 افزودن فهرست دستی\n\nتا ۱۰۰ نشانی IPv4 عمومی را با فاصله، ویرگول یا خط جدید بفرستید.\nبعد از ثبت، دکمهٔ «شروع تست» را بزنید."],
+            'input-add' => ['manual', "🧾 افزودن فهرست دستی\n\nتا ۱۰۰ نشانی IPv4 عمومی را در پیام بفرستید یا یک فایل ‎.txt‎ پیوست کنید. آدرس‌ها را با فاصله، ویرگول یا خط جدید جدا کنید.\nبعد از ثبت، دکمهٔ «شروع تست» را بزنید."],
             'input-proxy' => ['connection', "آدرس SOCKS5 مورد اعتماد را با پورت بفرستید.\nقالب: socks5h://proxy.example.com:1080\nبرای پروکسی دارای رمز، از فایل خصوصی config.php استفاده کنید."],
         ];
         unset($this->state['ui']['input']);
@@ -131,6 +139,14 @@ trait BotUi
             return;
         }
         unset($this->state['ui']['pool_confirmation']);
+        if (preg_match('/^pool-file-(page|add):([a-f0-9]{16}):([0-9]{1,5})$/D', $action, $match)) {
+            $this->poolFileAction($match[1], $match[2], (int)$match[3], $message);
+            return;
+        }
+        if (preg_match('/^pool-copy:([0-9]{1,7})$/D', $action, $match)) {
+            $this->poolCopyScreen((int)$match[1], $message);
+            return;
+        }
         if (preg_match('/^check-now:([01])$/D', $action, $match)) {
             $this->showMenu('status', $message, $this->requestCheck($this->config['domains'][(int)$match[1]]));
             return;
@@ -231,12 +247,16 @@ trait BotUi
             case 'manual':
                 $rows = [];
                 $text = $this->manualPanel($rows);
+                $file = $this->state['ui']['pool_file'] ?? null;
+                if ($file && $file['expires'] > time() && count($file['selected']) * 100 < count($file['ips'])) {
+                    $rows[] = [['📄 انتخاب بخش دیگر فایل', 'pool-file-page:' . $file['token'] . ':' . $file['page']]];
+                }
                 break;
             case 'pool':
                 $text = "📦 مخزن IP  ·  " . $this->readyCount() . " آماده\n\n" . $this->executeCommand('/pool', []);
                 $text .= "\n\n🧾 در صف دستی " . count($this->manualIPs());
                 array_unshift($rows, [['➕ افزودن فهرست', 'input-add'], ['🧾 صف و شروع تست', 'manual', 'primary']],
-                    [['➖ حذف IP', 'remove'], ['🔄 تازه‌سازی', 'pool']]);
+                    [['📋 فهرست و کپی IP', 'pool-copy:0'], ['➖ حذف IP', 'remove']]);
                 break;
             case 'dns':
                 $mode = $this->state['dry_run'] ? '🧪 شبیه‌سازی' : '⚡ واقعی';
@@ -315,7 +335,6 @@ trait BotUi
             foreach (explode("\n\n", $lines[1] ?? '') as $section) {
                 if (trim($section) !== '') { $rich .= '<p>' . nl2br($section, false) . '</p>'; }
             }
-            $rich .= self::embedded($rows);
         }
         $this->screen(($intro === '' ? '' : $intro . "\n\n") . $text, $rows, $message, true, $rich);
     }
@@ -387,7 +406,7 @@ trait BotUi
         return false;
     }
 
-    private function addPoolIPs(array $parts): void
+    private function addPoolIPs(array $parts, array $message = [], string $notice = ''): void
     {
         unset($this->state['ui']['pool_confirmation']);
         $ips = array_values(array_unique($parts));
@@ -406,13 +425,14 @@ trait BotUi
         }
         $summary = "{$added} IP وارد صف دستی شد." . ($protected ? "\n{$protected} IP در حال استفاده، تست یا رزرو بود." : '');
         if (count($parts) > count($ips)) { $summary .= "\nتکرارهای داخل پیام حذف شدند: " . (count($parts) - count($ips)); }
-        if (!$duplicates) { $this->showMenu('manual', [], $summary); return; }
+        if ($notice !== '') { $summary .= "\n" . $notice; }
+        if (!$duplicates) { $this->showMenu('manual', $message, $summary); return; }
         $token = bin2hex(random_bytes(8));
         $this->state['ui']['pool_confirmation'] = ['token' => $token, 'ips' => $duplicates, 'expires' => time() + 600];
         $list = implode("\n", array_slice($duplicates, 0, 20));
         if (count($duplicates) > 20) { $list .= "\n… و " . (count($duplicates) - 20) . ' مورد دیگر'; }
         $this->screen($summary . "\n\n" . count($duplicates) . " IP قبلاً ثبت شده‌اند. با تأیید، موارد ردشده برای تست مجدد به صف می‌روند. آدرس‌های آماده یا در صف تکرار نمی‌شوند.\n\n" . $list,
-            [[['✅ تأیید افزودن دوباره', 'pool-confirm:' . $token]], [['انصراف', 'pool-cancel:' . $token]]]);
+            [[['✅ تأیید افزودن دوباره', 'pool-confirm:' . $token]], [['انصراف', 'pool-cancel:' . $token]]], $message);
     }
 
     private function confirmPoolIPs(bool $confirm, string $token, array $message): void

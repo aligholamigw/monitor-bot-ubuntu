@@ -62,22 +62,6 @@ trait Dashboard
         return $table . '</table>';
     }
 
-    private static function embedded(array $rows): string
-    {
-        $html = '';
-        foreach ($rows as $row) {
-            $html .= '<tg-button-row align="right">';
-            foreach ($row as $button) {
-                [$label, $action] = $button;
-                $style = $button[2] ?? 'primary';
-                $html .= '<tg-button type="callback_data" data="' . self::html($action) . '" style="' . self::html($style)
-                    . '">' . self::html($label) . '</tg-button>';
-            }
-            $html .= '</tg-button-row>';
-        }
-        return $html;
-    }
-
     private function scanPhase(?array $range = null): string
     {
         $scan = $this->state['scan'];
@@ -143,15 +127,16 @@ trait Dashboard
     {
         $back = [['منوی اصلی', 'home', 'primary']];
         $intro = $notice === '' ? '' : '<p><b>' . self::html($notice) . '</b></p>';
+        $richRows = null;
         switch ($page) {
             case 'status':
                 $rows = [[['تازه‌سازی', 'status', 'primary'], ['اتصال API', 'connection', 'primary']]];
                 $rich = $this->domainStatus(true);
                 $fallback = $this->domainStatus();
+                $richRows = [...$rows, $back];
                 foreach ($this->config['domains'] as $i => $domain) {
                     $rows[] = [['الان تعویض کن · ' . $domain, 'check-now:' . $i, 'primary']];
                 }
-                $rich .= self::embedded([$rows[0], $back]);
                 break;
             case 'scan-ranges':
                 $rows = []; $rich = '<h2>مدیریت رنج‌ها</h2>';
@@ -163,32 +148,29 @@ trait Dashboard
                     $rich .= '<p>' . $line . '</p>';
                     $fallback .= "\n\n" . $line;
                     $rows[] = [['باز کردن ' . "\u{2066}" . $range['label'] . "\u{2069}", 'range-view:' . $this->scanRangeId($range), 'primary']];
-                    $rich .= self::embedded([end($rows)]);
                 }
                 if (!$rows) { $rich .= '<p>رنجی ثبت نشده است.</p>'; }
                 $rows[] = [['افزودن رنج', 'input-scan', 'success'], ['بازگشت به اسکن', 'scan', 'primary']];
-                $rich .= self::embedded([end($rows)]);
                 break;
             default:
                 $phase = $this->scanPhase();
                 $rows = [];
                 if ($control = $this->scanControls()) { $rows[] = $control; }
                 $rows[] = [['تازه‌سازی', 'scan', 'primary'], ['مدیریت رنج‌ها', 'scan-ranges', 'primary']];
-                $rich = '<h2>اسکن رنج‌ها</h2><p><b>' . self::html($phase) . '</b></p>' . self::embedded($rows);
+                $rich = '<h2>اسکن رنج‌ها</h2><p><b>' . self::html($phase) . '</b></p>';
                 $job = $this->state['live']['active'];
                 if (($job['purpose'] ?? '') === 'scan') {
                     $rich .= '<p>IP جاری ' . self::ltr($job['ip']) . ' · API ' . (!empty($job['backup']) ? 'پشتیبان' : 'اصلی') . '</p>';
                 }
                 $rich .= $this->progressTable($this->state['scan']['ranges']) . '<h3>سهمیهٔ ساعتی</h3>' . $this->quotaTable();
                 $rows[] = [['افزودن رنج', 'input-scan', 'success'], ['صف فهرست دستی', 'manual', 'primary']];
-                $rich .= self::embedded([end($rows), $back]);
                 // Only the progress bar uses monospace in the regular HTML view.
                 $parts = explode("\n", self::html($this->rangeProgress($this->state['scan']['ranges'])), 2);
                 $fallback = '<b>اسکن رنج‌ها</b>' . "\n" . self::html($phase) . "\n\n"
                     . '<code>' . $parts[0] . '</code>' . (isset($parts[1]) ? "\n" . $parts[1] : '');
         }
         $rows[] = $back;
-        $this->screen(($notice === '' ? '' : self::html($notice) . "\n\n") . $fallback, $rows, $message, true, $intro . $rich);
+        $this->screen(($notice === '' ? '' : self::html($notice) . "\n\n") . $fallback, $rows, $message, true, $intro . $rich, $richRows);
     }
 
     private function quotaTable(): string
@@ -218,15 +200,13 @@ trait Dashboard
             $rows[] = $this->scanControls();
         }
         $rows[] = [['تازه‌سازی', 'range-view:' . $id, 'primary'], ['فهرست رنج‌ها', 'scan-ranges', 'primary']];
-        $rich = '<h2>وضعیت رنج</h2><p>' . self::ltr($range['label']) . '</p><p><b>' . self::html($phase) . '</b></p>'
-            . self::embedded($rows);
+        $rich = '<h2>وضعیت رنج</h2><p>' . self::ltr($range['label']) . '</p><p><b>' . self::html($phase) . '</b></p>';
         if ($range['next'] <= $range['end']) {
             $rich .= '<p>' . ($running ? 'IP جاری ' : 'IP بعدی ') . self::ltr(long2ip($range['next'])) . '</p>';
         }
         $rich .= $this->progressTable([$range]);
         if (!$running) {
             $rows[] = [['شروع از ابتدا', 'range-restart:' . $id, 'primary'], ['حذف رنج', 'range-remove:' . $id, 'danger']];
-            $rich .= self::embedded([end($rows)]);
         }
         $this->screen('<b>وضعیت رنج</b>' . "\n" . self::ltr($range['label']) . "\n" . self::html($phase) . "\n\n"
             . self::html($this->rangeProgress([$range])), $rows, $message, true, $rich);
@@ -316,7 +296,8 @@ trait Dashboard
                 $text .= '<hr/><h3>' . self::ltr($domain) . '</h3><p>رکورد فعلی ' . self::ltr($t['current_ip'] ?? '—') . '</p>'
                     . self::table(['شبکه', 'وضعیت', 'عمر تست'], $netRows)
                     . '<footer>' . self::html($detail) . '</footer>'
-                    . self::embedded([[['الان تعویض کن', 'check-now:' . $index, 'primary']]]);
+                    . '<tg-button-row align="right"><tg-button type="callback_data" data="check-now:' . $index
+                    . '" style="primary">الان تعویض کن</tg-button></tg-button-row>';
                 if (!empty($t['rotation_note'])) { $text .= '<p>' . self::html($t['rotation_note']) . '</p>'; }
             } else {
                 $text .= "\n\n" . self::ltr($heading) . "\n<blockquote>" . implode("\n", $lines)

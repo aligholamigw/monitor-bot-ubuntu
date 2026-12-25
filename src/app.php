@@ -10,6 +10,7 @@ interface Gateway
     public function records(string $domain): array;
     public function patch(string $id, string $ip): void;
     public function telegram(string $method, array $data): array;
+    public function telegramFile(string $id, int $maxBytes): string;
     public function liveMeta(bool $backup = false): array;
     public function liveCreate(array $body, bool $backup = false): array;
     public function liveJob(string $id, bool $backup = false): array;
@@ -31,6 +32,13 @@ final class Network implements Gateway
     public function setMonitorProxy(?string $proxy): void { $this->monitorProxy = $proxy; }
     private function request(string $url, string $method = 'GET', ?array $body = null, array $headers = [], bool $monitor = false): array
     {
+        $data = json_decode($this->requestBody($url, $method, $body, $headers, $monitor), true, 128, JSON_THROW_ON_ERROR);
+        if (!is_array($data)) { throw new RuntimeException('Invalid API response.'); }
+        return $data;
+    }
+
+    private function requestBody(string $url, string $method, ?array $body, array $headers, bool $monitor, ?int $maxBytes = null): string
+    {
         if (!function_exists('curl_init')) {
             throw new RuntimeException('PHP cURL extension is required.');
         }
@@ -51,6 +59,14 @@ final class Network implements Gateway
             $options[CURLOPT_PROXY] = $this->monitorProxy ?? '';
             $options[CURLOPT_NOPROXY] = '';
         }
+        $download = '';
+        if ($maxBytes !== null) {
+            $options[CURLOPT_WRITEFUNCTION] = static function($ch, string $chunk) use (&$download, $maxBytes): int {
+                if (strlen($download) + strlen($chunk) > $maxBytes) { return 0; }
+                $download .= $chunk;
+                return strlen($chunk);
+            };
+        }
         curl_setopt_array($curl, $options);
         if ($body !== null) {
             curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($body, JSON_THROW_ON_ERROR));
@@ -66,12 +82,20 @@ final class Network implements Gateway
                 && str_starts_with(json_decode($raw, true)['description'] ?? '', 'Bad Request: message is not modified');
             throw new HttpFailure((int)$status, $retryAfter, $curlCode, $notModified);
         }
-        $data = json_decode($raw, true, 128, JSON_THROW_ON_ERROR);
-        if (!is_array($data)) {
-            throw new RuntimeException('Invalid API response.');
-        }
-        return $data;
+        return $maxBytes === null ? $raw : $download;
     }
+    public function telegramFile(string $id, int $maxBytes): string
+    {
+        $result = $this->telegram('getFile', ['file_id' => $id])['result'] ?? [];
+        $path = $result['file_path'] ?? '';
+        if (($result['file_size'] ?? 0) > $maxBytes || !is_string($path)
+            || !preg_match('~^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$~D', $path) || in_array(basename($path), ['.', '..'], true)) {
+            throw new RuntimeException('Invalid Telegram file response.');
+        }
+        return $this->requestBody('https://api.telegram.org/file/bot' . $this->config['telegram_token'] . '/' . $path,
+            'GET', null, [], false, $maxBytes);
+    }
+
     public function monitor(): array { return $this->request($this->config['monitor_url'], monitor: true); }
     public static function validateBackupUrl(string $url, string $primary): void
     {
@@ -256,10 +280,7 @@ final class App
                     . ' · مصرف‌شده/بازنشسته ' . (($counts['used'] ?? 0) + ($counts['retired'] ?? 0));
                 foreach (['complete' => '🟢 دانلود تأییدشده · اولویت اول', 'unknown' => '⚪ وضعیت دانلود نامشخص',
                     'fallback' => '🟡 گروه ذخیره · خطای تست دانلود'] as $group => $label) {
-                    $ips = $groups[$group];
-                    $reply .= "\n\n{$label} (" . count($ips) . ')';
-                    if ($ips) { $reply .= "\n" . implode("\n", array_slice($ips, 0, 15)); }
-                    if (count($ips) > 15) { $reply .= "\n… و " . (count($ips) - 15) . ' IP دیگر'; }
+                    $reply .= "\n{$label} (" . count($groups[$group]) . ')';
                 }
                 break;
             case '/threshold':
