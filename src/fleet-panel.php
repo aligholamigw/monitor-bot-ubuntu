@@ -141,7 +141,11 @@ final class FleetPanel {
         $report=$db->report((int)($input['days']??14),(string)($input['filter']??''));
         $metrics=$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll();
         $pub=dirname($base['fleet_key']).'/id_ed25519.pub';
-        return compact('states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        $reviews=[];
+        foreach ($db->get('reviews') as $fid=>$review) {
+            $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at']));
+        }
+        return compact('reviews','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }

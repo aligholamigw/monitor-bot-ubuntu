@@ -62,7 +62,7 @@ class InventorySsh
         }
     }
 
-    private function connect(array $host,?string $password=null,?string $script=null): array
+    private function connect(array $host,?string $password=null,?string $script=null,bool $shell=false): array
     {
         $known=tempnam($this->directory,'pin-');
         ensureFleet($known!==false,'فایل موقت کلید میزبان قابل ساخت نیست.');
@@ -76,7 +76,7 @@ class InventorySsh
                 '-o','CheckHostIP=no','-o','ConnectTimeout=4','-o','ConnectionAttempts=1',
                 '-o','NumberOfPasswordPrompts=1','-o','IdentityAgent=none','-o','ClearAllForwardings=yes',
                 '-o','IdentitiesOnly=yes','-p',(string)$host['port']);
-            $method=$password===null?['-o','BatchMode=yes','-i',$this->keyPath($host['id'])]
+            $method=$password===null?['-o','BatchMode=yes','-i',$this->keyPath($host['id']).($shell?'.shell':'')]
                 :['-o','PreferredAuthentications=password,keyboard-interactive','-o','PubkeyAuthentication=no'];
             array_push($args,...$method);
             array_push($args,$host['user'].'@'.$host['ip'],$script===null?'inventory-metrics':'/bin/sh -s');
@@ -172,6 +172,77 @@ mv -- "$tmp" .ssh/authorized_keys
 rm -f -- .ssh/monitor-inventory/@ID@.sh
 SH;
         $this->finish($this->connect($host,$password,strtr($script,['@ID@'=>$host['id'],'@PUBLIC@'=>$public])."\n"));
+    }
+
+    public function shellReady(string $id): bool
+    {
+        return is_file($this->keyPath($id).'.shell');
+    }
+
+    public function shellCommand(array $host,string $script): string
+    {
+        ensureFleet($this->shellReady($host['id']),'ابتدا ورود سریع SSH را برای این سرور فعال کنید.');
+        [$code,$output]=$this->finish($this->connect($host,null,$script,true));
+        ensureFleet($code===0,'اجرای دستور با کلید ترمینال تأیید نشد.');
+        return $output;
+    }
+
+    public function enableShell(array $host,string $password): void
+    {
+        $id=$host['id'];
+        $key=$this->keyPath($id).'.shell';
+        ensureFleet(!file_exists($key),'ورود سریع قبلاً فعال شده است.');
+        [$code]=$this->finish($this->start(['/usr/bin/ssh-keygen','-q','-t','ed25519','-N','','-f',$key,'-C','monitor-shell-'.$id]));
+        ensureFleet($code===0 && is_file($key.'.pub'),'ساخت کلید ترمینال ممکن نشد.');
+        $public=trim((string)file_get_contents($key.'.pub'));
+        ensureFleet(preg_match('~^ssh-ed25519 [A-Za-z0-9+/=]{60,80} monitor-shell-'.$id.'$~D',$public)===1,'کلید ترمینال معتبر نیست.');
+        $script=<<<'SH'
+set -eu
+cd "$HOME"
+[ ! -L .ssh ] && [ ! -L .ssh/authorized_keys ]
+umask 077
+exec 9>.ssh/monitor-inventory/.lock
+flock -x 9
+printf '\nrestrict,pty %s\n' '@KEY@' >> .ssh/authorized_keys
+echo shell-ready
+SH;
+        try {
+            [$status,$result]=$this->finish($this->connect($host,$password,str_replace('@KEY@',$public,$script)."\n"));
+            ensureFleet($status===0 && str_ends_with($result,'shell-ready'),'ثبت کلید ترمینال با رمز واردشده انجام نشد.');
+            ensureFleet($this->shellCommand($host,"echo key-ok\n")==='key-ok','ورود سریع تأیید نشد.');
+        } catch (Throwable $error) {
+            $this->forgetShell($id);
+            throw $error;
+        }
+    }
+
+    public function forgetShell(string $id): void
+    {
+        $key=$this->keyPath($id).'.shell';
+        foreach ([$key,$key.'.pub'] as $path) {
+            if (is_file($path)) { ensureFleet(unlink($path),'حذف کلید محلی ممکن نشد.'); }
+        }
+    }
+
+    public function revokeShell(array $host): void
+    {
+        $key=$this->keyPath($host['id']).'.shell';
+        $public=trim((string)file_get_contents($key.'.pub'));
+        ensureFleet(preg_match('~^ssh-ed25519 [A-Za-z0-9+/=]{60,80} monitor-shell-'.$host['id'].'$~D',$public)===1,'کلید معتبر نیست.');
+        $script=<<<'SH'
+set -eu
+cd "$HOME"
+[ ! -L .ssh ] && [ ! -L .ssh/authorized_keys ]
+umask 077
+exec 9>.ssh/monitor-inventory/.lock
+flock -x 9
+tmp=$(mktemp .ssh/.revoke.XXXXXX)
+awk '$0!="restrict,pty @KEY@"' .ssh/authorized_keys > "$tmp"
+mv -- "$tmp" .ssh/authorized_keys
+echo revoked
+SH;
+        ensureFleet($this->shellCommand($host,str_replace('@KEY@',$public,$script)."\n")==='revoked','لغو ورود تأیید نشد.');
+        $this->forgetShell($host['id']);
     }
 
     public static function metrics(string $raw): array

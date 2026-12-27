@@ -51,6 +51,9 @@ final class FleetStore {
             return ['hetzner'=>'','prefix'=>'Monitor-','p1'=>'','p2'=>'','zones'=>[], 'nodes'=>[],
                 'cdnToken'=>'','cdnZone'=>'','cdnTemplate'=>'','cdnMain'=>'','cdnBackup'=>'','revision'=>0];
         }
+        return $this->openSecret($raw);
+    }
+    public function openSecret(string $raw): array {
         $data=base64_decode($raw,true);
         $plain=sodium_crypto_secretbox_open(substr($data,24),substr($data,0,24),$this->key);
         ensureFleet($plain!==false,'باز کردن تنظیمات ممکن نیست.');
@@ -58,8 +61,11 @@ final class FleetStore {
     }
     public function saveSettings(array $c): void {
         $c['revision']++;
+        $this->set('settings',$this->seal($c));
+    }
+    public function seal(array $c): string {
         $nonce=random_bytes(24);
-        $this->set('settings',base64_encode($nonce.sodium_crypto_secretbox(json_encode($c,JSON_THROW_ON_ERROR),$nonce,$this->key)));
+        return base64_encode($nonce.sodium_crypto_secretbox(json_encode($c,JSON_THROW_ON_ERROR),$nonce,$this->key));
     }
     public static function visible(array $c): array {
         foreach (['hetzner','p1','p2','cdnToken','cdnTemplate','cdnMain','cdnBackup'] as $k) {

@@ -74,17 +74,21 @@ final class Diagnostics
         ] : []);
     }
 
-    public static function download(array $config, array $context): never
+    public static function download(array $config, array $context, int $hours=24): never
     {
         $now = time();
-        $from = $now-86400;
+        ensureFleet($hours>=1 && $hours<=144,'بازهٔ گزارش باید بین ۱ تا ۱۴۴ ساعت باشد.');
+        $from = $now-$hours*3600;
         $root = $config['data_dir'].'/diagnostics';
         $files = [];
         if (is_dir($root)) {
             $lock = @fopen($root.'/write.lock', 'c');
             if (!$lock || !flock($lock, LOCK_SH)) { throw new FleetError('باز کردن فایل گزارش ممکن نیست.'); }
             try {
-                foreach (array_unique([self::date($from), self::date($now)]) as $date) {
+                $dates=[self::date($from)];
+                for ($t=$from+86400;$t<$now;$t+=86400) { $dates[]=self::date($t); }
+                $dates[]=self::date($now);
+                foreach (array_unique($dates) as $date) {
                     foreach (['.jsonl.1', '.jsonl'] as $suffix) {
                         $file = $root.'/'.$date.$suffix;
                         if (is_file($file) && ($fd = @fopen($file, 'rb'))) {
@@ -103,7 +107,7 @@ final class Diagnostics
             while (ftell($fd)<$size && ($line = fgets($fd, self::MAX_LINE_BYTES+1))!==false) {
                 if (ftell($fd)>$size) { break; }
                 $entry = json_decode($line, true);
-                if (is_array($entry) && ($entry['ts']??0)>=$from) {
+                if (is_array($entry) && ($entry['ts']??0)>=$from && $entry['ts']<$now+1) {
                     echo $line;
                     $count++;
                 }

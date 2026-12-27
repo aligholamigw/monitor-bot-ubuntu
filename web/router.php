@@ -78,7 +78,7 @@ try {
             $nodes[]=array_intersect_key($node,array_flip(['name','hosts','dns','mode','edge','iface','threshold','reloads','drop','rebootOnOutage']));
         }
         Diagnostics::download($config,['fleet_nodes'=>$nodes,'fleet_last_beat'=>$db->get('beat',0),
-            'cdn_domains'=>$config['domains'],'cdn_monitor_max_age'=>$config['max_sample_age']??null]);
+            'cdn_domains'=>$config['domains'],'cdn_monitor_max_age'=>$config['max_sample_age']??null],(int)($d['hours']??24));
     }
     respond((new FleetPanel($db))->run($action,$d));
 } catch(Throwable $e) {

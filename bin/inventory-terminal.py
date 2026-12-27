@@ -43,7 +43,14 @@ class Terminal:
             raise TerminalError("مشخصات SSH معتبر نیست.")
         if not re.fullmatch(r"[a-z0-9-]+ [a-zA-Z0-9+/=]{40,1400}", key):
             raise TerminalError("کلید میزبان SSH معتبر نیست.")
-        if not isinstance(password, str) or not 1 <= len(password.encode()) <= 1024 or any(c in password for c in "\x00\r\n"):
+        use_key = password is None
+        if use_key:
+            if not re.fullmatch(r"[0-9a-f]{24}", host["id"]):
+                raise TerminalError("شناسهٔ سرور معتبر نیست.")
+            identity = "/var/lib/monitor-bot/inventory-keys/" + host["id"] + ".shell"
+            if not os.path.isfile(identity):
+                raise TerminalError("کلید ترمینال پیدا نشد.")
+        elif not isinstance(password, str) or not 1 <= len(password.encode()) <= 1024 or any(c in password for c in "\x00\r\n"):
             raise TerminalError("رمز SSH معتبر وارد کنید.")
 
         with tempfile.NamedTemporaryFile(mode="w", dir=RUNTIME, prefix="host-", delete=False) as known:
@@ -53,7 +60,8 @@ class Terminal:
         read_fd, write_fd = os.pipe()
         try:
             os.set_inheritable(read_fd, True)
-            os.write(write_fd, password.encode("utf-8") + b"\n")
+            if not use_key:
+                os.write(write_fd, password.encode("utf-8") + b"\n")
             child, master = pty.fork()
         except BaseException:
             os.close(read_fd)
@@ -65,17 +73,23 @@ class Terminal:
             try:
                 os.environ["TERM"] = "xterm-256color"
                 os.environ["SSH_ASKPASS_REQUIRE"] = "never"
-                os.execv("/usr/bin/sshpass", [
-                    "sshpass", "-d", str(read_fd), "/usr/bin/ssh", "-F", "/dev/null", "-tt",
+                args = [
+                    "/usr/bin/ssh", "-F", "/dev/null", "-tt",
                     "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
                     "-o", f"UserKnownHostsFile={self.known}", "-o", "CheckHostIP=no",
                     "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
-                    "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive",
-                    "-o", "PubkeyAuthentication=no", "-o", "IdentityAgent=none", "-o", "ClearAllForwardings=yes",
+                    "-o", "NumberOfPasswordPrompts=1", "-o", "IdentityAgent=none", "-o", "ClearAllForwardings=yes",
                     "-o", "EscapeChar=none",
                     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
                     "-p", str(port), f"{user}@{address}",
-                ])
+                ]
+                if use_key:
+                    os.close(read_fd)
+                    args[1:1] = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", identity]
+                    os.execv(args[0], args)
+                else:
+                    args[1:1] = ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
+                    os.execv("/usr/bin/sshpass", ["sshpass", "-d", str(read_fd), *args])
             except BaseException:
                 os._exit(126)
         os.close(read_fd)

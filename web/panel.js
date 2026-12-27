@@ -277,6 +277,12 @@ function servers() {
     card('آخرین رویدادها', events(data.report.events.slice(0, 4)), btn('همهٔ گزارش‌ها', 'reports'))
   );
 }
+function reviewBadge(ip) {
+  const review=data.reviews?.[ip.id];
+  if (!review) return '';
+  const label={wait:'نوبت تست',retry:'تلاش بعدی',red:'تأیید مجدد قطعی',green:'سالم',blocked:'احتمال فیلتری',checking:'در حال تست',hold:'نیازمند بررسی',cleanup:'پاکسازی',pending:'بررسی نتیجهٔ هتزنر'};
+  return '<small>'+esc(label[review.stage]||'')+(review.next?' · '+date(review.next):'')+'</small>';
+}
 function stock() {
   const floats=data.inventory.floats || [];
   const eligible=new Set(data.pool.map((f)=>f.id));
@@ -308,16 +314,16 @@ function stock() {
         ' · '+esc(dns?.error || (dns?.ip?'منتظر بازخوانی DNS':'در انتظار استعلام DNS')));
     }
     const sorted=[...ips].sort((a,b)=>Number(b.ip===dns?.ip)-Number(a.ip===dns?.ip) || a.ip.localeCompare(b.ip));
-    return card(ltr(name)+' '+tag(num(ips.length)+' شناور'),
-      '<p class="float-mapping">'+mapping+'</p>'+
+    return '<section class="float-owner"><header><h3>'+ltr(name)+'</h3>'+tag(num(ips.length)+' شناور')+
+      '<div class="float-mapping">'+mapping+'</div></header>'+
       lines(sorted,(ip)=>line(ip,fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
-        tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':''))));
+        tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)))+'</section>';
   }).join('');
   return card('شناورهای هتزنر',
     '<div class="float-overview"><span>آزاد <strong>'+num(free.length)+'</strong></span><span>آمادهٔ تعویض <strong>'+
     num(eligible.size)+'</strong></span><span>متصل <strong>'+num([...assigned.values()].flat().length)+
     '</strong></span><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
-    btn('بازخوانی هتزنر و DNS','inventory','','primary'))+
+    btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('تنظیم تست مجدد','inventory-subs'))+
     card('آی‌پی‌های آزاد',
       lines(free,(ip)=>line(ip,eligible.has(ip.id)?tag('آمادهٔ تعویض','good'):
         tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن'))))+
@@ -355,6 +361,7 @@ function bars(series, labels) {
     '</span></div>'
   );
 }
+let logHours=24;
 function reports() {
   const r = data.report,
     labels = Object.keys(r.daily).map((d) =>
@@ -362,8 +369,8 @@ function reports() {
     );
   return (
     card('لاگ عیب‌یابی',
-      '<p>جزئیات تصمیم‌ها، تست‌ها و عملیات ربات در ۲۴ ساعت اخیر. نام و IP سرورها در گزارش ثبت می‌شوند.</p>',
-      btn('دانلود لاگ ۲۴ ساعت اخیر', 'diagnostics-download', '', 'primary')) +
+      '<p>گزارش تصمیم‌ها، تست‌ها و عملیات ربات شامل نام و IP سرورهاست.</p><div class="log-range"><label>ساعت‌های اخیر<input id="log-hours" type="number" min="1" max="144" step="1" value="'+logHours+'"></label>'+
+      btn('دانلود لاگ', 'diagnostics-download', '', 'primary')+'</div>') +
     card(
       'تحلیل رخدادها',
       '<p>ساعت تهران • ' +
@@ -821,10 +828,12 @@ document.addEventListener('click', (e) => {
         }
         break;
       case 'diagnostics-download': {
+        const hours=Number($('#log-hours').value);
+        if (!Number.isInteger(hours)||hours<1||hours>144) throw Error('بین ۱ تا ۱۴۴ ساعت انتخاب کنید.');
         const response = await fetch('/api', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-CSRF': csrf },
-          body: JSON.stringify({ action: op }),
+          body: JSON.stringify({ action: op,hours }),
         });
         if (response.status === 401) gate();
         if (!response.ok) throw Error((await response.json()).error || 'دانلود گزارش ناموفق بود.');
@@ -957,6 +966,7 @@ document.addEventListener('click', (e) => {
   }, b);
 });
 document.addEventListener('change', (e) => {
+  if (e.target.id==='log-hours' && e.target.validity.valid) logHours=Number(e.target.value)||24;
   if (page === 'reports' && ['filter', 'days'].includes(e.target.name)) {
     if (e.target.name === 'days') days = Number(e.target.value);
     else filter = e.target.value;

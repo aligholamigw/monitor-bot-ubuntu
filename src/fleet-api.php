@@ -29,6 +29,7 @@ class FleetApi {
         $code=curl_getinfo($curl,CURLINFO_HTTP_CODE);
         ensureFleet($ok!==false,'خطای اتصال cURL '.curl_errno($curl));
         ensureFleet($code>=200 && $code<300,'خطای API • HTTP '.$code);
+        if ($method==='DELETE' && $code===204) { return []; }
         $out=json_decode($data,true);
         ensureFleet(is_array($out),'پاسخ JSON معتبر نیست.');
         return $out;
@@ -63,6 +64,25 @@ class FleetApi {
     public function hc(string $path,?array $body=null): array {
         ensureFleet($this->cfg['hetzner']!=='','توکن هتزنر وارد نشده است.');
         return $this->http('https://api.hetzner.cloud/v1/'.$path,$this->cfg['hetzner'],$body===null?'GET':'POST',$body,10);
+    }
+    public function retireFloat(int $id,bool $delete): void {
+        ensureFleet($id>0 && $this->cfg['hetzner']!=='','شناسهٔ شناور یا دسترسی هتزنر معتبر نیست.');
+        $url='https://api.hetzner.cloud/v1/floating_ips/'.$id;
+        if ($delete) { $this->http($url,$this->cfg['hetzner'],'DELETE'); return; }
+        $result=$this->http($url.'/actions/unassign',$this->cfg['hetzner'],'POST');
+        ensureFleet(in_array($result['action']['status']??'',['running','success'],true),'درخواست آزادسازی تأیید نشد.');
+    }
+
+    public function checkUnused(string $ip): void {
+        $zones=$this->cfg['zones'];
+        if (!empty($this->base['cloudflare_zone_id']) && !in_array($this->base['cloudflare_zone_id'],array_column($zones,'id'),true)) {
+            $zones[]=['id'=>$this->base['cloudflare_zone_id'],'token'=>$this->base['cloudflare_token']];
+        }
+        foreach ($zones as $z) {
+            if (empty($z['id'])) { continue; }
+            $result=$this->http('https://api.cloudflare.com/client/v4/zones/'.rawurlencode($z['id']).'/dns_records?type=A&content='.rawurlencode($ip).'&per_page=1',$z['token']);
+            ensureFleet(($result['success']??false)===true && ($result['result']??null)===[] && ($result['result_info']['total_count']??null)===0,'این IP هنوز در DNS استفاده می‌شود یا پاسخ ناقص است.');
+        }
     }
     private function listing(string $resource): array {
         $all=[];

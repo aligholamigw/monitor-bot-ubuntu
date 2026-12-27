@@ -49,15 +49,29 @@ function hostRing(label,value,tone) {
 }
 
 function hostTrend(id) {
-  const history=hostView.history.get(id) || [];
-  if (history.length<2) return '';
-  const start=history[0].at;
-  const elapsed=Math.max(1,history.at(-1).at-start);
-  const series=(metric)=>history.map((point)=>
-    ((point.at-start)*240/elapsed).toFixed(1)+','+(29-point[metric]*0.25).toFixed(1)).join(' ');
-  return '<div class="host-trend"><svg viewBox="0 0 240 32" preserveAspectRatio="none" role="img" aria-label="روند کوتاه پردازنده و رم">'+
-    '<path d="M0 30H240"/><polyline class="cpu" points="'+series('cpu')+'"/><polyline class="ram" points="'+series('ram')+'"/>'+
-    '</svg></div>';
+  const all=hostView.history.get(id)||[];
+  const rows=all.filter(p=>Number.isFinite(p.rx)&&Number.isFinite(p.tx));
+  const latest=rows.at(-1);
+  const head='<div class="net-key"><strong>ترافیک شبکه</strong><span class="rx">دریافت</span><span class="tx">ارسال</span></div>';
+  if (rows.length<2) return head+'<div class="net-wait">'+(latest?'در انتظار نمونهٔ دوم برای رسم نمودار':'در انتظار نمونهٔ شبکه')+'</div>';
+  const start=rows[0].at, elapsed=latest.at-start;
+  const values=rows.flatMap(p=>[p.rx,p.tx]);
+  const min=Math.min(...values),max=Math.max(...values),pad=Math.max((max-min)*.15,max*.01,1);
+  const low=Math.max(0,min-pad),high=max+pad;
+  const paths=['rx','tx'].map(k=>{
+    const points=rows.map(p=>[((p.at-start)*310/elapsed+5).toFixed(1),(76-68*(p[k]-low)/(high-low)).toFixed(1)]);
+    return '<polyline class="'+k+'" points="'+points.join(' ')+'"/>'+points.map(([x,y],i)=>
+      '<circle class="'+k+'" cx="'+x+'" cy="'+y+'" r="'+(i===rows.length-1?3:1.7)+'"><title>'+date(rows[i].at,false)+' · '+hostRate(rows[i][k])+'</title></circle>').join('');
+  }).join('');
+  return head+'<div class="net-chart" dir="ltr"><div class="net-scale">'+ltr(hostRate(high))+ltr(hostRate(low))+'</div>'+
+    '<svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="نرخ دریافت و ارسال شبکه">'+
+    '<path d="M5 8H315 M5 42H315 M5 76H315"/>'+paths+'</svg></div><div class="net-times">'+
+    '<span>اکنون</span><span>'+num(elapsed)+' ثانیه پیش</span></div>';
+}
+
+function hostMetric(key,title,bytes) {
+  const glyph={rx:'M12 4v16m-7-7 7 7 7-7',tx:'M12 20V4m-7 7 7-7 7 7',read:'M4 16h16v5H4zM12 3v9m-4-4 4 4 4-4',write:'M4 16h16v5H4zM12 12V3m-4 4 4-4 4 4'}[key];
+  return '<div class="'+key+'"><dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+glyph+'"/></svg>'+title+'</dt><dd>'+ltr(hostRate(bytes))+'</dd></div>';
 }
 
 function hostFoldButton(key,closed,label) {
@@ -83,18 +97,17 @@ function hostCard(host) {
     ${closed?'':`<div class="host-card-usage ${pending && !sample.at?'host-skeleton':''}">
       <div class="host-meters">${hostRing('پردازنده',sample.cpu,'cpu')}${hostRing('رم',sample.ram,'ram')}</div>
       <dl class="host-rates">
-        <div><dt>↓ دریافت</dt><dd>${ltr(hostRate(sample.rx))}</dd></div>
-        <div><dt>↑ ارسال</dt><dd>${ltr(hostRate(sample.tx))}</dd></div>
-        <div><dt>خواندن دیسک</dt><dd>${ltr(hostRate(sample.read))}</dd></div>
-        <div><dt>نوشتن دیسک</dt><dd>${ltr(hostRate(sample.write))}</dd></div>
+        ${hostMetric('rx','دریافت',sample.rx)}${hostMetric('tx','ارسال',sample.tx)}
+        ${hostMetric('read','خواندن دیسک',sample.read)}${hostMetric('write','نوشتن دیسک',sample.write)}
       </dl>
     </div>
     ${hostTrend(host.id)}
     <div class="host-card-note ${error?'bad':''}">${error ? esc(error)+(sample.at?' · آخرین نمونه '+date(sample.at,false):'')
       : 'زمان روشن‌بودن ' + hostUptime(sample.uptime) + (sample.at ? ' · '+date(sample.at,false) : '')}</div>
+    <div class="host-bind">${host.node?esc(cfg.nodes[host.node]?.name||'پیوند نیازمند بررسی')+' · '+ltr(cfg.nodes[host.node]?.dns):host.entry?'کانفیگ ثبت شد · بدون پیوند پایش':'بدون پیوند پایش'} ${btn('پیوند و کانفیگ','inventory-link',host.id)}</div>
     <div class="host-card-actions">
-      ${btn('ورود SSH','inventory-terminal',host.id,'primary')}
-      ${btn('تازه‌سازی','inventory-one',host.id)}${btn('مدیریت','inventory-edit',host.id)}
+      ${btn(host.shell?'SSH سریع':'ورود SSH','inventory-terminal',host.id,'primary')}
+      ${btn('تازه‌سازی','inventory-one',host.id)}${btn('مدیریت','inventory-edit',host.id)}${btn('ری‌بوت','inventory-reboot',host.id,'danger')}
     </div>`}
   </article>`;
 }
@@ -129,7 +142,7 @@ function hostCards() {
 function inventoryPage() {
   return `<section class="host-overview">
     <div class="host-intro"><div><h2>آمار لحظه‌ای سرورها</h2><p>آمار کارت‌های همین صفحه تا وقتی باز و قابل مشاهده باشد به‌روز می‌شود.</p></div>
-      ${btn('＋ افزودن سرور','inventory-add','','primary')}</div>
+      <div class="row">${btn('اشتراک‌ها و بازیابی IP','inventory-subs')}${btn('＋ افزودن سرور','inventory-add','','primary')}</div></div>
     <div class="host-toolbar"><label><span>جست‌وجوی سرور</span><input id="host-search" type="search" autocomplete="off" placeholder="نام یا آدرس IP" value="${esc(hostView.query)}"></label>
       <span id="host-count">${num(hostView.hosts.length)} سرور</span>
       <span id="host-activity" role="status"></span></div>
@@ -184,8 +197,8 @@ async function refreshHosts(ids = sampledHosts().map((host)=>host.id)) {
             hostView.stats.set(id,sample);
             hostView.errors.delete(id);
             const history=hostView.history.get(id) || [];
-            if (history.at(-1)?.at!==sample.at && Number.isFinite(sample.cpu) && Number.isFinite(sample.ram)) {
-              hostView.history.set(id,[...history.slice(-11),sample]);
+            if (history.at(-1)?.at!==sample.at && Number.isFinite(sample.rx) && Number.isFinite(sample.tx)) {
+              hostView.history.set(id,[...history.filter(p=>sample.at-p.at<=600 && p.iface===sample.iface && (!Number.isFinite(p.uptime)||p.uptime<=sample.uptime) && sample.at-history.at(-1).at<=75).slice(-23),sample]);
             }
           } else hostView.errors.set(id,sample?.error || 'نمونه‌ای دریافت نشد.');
           hostView.pending.delete(id);
@@ -331,7 +344,7 @@ function hostConfirm(proof) {
     <form id="inventory-enroll" class="host-form">
       <label class="host-checkbox"><input type="checkbox" name="confirmed" required> اثرانگشت را بررسی کردم و یکسان است.</label>
       <label>رمز SSH<input name="password" type="password" autocomplete="new-password" required></label>
-      <p>رمز برای ثبت کلید محدود به خواندن آمار استفاده می‌شود.</p>
+      ${shellConsent()}
       <div class="actions"><button class="primary">ثبت و آزمون اتصال</button>${btn('بازگشت','inventory-back')}</div>
     </form>`);
 }
@@ -353,6 +366,8 @@ async function hostAction(op,id) {
     case 'inventory-move-panel':
       if (host) await moveHost(id,hostPanel(host)===1?2:1);
       return;
+    case 'inventory-subs': return subscriptions(await api('inventory-catalog'));
+    case 'inventory-link': return linkHost(host,await api('inventory-catalog'));
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
     case 'inventory-one': refreshHosts([id]); return;
@@ -368,8 +383,20 @@ async function hostAction(op,id) {
         <label>نام نمایشی<input name="name" value="${esc(host.name)}" maxlength="80" required></label>
         <div class="actions"><button class="primary">ذخیرهٔ نام</button>
         ${btn('انتقال به پنل '+num(hostPanel(host)===1?2:1),'inventory-move-panel',id)}
+        ${host.shell?btn('لغو ورود سریع','inventory-revoke',id):''}
         ${btn('حذف سرور','inventory-remove',id,'danger')}</div></form>`);
       return;
+    case 'inventory-revoke':
+      if (!confirm('کلید ترمینال از سرور و پنل حذف شود؟')) return;
+      await api(op,{id,confirm:true}); modal.close(); return openInventory();
+    case 'inventory-reboot': {
+      const preview=await api('inventory-reboot-preview',{id});
+      if (confirm(preview.message)) {
+        const result=await api(op,{id,confirm:preview.token});
+        toast(result.message);
+      }
+      return;
+    }
     case 'inventory-remove':
       if (!host || !confirm('«'+host.name+'» و کلید محلی مانیتورینگ آن حذف شود؟')) return;
       await api(op,{id});
@@ -380,11 +407,30 @@ async function hostAction(op,id) {
       await openInventory();
       return;
     case 'inventory-terminal':
-      if (host) promptTerminal(host);
+      if (!host) return;
+      if (!host.shell) return promptTerminal(host);
+      stopHostReads();
+      dialog('ورود سریع', '<div id="terminal-open">اتصال به '+esc(host.name)+'…</div>');
+      return openTerminal(host,null);
   }
 }
 
 async function hostSubmit(form,formName,values) {
+  if (formName.startsWith('inventory-sub-')) {
+    const result=await api('inventory-refresh-sub',{panel:values.panel,url:values.url});
+    subscriptions(result);
+    toast('کانفیگ‌های پنل '+num(values.panel.slice(1))+' به‌روز شدند.');
+    return;
+  }
+  if (formName==='inventory-bind') {
+    const target=hostResult(values.id);
+    if (values.policy!=='off') {
+      const warning={audit:'فقط آزمایش و گزارش',release:'آزادسازی خودکار شناور سالم',delete:'آزادسازی سالم و حذف دائمی شناور با دو تست فیلتری از هتزنر'}[values.policy];
+      if (!confirm(target.name+' • '+warning+'\nکانفیگ خصوصی برای تست به سرویس Live ربات ارسال می‌شود. در صورت استفاده از HTTP، مسیر ارسال رمزگذاری نمی‌شود. این آدرس‌ها باید فقط متعلق به همین سرویس باشند. ادامه می‌دهید؟')) return;
+    }
+    await api('inventory-link',{...values,confirm:true});
+    modal.close(); toast('پیوند ذخیره شد.'); return openInventory();
+  }
   if (formName==='inventory-inspect') {
     hostConfirm(await api(formName,values));
     return;
@@ -395,7 +441,7 @@ async function hostSubmit(form,formName,values) {
     const password=values.password;
     form.elements.password.value='';
     const result=await api(formName,{...proof.host,hostKey:proof.key,fingerprint:proof.fingerprint,
-      confirmed:values.confirmed==='on',password});
+      confirmed:values.confirmed==='on',shell:values.shell==='on',password});
     hostView.stats.set(result.host.id,result.sample);
     modal.close();
     toast('سرور ثبت شد و خواندن آمار تأیید شد.');
@@ -405,7 +451,13 @@ async function hostSubmit(form,formName,values) {
   if (formName==='terminal-open') {
     const password=values.password;
     form.elements.password.value='';
-    await openTerminal(hostResult(values.id),password);
+    const host=hostResult(values.id);
+    if (values.shell==='on') {
+      await api('inventory-shell',{id:host.id,password,confirm:true});
+      host.shell=true;
+      drawHosts();
+    }
+    await openTerminal(host,host.shell?null:password);
     return;
   }
   await api(formName,values);
@@ -426,13 +478,17 @@ function loadTerminalAssets() {
   return terminalAssets;
 }
 
+function shellConsent() {
+  return '<label class="host-checkbox"><input type="checkbox" name="shell"> فعال‌سازی ورود سریع با کلید جداگانه</label><small>رمز ذخیره نمی‌شود. با فعال‌سازی، هر کس به حساب مدیریت پنل دسترسی داشته باشد می‌تواند با همین کاربر ترمینال باز کند. از بخش مدیریت قابل لغو است.</small>';
+}
+
 function promptTerminal(host) {
   stopHostReads();
   dialog('ورود SSH به '+esc(host.name),
     `<p>${ltr(host.user+'@'+host.ip+' · '+host.port)}</p>
      <form id="terminal-open" class="host-form"><input name="id" type="hidden" value="${esc(host.id)}">
        <label>رمز SSH این نشست<input name="password" type="password" autocomplete="new-password" required></label>
-       <div class="actions"><button class="primary">باز کردن ترمینال</button>${btn('انصراف','close')}</div>
+       ${shellConsent()}<div class="actions"><button class="primary">باز کردن ترمینال</button>${btn('انصراف','close')}</div>
      </form>`);
 }
 
@@ -539,3 +595,49 @@ modal.addEventListener('close',()=>{
   current.term.dispose();
   modal.classList.remove('terminal-dialog');
 });
+
+function subscriptions(catalog) {
+  dialog('اشتراک‌های پایش', '<p>لینک هر پنل را یک بار ثبت کنید. برای خواندن نسخهٔ تازه، همان دکمه را با کادر خالی بزنید.</p>'+
+    ['p1','p2'].map(p=>{
+      const sub=catalog.subscriptions[p];
+      return '<form class="host-form sub-form" id="inventory-sub-'+p+'"><input type="hidden" name="panel" value="'+p+'">'+
+        '<h3>پنل '+num(p[1])+' · '+num(sub.count)+' کانفیگ</h3>'+
+        secret('url','لینک خصوصی اشتراک',{url:sub.at})+'<div class="row"><button class="primary">'+(sub.at?'به‌روزرسانی':'دریافت کانفیگ‌ها')+'</button><small>'+date(sub.at)+'</small></div>'+
+        (sub.count?'<details><summary>کانفیگ‌ها و نام در پایش</summary>'+catalog.entries.filter(x=>x.panel===p).map(configDetails).join('')+'</details>':'')+'</form>';
+    }).join('')+'<p class="tip">برای انتخاب کانفیگ و سیاست تست یک ساعت بعد، در بخش سرورها روی «پیوند و کانفیگ» بزنید.</p>');
+}
+function configDetails(x) {
+  return '<div class="sub-detail"><strong>'+esc(x.name||'VLESS')+'</strong>'+ltr(x.host+':'+x.port)+
+    '<small>پایش '+num(x.panel[1])+' · '+(x.monitor.length?x.monitor.map(m=>esc(m.name)+' '+ltr(m.ip)).join('، '):'تطبیق فعالی یافت نشد')+'</small></div>';
+}
+function linkHost(host,catalog) {
+  const server=data.inventory.servers?.find(s=>s.ip===host.ip);
+  const suggested=server && entries().find(([,n])=>n.serverId===server.id)?.[0];
+  const options=Object.fromEntries(entries().map(([id,n])=>[id,n.name+' · '+n.dns+(id===suggested?' ✓':'')]));
+  dialog('پیوند '+esc(host.name),'<form class="host-form" id="inventory-bind">'+
+    '<input type="hidden" name="id" value="'+esc(host.id)+'">'+
+    '<label>سرور پایش‌شده'+select('node',{'':'بدون پیوند',...options},host.node??suggested??'')+'</label>'+
+    '<small>'+(suggested?'پیشنهاد بر اساس IP اصلی هتزنر است. اثر انگشت هنگام ثبت بررسی می‌شود.':'اگر مقصد در فهرست نیست ابتدا آن را در پایش سرورها ثبت کنید.')+'</small>'+
+    '<div id="sub-pick"></div><div id="sub-info"></div>'+
+    '<label>شناورهای قبلی این سرور'+select('policy',{off:'خاموش',audit:'فقط تست و گزارش',release:'آزادسازی سالم‌ها',delete:'آزادسازی سالم‌ها و حذف دائمی فیلترشده‌ها'},host.policy||'off')+'</label>'+
+    '<small>یک ساعت پس از کنار رفتن از DNS، آدرس قبلی با کانفیگ انتخابی روی پنج شبکه تست می‌شود. حذف دائمی به دو تست مستقل نیاز دارد. اگر نتیجه قطعی نباشد آدرس حفظ می‌شود.</small>'+
+    '<div class="actions"><button class="primary">ذخیرهٔ پیوند</button>'+btn('مدیریت اشتراک‌ها','inventory-subs')+'</div></form>');
+  const form=$('#inventory-bind');
+  const update=()=>{
+    const n=cfg.nodes[form.elements.node.value];
+    const choices=catalog.entries.filter(x=>!n||n.hosts.includes(x.panel+':'+x.host));
+    choices.sort((a,b)=>Number(b.monitor.some(m=>m.ip===host.ip))-Number(a.monitor.some(m=>m.ip===host.ip))||
+      Number(b.monitor.length>0)-Number(a.monitor.length>0)||Number(a.panel[1]!==String(hostPanel(host)))-Number(b.panel[1]!==String(hostPanel(host))));
+    const list=Object.fromEntries(choices.map(x=>[x.id,'پنل '+num(x.panel[1])+' · '+x.host+':'+x.port+' · '+x.name]));
+    const preferred=choices.find(x=>x.id===host.entry)||choices.find(x=>x.monitor.some(m=>m.ip===host.ip))||(choices.length===1?choices[0]:null);
+    $('#sub-pick').innerHTML='<label>کانفیگ تست'+select('entry',{'':'بدون کانفیگ',...list},preferred?.id||'')+'</label>';
+    const show=()=>{
+      const choice=choices.find(x=>x.id===form.elements.entry.value);
+      $('#sub-info').innerHTML=choice?configDetails(choice):'<small>'+(choices.length?'برای دیدن نام مانیتورینگ، کانفیگ را انتخاب کنید.':'اشتراک را به‌روز کنید و آدرس‌های پایش را بررسی کنید.')+'</small>';
+    };
+    form.elements.entry.onchange=show;
+    show();
+  };
+  form.elements.node.onchange=update;
+  update();
+}

@@ -14,6 +14,10 @@ while (true) {
             $now=time();
             if (!$engine->watchReboots($now) && !$engine->maintainPasarGuard($now)) {
                 $engine->maintainFloating($now);
+                if (time()-$now<2) {
+                    try { (new FleetReview($db,$engine->api))->maintain(time()); }
+                    catch (Throwable $e) { Diagnostics::write($base,'fleet.review_worker',Diagnostics::error($e)); }
+                }
             }
         });
     } catch (FleetError) {

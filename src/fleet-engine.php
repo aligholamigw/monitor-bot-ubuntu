@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__.'/fleet-api.php';
+require_once __DIR__.'/fleet-review.php';
 require_once __DIR__.'/fleet-signals.php';
 require_once __DIR__.'/fleet-recovery.php';
 require_once __DIR__.'/fleet-floating-sync.php';
@@ -108,7 +109,7 @@ final class FleetEngine {
             && $fresh['ip']===$new && $fresh['name']===$candidate['name'],'وضعیت IP انتخابی تغییر کرد.');
         ensureFleet(self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time())),
             'تست‌ها پیش از تخصیص منقضی شدند.');
-        $job=['old'=>$old,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
+        $job=['old'=>$old,'previousFid'=>array_values($assigned)[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
         $used[$new]=$used[$old]=$id;
         $db->db->beginTransaction();
         try {
@@ -153,6 +154,8 @@ final class FleetEngine {
         $db->db->beginTransaction();
         try {
             $db->set('state:'.$id,$st); $db->set('job:'.$id,[]);
+            $db->set('retired:'.$job['new'],['active'=>true,'id'=>'']);
+            $db->set('retired:'.$job['old'],['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>time(),'dns'=>$n['dns']]);
             $db->event($n['name'],'rotate',$n['dns']."\n".$job['old'].' → '.$job['new'].' • DNS تأیید شد');
             $db->db->commit();
         } catch(Throwable $e) { $db->db->rollBack(); throw $e; }

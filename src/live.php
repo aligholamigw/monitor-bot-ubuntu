@@ -317,13 +317,24 @@ trait LiveOperations
         }
     }
 
-    private function liveFinished(LiveVerdict $verdict, int $now, string $reason): void
+    private function liveFinished(LiveVerdict $verdict, int $now, string $reason, array $job=[]): void
     {
         $active = $this->state['live']['active']; if (!$active) { return; }
         $ip = $active['ip']; $purpose = $active['purpose']; $domain = $active['domain'] ?? null;
         if (($active['template_hash'] ?? '') !== $this->templateHash()) {
             $verdict = LiveVerdict::Inconclusive;
             $reason = 'قالب کانفیگ هنگام تست تغییر کرد';
+        }
+        if ($purpose==='floating') {
+            $this->state['live']['active']=null;
+            $this->save();
+            if (isset($this->config['fleet_key'])) {
+                $answer=FleetReview::verdict($verdict,$job);
+                $db=new FleetStore($this->config);
+                $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now]);
+                Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag']]);
+            }
+            return;
         }
         $passed = in_array($verdict, [LiveVerdict::Green, LiveVerdict::GreenWithDownloadError], true);
         Diagnostics::write($this->config,'cdn.live_verdict',[
@@ -558,7 +569,7 @@ trait LiveOperations
                                 'workers'=>$a['workers']??[],'done'=>(int)($job['workers_done']??0),'checks'=>$checks]);
                         }
                         $reason = $verdict === LiveVerdict::Unsuitable ? 'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
-                        $this->liveFinished($verdict, $now, $reason);
+                        $this->liveFinished($verdict, $now, $reason,$job);
                         return;
                     }
                 }
@@ -596,6 +607,10 @@ trait LiveOperations
             }
             if (!$intent) { $this->state['manual']['paused'] = true; $this->save(); }
         }
+        if (!$intent && isset($this->config['fleet_key']) && ($this->state['live']['review_after']??0)<=$now) {
+            $review=FleetReview::intent(new FleetStore($this->config),$now);
+            if ($review) { [$intent,$privateTemplate]=$review; }
+        }
         if (!$intent && !$this->state['scan']['paused']) {
             $ip = $this->scanIP();
             if ($ip !== null) { $intent = ['purpose' => 'scan', 'domain' => null, 'ip' => $ip]; }
@@ -608,16 +623,20 @@ trait LiveOperations
         $selection = $this->liveRoute($intent, $now);
         if ($selection === null) { return; }
         [$backup, $meta, $online] = $selection;
+        if ($intent['purpose']==='floating') {
+            $this->state['live']['review_after']=$now+60;
+            if (count($online)!==5) { $this->save(); return; }
+        }
         $route = &$this->state['live'];
         if ($backup) { $route = &$route['backup']; }
         unset($this->state['live']['waiting']);
         $tag = 'mb-' . bin2hex(random_bytes(10));
-        try { $source = VlessTemplate::source($this->config['live_template'], $intent['ip'], $tag); }
+        try { $source = VlessTemplate::source($privateTemplate??$this->config['live_template'], $intent['ip'], $tag); }
         catch (Throwable $e) { $this->alert('bad-template', '⛔ قالب کانفیگ VLESS نامعتبر است؛ فایل خصوصی config.php را بررسی کنید.'); $this->save(); return; }
         $active = $intent + ['backup' => $backup, 'route_id' => $backup ? hash('sha256', $this->config['backup_monitor_url']) : null, 'workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
             'created_at' => $now, 'poll_at' => $now + 10, 'phase' => 'submitting', 'template_hash' => $this->templateHash()];
         $this->state['live']['active'] = $active;
-        if ($intent['purpose'] !== 'preflight') { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
+        if (in_array($intent['purpose'],['manual','scan'],true)) { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
         $route['history'][] = $now;
         $this->state['live']['next_submit_at'] = $now + max(10, $this->config['live_interval_seconds'], (int)$meta['limits']['cooldown_s']);
         // Persist unique tag and spent quota BEFORE POST. Recover a lost response by recent jobs.
