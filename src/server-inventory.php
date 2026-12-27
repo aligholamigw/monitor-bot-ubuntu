@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__.'/inventory-ssh.php';
 require_once __DIR__.'/fleet-catalog.php';
+require_once __DIR__.'/server-telemetry.php';
 
 final class ServerInventory
 {
@@ -134,7 +135,16 @@ final class ServerInventory
         if ($action==='inventory-sample') {
             $ids=$input['ids']??[];
             ensureFleet(is_array($ids) && count($ids)>0 && count($ids)<=4,'در هر درخواست حداکثر چهار سرور بررسی می‌شوند.');
-            return ['samples'=>$this->ssh->samples(array_map($this->get(...),array_values(array_unique($ids))))];
+            $samples=$this->ssh->samples(array_map($this->get(...),array_values(array_unique($ids))));
+            try {
+                $telemetry=new ServerTelemetry($this->db);
+                foreach ($samples as $id=>$sample) {
+                    $telemetry->write('ssh:'.$id,time(),$sample,!isset($sample['error']));
+                }
+            } catch (Throwable $failure) {
+                Diagnostics::write($this->db->base,'telemetry.ssh_error',Diagnostics::error($failure));
+            }
+            return ['samples'=>$samples];
         }
         if ($action==='inventory-rename') {
             $host=$this->get($input['id']??null);

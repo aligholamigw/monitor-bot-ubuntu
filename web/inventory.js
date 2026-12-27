@@ -107,7 +107,7 @@ function hostCard(host) {
     <div class="host-bind">${host.node?esc(cfg.nodes[host.node]?.name||'پیوند نیازمند بررسی')+' · '+ltr(cfg.nodes[host.node]?.dns):host.entry?'کانفیگ ثبت شد · بدون پیوند پایش':'بدون پیوند پایش'} ${btn('پیوند و کانفیگ','inventory-link',host.id)}</div>
     <div class="host-card-actions">
       ${btn(host.shell?'SSH سریع':'ورود SSH','inventory-terminal',host.id,'primary')}
-      ${btn('تازه‌سازی','inventory-one',host.id)}${btn('مدیریت','inventory-edit',host.id)}${btn('ری‌بوت','inventory-reboot',host.id,'danger')}
+      ${btn('تاریخچه','inventory-history',host.id)}${btn('تازه‌سازی','inventory-one',host.id)}${btn('مدیریت','inventory-edit',host.id)}${btn('ری‌بوت','inventory-reboot',host.id,'danger')}
     </div>`}
   </article>`;
 }
@@ -141,8 +141,10 @@ function hostCards() {
 
 function inventoryPage() {
   return `<section class="host-overview">
-    <div class="host-intro"><div><h2>آمار لحظه‌ای سرورها</h2><p>آمار کارت‌های همین صفحه تا وقتی باز و قابل مشاهده باشد به‌روز می‌شود.</p></div>
+    <div class="host-intro"><div><h2>آمار سرورها</h2><p>تاریخچهٔ سه‌روزهٔ پاسارگارد و دوکو · اتصال SSH برای مدیریت سرورها</p></div>
       <div class="row">${btn('اشتراک‌ها و بازیابی IP','inventory-subs')}${btn('＋ افزودن سرور','inventory-add','','primary')}</div></div>
+    <div id="telemetry-sources"></div>
+    <h2>سرورهای ثبت‌شده با SSH</h2>
     <div class="host-toolbar"><label><span>جست‌وجوی سرور</span><input id="host-search" type="search" autocomplete="off" placeholder="نام یا آدرس IP" value="${esc(hostView.query)}"></label>
       <span id="host-count">${num(hostView.hosts.length)} سرور</span>
       <span id="host-activity" role="status"></span></div>
@@ -228,11 +230,13 @@ async function openInventory() {
   hostView.available=false;
   const ticket=hostView.ticket;
   render();
+  refreshTelemetry();
   try {
     const result=await api('inventory-list');
     if (page!=='hosts' || ticket!==hostView.ticket) return;
     hostView.hosts=result.hosts;
     hostView.available=true;
+    if (telemetryCache) telemetryNodes();
     hostView.offset={1:0,2:0};
     hostView.loading=false;
     drawHosts();
@@ -371,6 +375,7 @@ async function hostAction(op,id) {
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
     case 'inventory-one': refreshHosts([id]); return;
+    case 'inventory-history': return showTelemetry('ssh:'+id,host?.name||'سرور');
     case 'inventory-prev':
     case 'inventory-next':
       hostView.offset[id]+=op==='inventory-prev'?-hostPageSize:hostPageSize;

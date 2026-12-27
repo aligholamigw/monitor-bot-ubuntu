@@ -444,6 +444,36 @@ function rangeRow(r, paused) {
     '</div></div>'
   );
 }
+let manualPage=0;
+function manualQueueCard(c) {
+  const queue=c.manualQueue||[];
+  const active=c.manualActive;
+  const finished=Object.entries(c.manual?.results||{}).reverse();
+  const done=Object.values(c.manual?.stats||{}).reduce((sum,count)=>sum+count,0);
+  const live=active?[ [active,'testing'] ]:[];
+  const waiting=queue.map(ip=>[ip,'queued']);
+  const rows=[...waiting,...finished];
+  const pageSize=24;
+  manualPage=Math.max(0,Math.min(manualPage,Math.ceil(rows.length/pageSize)-1));
+  const labels={queued:'در صف',testing:c.manualPhase==='submitting'?'در حال ارسال به Live':'در حال تست',green:'آماده',fallback:'آمادهٔ ذخیره',failed:'رد شد',unknown:'نتیجه نامشخص',skipped:'در حال استفاده'};
+  const renderRow=([ip,status])=>'<li class="manual-ip '+status+'">'+btn(ip,'copy',ip)+'<span>'+labels[status]+'</span></li>';
+  const controls=btn('افزودن فهرست','manual')+
+    (queue.length||active?btn(c.manual?.paused?'شروع تست':'توقف پس از تست جاری','manual-run',c.manual?.paused?'start':'stop','primary'):'');
+  const total=done+queue.length+Number(Boolean(active));
+  const state=active?'تست فعال':queue.length?(c.manual?.paused?'آمادهٔ شروع':'در انتظار نوبت'):(done?'تکمیل‌شده':'صف خالی');
+  const pageButtons=rows.length>pageSize?'<div class="manual-pagination">'+
+    (manualPage?btn('صفحهٔ قبل','manual-page',manualPage-1):'')+'<b>'+num(manualPage+1)+' از '+num(Math.ceil(rows.length/pageSize))+'</b>'+
+    ((manualPage+1)*pageSize<rows.length?btn('صفحهٔ بعد','manual-page',manualPage+1):'')+'</div>':'';
+  return '<section class="panel manual-queue" id="manual-queue-card"><div class="bar"><div><h2>صف تست IPهای افزوده‌شده</h2>'+
+    '<small>'+num(queue.length)+' در صف · '+num(done)+' بررسی‌شده</small></div><div class="row">'+controls+'</div></div>'+
+    '<div class="manual-progress"><progress value="'+done+'" max="'+Math.max(1,total)+'" aria-label="پیشرفت صف دستی"></progress>'+
+    tag(state,active?'good':queue.length?'warn':'')+'</div>'+
+    (c.manualWait && !active?'<p class="telemetry-warning">'+esc(c.manualWait)+'</p>':'')+
+    (active?'<ul class="manual-active">'+live.map(renderRow).join('')+'</ul>':'')+
+    (rows.length?'<ul class="manual-grid">'+rows.slice(manualPage*pageSize,(manualPage+1)*pageSize).map(renderRow).join('')+'</ul>'
+      :(!active?'<p class="telemetry-empty">برای شروع، فهرست IPها را اضافه کنید.</p>':''))+pageButtons+'</section>';
+}
+
 function cdn() {
   const c = data.cdn;
   const actions =
@@ -512,17 +542,15 @@ function cdn() {
       btn(c.scan?.paused ? 'ادامه اسکن' : 'توقف اسکن', 'cmd', c.scan?.paused ? 'scanresume' : 'scanstop') +
         btn('افزودن رنج', 'range'),
     ) +
+    manualQueueCard(c) +
     card(
       'مخزن CDN',
       '<p>' +
         num(c.ready.length) +
-        ' آماده • ' +
-        num(c.pool.queued || 0) +
-        ' در صف دستی</p><div class="row">' +
+        ' نشانی آماده</p><div class="row">' +
         c.ready.map((ip) => btn(ip, 'copy', ip)).join('') +
         '</div>',
-      btn('افزودن فهرست', 'manual') +
-        btn(c.manual?.paused ? 'شروع تست' : 'توقف تست', 'manual-run', c.manual?.paused ? 'start' : 'stop'),
+      '',
     )
   );
 }
@@ -547,6 +575,7 @@ const secret = (k, title, c = cfg) =>
 function settings() {
   const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
   return (
+    card('آمار نودهای پاسارگارد','<p>اتصال مستقل پنل ۱ و پنل ۲ برای فهرست نودها و تاریخچهٔ سه‌روزه.</p>',btn('تنظیم اتصال‌ها','telemetry-open','','primary')) +
     '<form id="connections" class="stack">' +
     card(
       'اتصال هتزنر',
@@ -809,6 +838,7 @@ document.addEventListener('click', (e) => {
       return;
     }
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
+    if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
       case 'confirm-domain':
         if (domainDraft) await saveNode(domainDraft.id,domainDraft.node,domainDraft.move);
@@ -940,6 +970,10 @@ document.addEventListener('click', (e) => {
       case 'manual-run':
         await act('cdn', { cmd: 'manual', value: id });
         break;
+      case 'manual-page':
+        manualPage=Number(id);
+        $('#manual-queue-card').outerHTML=manualQueueCard(data.cdn);
+        break;
       case 'manual':
         dialog(
           'ورود فهرست دستی',
@@ -978,6 +1012,16 @@ document.addEventListener('submit', (e) => {
   const form = e.target,
     d = Object.fromEntries(new FormData(form));
   safe(async () => {
+    if (form.dataset.telemetryPanel) {
+      const status=form.querySelector('[role=status]');
+      try {
+        const result=await api('telemetry-settings',{panel:form.dataset.telemetryPanel,url:d.url,key:d.key,enabled:d.enabled==='on'});
+        form.elements.url.value='';
+        form.elements.key.value='';
+        status.textContent=result.message;
+      } catch (error) { status.textContent=error.message; }
+      return;
+    }
     const formName=form.getAttribute('id')||'';
     if (formName.startsWith('inventory-') || formName==='terminal-open') { await hostSubmit(form,formName,d); return; }
     switch (formName) {
@@ -1029,6 +1073,7 @@ document.addEventListener('submit', (e) => {
         break;
       case 'add':
       case 'scan':
+        if (form.id==='add') manualPage=0;
         await act('cdn', { cmd: form.id, value: d.value });
         break;
     }
@@ -1050,7 +1095,8 @@ setInterval(() => {
     page !== 'hosts' &&
     page !== 'settings' &&
     !document.activeElement.matches('select,input,textarea') &&
-    Date.now() - lastDisplayPoll >= (page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot) ? 4800 : 14800)
+    Date.now() - lastDisplayPoll >= ((page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot)) ||
+      (page==='cdn' && (!data?.cdn.manual?.paused || data?.cdn.manualActive)) ? 4800 : 14800)
   ) {
     lastDisplayPoll = Date.now();
     load().catch((e) => toast(e.message, true));

@@ -137,6 +137,10 @@ final class FleetPanel {
             $cdn['scan']['ranges'][$i]['id']??=substr(hash('sha256',$r['start'].':'.$r['end']),0,16);
         }
         $cdn['active']=$state['live']['active']['ip']??null;
+        $cdn['manualQueue']=array_keys(array_filter($state['pool'],static fn($ip)=>$ip['status']==='queued'));
+        $cdn['manualActive']=($state['live']['active']['purpose']??null)==='manual'?$cdn['active']:null;
+        $cdn['manualPhase']=$cdn['manualActive']?($state['live']['active']['phase']??'running'):null;
+        $cdn['manualWait']=!empty($cdn['manual']['paused'])?'':($state['live']['waiting']??'');
         $cdn['quota']=$state['live']['observed_used']??0;
         $report=$db->report((int)($input['days']??14),(string)($input['filter']??''));
         $metrics=$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll();

@@ -148,11 +148,11 @@ install -m 0644 "$source_dir/deploy/server-check.php" "$app_dir/deploy/"
 install -m 0644 "$source_dir/deploy/monitor-bot-poll.service" "$unit_file"
 if ((panel)); then
     install -d -m 0755 "$app_dir/web" "$app_dir/web/vendor"
-    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
+    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,telemetry.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
     install -m 0644 "$source_dir"/web/vendor/{xterm.js,xterm.css,xterm-LICENSE} "$app_dir/web/vendor/"
-    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,inventory-terminal.py} "$app_dir/bin/"
+    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,pg-observer.php,inventory-terminal.py} "$app_dir/bin/"
     install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"
-    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,terminal,web}.service /etc/systemd/system/
+    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,pg-observer@,terminal,web}.service /etc/systemd/system/
 fi
 systemctl daemon-reload
 systemctl enable --now cron.service
@@ -162,7 +162,7 @@ systemctl restart monitor-bot-poll.service
 systemctl is-active --quiet monitor-bot-poll.service || fail 'Polling service did not start. Check journalctl -u monitor-bot-poll.'
 install -m 0644 "$source_dir/deploy/monitor-bot.cron" "$cron_file"
 if ((panel)); then
-    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-terminal monitor-bot-web)
+    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-pg-observer@p1 monitor-bot-pg-observer@p2 monitor-bot-terminal monitor-bot-web)
     systemctl enable "${panel_units[@]}"
     systemctl restart "${panel_units[@]}"
     sleep 2

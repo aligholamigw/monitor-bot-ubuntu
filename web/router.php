@@ -21,6 +21,7 @@ $expectedOrigin=$viaHttps ? $publicOrigin : 'http://'.$host;
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
 $assets=['/'=>'text/html; charset=utf-8','/panel.js'=>'application/javascript','/panel.css'=>'text/css','/vazirmatn.woff2'=>'font/woff2'];
 $assets+=['/inventory.js'=>'application/javascript','/vendor/xterm.js'=>'application/javascript','/vendor/xterm.css'=>'text/css'];
+$assets['/telemetry.js']='application/javascript';
 if (isset($assets[$path])) {
     header('Content-Type: '.$assets[$path]); readfile(__DIR__.($path==='/'?'/index.html':$path)); exit;
 }
@@ -35,6 +36,7 @@ if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORI
 }
 require dirname(__DIR__).'/src/bootstrap.php';
 require dirname(__DIR__).'/src/server-inventory.php';
+require dirname(__DIR__).'/src/pasarguard-observer.php';
 try {
     [$config]=application();
     $db=new FleetStore($config);
@@ -69,6 +71,24 @@ try {
         respond(['ok'=>true]);
     }
     session_write_close();
+    if ($action==='telemetry-settings') {
+        respond((new PasarGuardObserver($db))->configure($d['panel']??'',$d));
+    }
+    if ($action==='telemetry-nodes') {
+        $panels=(new PasarGuardObserver($db))->view();
+        $edges=[];
+        foreach ($db->settings()['nodes'] as $id=>$node) {
+            if (empty($node['edge'])) { continue; }
+            $state=$db->get('state:'.$id);
+            $edges[]=['id'=>$id,'key'=>'edge:'.$id,'name'=>$node['name'],'sample'=>$state['edge']??[]];
+        }
+        respond(compact('panels','edges'));
+    }
+    if ($action==='telemetry-history') {
+        $key=$d['key']??'';
+        ensureFleet(is_string($key) && preg_match('/^(?:pg:p[12]:[0-9a-f]{16}:[0-9]{1,20}|(?:ssh|edge):[a-zA-Z0-9_-]{1,64})$/D',$key),'مقصد نمودار معتبر نیست.');
+        respond((new ServerTelemetry($db))->history($key,(int)($d['from']??0),(int)($d['until']??0),time()));
+    }
     if (str_starts_with($action,'inventory-') || str_starts_with($action,'terminal-')) {
         respond((new ServerInventory($db))->run($action,$d,$terminalOwner));
     }

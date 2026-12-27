@@ -6,12 +6,13 @@ require_once __DIR__.'/pasarguard-maintenance.php';
 
 class FleetApi {
     public function __construct(public array $cfg, public array $base) {}
-    public function http(string $url,string $token='',string $method='GET',?array $body=null,int $timeout=6): array {
+    public function http(string $url,string $token='',string $method='GET',?array $body=null,int $timeout=6,string $scheme='Bearer'): array {
         $curl=curl_init($url);
         $headers=['Accept: application/json','Cache-Control: no-cache'];
         if ($token!=='') {
             ensureFleet(strpbrk($token,"\r\n")===false && str_starts_with($url,'https://'),'کلید یا نشانی امن معتبر نیست.');
-            $headers[]='Authorization: Bearer '.$token;
+            ensureFleet(in_array($scheme,['Bearer','ApiKey'],true),'نوع دسترسی معتبر نیست.');
+            $headers[]='Authorization: '.$scheme.' '.$token;
         }
         if ($body!==null) {
             $headers[]='Content-Type: application/json';

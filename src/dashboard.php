@@ -222,8 +222,10 @@ trait Dashboard
         if (!in_array('queued', array_column($this->state['pool'], 'status'), true) && ($this->state['live']['active']['purpose'] ?? '') !== 'manual') {
             $this->state['manual']['stats'] = [];
             unset($this->state['manual']['last']);
+            unset($this->state['manual']['results']);
         }
         $this->state['manual']['paused'] = true;
+        unset($this->state['manual']['results'][$ip]);
         $this->state['pool'][$ip] = ['status' => 'queued', 'added_at' => time()];
     }
 

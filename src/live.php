@@ -397,6 +397,8 @@ trait LiveOperations
                 };
                 $manual['last'] = "{$label} · {$ip}";
                 $manual['stats'][$outcome] = ($manual['stats'][$outcome] ?? 0) + 1;
+                $manual['results'][$ip] = $outcome;
+                $manual['results'] = array_slice($manual['results'], -1000, null, true);
                 if (!$this->manualIPs()) {
                     $manual['paused'] = true;
                     $this->queue("🏁 فهرست دستی تمام شد.\n" . $this->progress($manual['stats'], 0));
@@ -600,6 +602,8 @@ trait LiveOperations
                 if ($this->poolIPProtected($ip)) {
                     unset($this->state['pool'][$ip]);
                     $this->state['manual']['stats']['skipped'] = ($this->state['manual']['stats']['skipped'] ?? 0) + 1;
+                    $this->state['manual']['results'][$ip]='skipped';
+                    $this->state['manual']['results']=array_slice($this->state['manual']['results'],-1000,null,true);
                     continue;
                 }
                 $intent = ['purpose' => 'manual', 'domain' => null, 'ip' => $ip];

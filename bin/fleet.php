@@ -48,6 +48,7 @@ while(true) {
         }
     }
     if ($start-$clean>=3600) {
+        (new ServerTelemetry($db))->trim($start);
         $db->sql('DELETE FROM metrics WHERE at<?',[$start-172800]);
         $db->sql('DELETE FROM events WHERE at<?',[$start-180*86400]);
         $clean=$start;

@@ -7,6 +7,7 @@ require_once __DIR__.'/fleet-recovery.php';
 require_once __DIR__.'/fleet-floating-sync.php';
 require_once __DIR__.'/fleet-fast-edge.php';
 require_once __DIR__.'/fleet-pasarguard.php';
+require_once __DIR__.'/server-telemetry.php';
 
 final class FleetEngine {
     use FleetSignals, FleetRecovery, FleetFloatingSync, FleetFastEdge, FleetPasarGuard;
@@ -238,6 +239,15 @@ final class FleetEngine {
                         if ($phase==='recovered') { $db->event($n['name'],'recover','ترافیک HAProxy بازیابی شد.',false); }
                         if ($phase!=='stale') {
                             $db->sql('INSERT OR REPLACE INTO metrics VALUES(?,?,?,?)',[$now,$id,$edge['mbps'],$edge['base']]);
+                            try {
+                                (new ServerTelemetry($db))->write('edge:'.$id,$now,[
+                                    'rx'=>isset($edge['download_mbs'])?$edge['download_mbs']*1000000:null,
+                                    'tx'=>isset($edge['upload_mbs'])?$edge['upload_mbs']*1000000:null,
+                                    'ram'=>ServerTelemetry::number($edge['memory']??null,100),
+                                ],true);
+                            } catch (Throwable $failure) {
+                                Diagnostics::write($db->base,'telemetry.edge_error',Diagnostics::error($failure));
+                            }
                         }
                     } catch (Throwable $e) {
                         $phase='edge_unavailable';
