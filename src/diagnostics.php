@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 final class Diagnostics
 {
-    private const MAX_FILE_BYTES = 12 * 1024 * 1024;
+    private const MAX_FILE_BYTES = 24 * 1024 * 1024;
     private const MAX_LINE_BYTES = 64 * 1024;
 
     private static function date(int $time): string

@@ -21,6 +21,7 @@ final class FleetPanel {
         foreach (['name','dns','zone','iface','user','auth','mode','hostKey'] as $k) { $n[$k]=trim((string)($d[$k]??'')); }
         foreach(['serverId','threshold','reloads','drop','port'] as $k) { $n[$k]=(int)($d[$k]??0); }
         $n['edge']=!empty($d['edge']); $n['edgeUrl']=self::url($d['edgeUrl']??'',true);
+        $n['rebootOnOutage']=$n['edge'] && in_array($d['rebootOnOutage']??$old['rebootOnOutage']??false,[true,'1',1],true);
         $n['hosts']=array_values(array_unique(array_filter(array_map('trim',$d['hosts']??[]))));
         $n['hostKey']=implode(' ',array_slice(preg_split('/\s+/',$n['hostKey']),0,2));
         $same=($old['serverId']??-1)===$n['serverId'] && ($old['hostKey']??'')===$n['hostKey'] && ($old['name']??'')===$n['name'];
@@ -54,7 +55,8 @@ final class FleetPanel {
         $inv=$api->inventory();
         $server=$api->server($n,$inv);
         $a=$api->record($n);
-        ensureFleet(count(array_filter($inv['floats'],fn($f)=>$f['ip']===$a['content'] && $f['server']===$server['id']))===1,
+        ensureFleet($server['ip']===$a['content'] || count(array_filter($inv['floats'],
+            fn($f)=>$f['ip']===$a['content'] && $f['server']===$server['id']))===1,
             'IP فعلی رکورد به این سرور هتزنر متصل نیست.');
         $feeds=[];
         foreach ($n['hosts'] as $h) {
@@ -71,6 +73,7 @@ final class FleetPanel {
         foreach($c['nodes'] as $id=>$n) {
             $states[$id]=$db->get('state:'.$id);
             $jobs[$id]=$db->get('job:'.$id);
+            if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
         }
         $pool=FleetEngine::pool($inventory,$c['prefix'],$used);
         $inventory['floats']=array_values(array_filter($inventory['floats']??[],fn($f)=>str_starts_with($f['name'],$c['prefix'])));
@@ -171,7 +174,7 @@ final class FleetPanel {
                     $c['zones'][$domain]=['id'=>$z['id'],'token'=>self::secret($z,'token',$c['zones'][$domain]['token']??'')];
                 }
                 foreach($c['nodes'] as $key=>&$node) {
-                    ensureFleet(!$db->get('job:'.$key),'پیش از تغییر اتصال‌ها عملیات ناتمام را بررسی کنید.');
+                    ensureFleet(!$db->get('job:'.$key) && !$db->get('reboot:'.$key),'پیش از تغییر اتصال‌ها عملیات ناتمام را بررسی کنید.');
                     if ($node['mode']==='live') { $node['mode']='observe'; }
                     $node['floor']=time(); $reset[]=$key;
                 }
@@ -188,13 +191,14 @@ final class FleetPanel {
             } elseif ($action==='node') {
                 ensureFleet($n || $id==='','سرور پیدا نشد.');
                 $id=$id?:bin2hex(random_bytes(6));
+                ensureFleet(!$db->get('reboot:'.$id),'بازیابی پس از ری‌بوت در حال انجام است.');
                 $new=self::node($d['node'],$n??[]);
                 if ($db->get('job:'.$id)) {
                     foreach (['serverId','dns','name','zone','hosts','edge','edgeUrl'] as $k) { ensureFleet($new[$k]===$n[$k],'ابتدا عملیات ناتمام را بررسی کنید.'); }
                 }
                 $c['nodes'][$id]=$new; $reset[]=$id;
             } elseif ($action==='remove' && $n) {
-                ensureFleet(!$db->get('job:'.$id),'عملیات ناتمام است.');
+                ensureFleet(!$db->get('job:'.$id) && !$db->get('reboot:'.$id),'عملیات ناتمام است.');
                 unset($c['nodes'][$id]); $reset[]=$id;
             } elseif (in_array($action,['pause','observe'],true) && $n) {
                 $c['nodes'][$id]['resumeLive']=$action==='pause' && ($n['mode']==='live' || !empty($n['resumeLive']));
@@ -216,7 +220,7 @@ final class FleetPanel {
             try {
                 foreach ($reset as $key) {
                     $old=$db->get('state:'.$key);
-                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at'])));
+                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at','last_reboot','outage_recovery'])));
                 }
                 $db->saveSettings($c);
                 $db->event($n['name']??'Panel','control','تنظیمات ذخیره شد • '.$action,false);

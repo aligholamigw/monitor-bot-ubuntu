@@ -8,6 +8,10 @@ class DemoApi extends FleetApi {
     public string $ip='1.1.1.1';
     public bool $breakSSH=false, $ambiguous=false, $missing=false, $edgeOffline=false, $wrongOwner=false;
     public array $steps=[];
+    public array $restored=[];
+    public string $boot='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    public int $reboots=0;
+    public bool $lostRebootResponse=false;
     public function inventory(): array {
         return ['servers'=>[['name'=>'test','id'=>77,'status'=>'running','zone'=>'eu-central','ip'=>'1.0.0.1']],
             'floats'=>[
@@ -37,6 +41,17 @@ class DemoApi extends FleetApi {
         return $ip!==null;
     }
     public function record(array $n): array { return ['id'=>'abc','content'=>$this->ip]; }
+    public function restoreFloating(array $n,array $s,array $ips): bool {
+        $this->restored=$ips;
+        return $ips ? $this->ssh($n,$s,$ips[0]) : false;
+    }
+    public function bootId(array $n,array $s): string { return $this->boot; }
+    public function localBootId(): string { return 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'; }
+    public function rebootServer(array $s): array {
+        $this->reboots++;
+        if ($this->lostRebootResponse) { throw new FleetError('mock request timeout'); }
+        return ['id'=>11,'status'=>'running'];
+    }
     public function restartHaproxy(array $n,array $s): void {
         $this->restarts++;
         if ($this->breakSSH) { throw new FleetError('mock restart error'); }
@@ -81,7 +96,7 @@ $sig=FleetEngine::signal($node,sample($now),$now);
 checkFleet($sig['signal']==='pattern','three red and two non-red');
 $st=[]; FleetEngine::countRound($st,$sig,0); FleetEngine::countRound($st,$sig,0);
 checkFleet($st['streak']===1,'same timestamps never count twice');
-$partial=$sig; $partial['times'][array_key_first($partial['times'])]++;
+$partial=$sig; $partial['votes']['mci-thr']['ts']+=2;
 FleetEngine::countRound($st,$partial,0);
 checkFleet($st['streak']===1,'partial update cannot advance');
 checkFleet(FleetEngine::signal($node,sample($now-301),$now)['signal']==='missing','old samples');
@@ -91,26 +106,45 @@ $both=$node; $both['hosts'][]='p2:a.example.com';
 checkFleet(FleetEngine::signal($both,sample($now),$now)['signal']==='missing','second panel required');
 $feeds=sample($now); $feeds['p2']=$feeds['p1']; $feeds['p2']['configs'][0]['entry_ip']='8.8.8.8';
 checkFleet(FleetEngine::signal($both,$feeds,$now)['signal']==='missing','inconsistent entry IP');
-foreach (['normal','ssh','timeout','outage','changed','observe','edge','recover','paused'] as $case) {
+$alias=$node; $alias['hosts'][]='p1:b.example.com'; $alias['hosts'][]='p2:c.example.com';
+$group=sample($now,['red','red','red','ok','weak']);
+$group['p1']['configs'][]=['id'=>2,'enabled'=>true,'source_id'=>'s','entry_ip'=>'1.1.1.1','address'=>'b.example.com'];
+$group['p1']['latest']['s:1']=$group['p1']['latest']['s:2']=sample($now,['down','blocked','down','down','weak'])['p1']['latest']['s:1'];
+checkFleet(FleetEngine::signal($alias,$group,$now)['signal']==='pattern','majority of aliases permits one MTN red with working control network');
+$group['p1']['latest']['s:1']['mtn-asiatech']['status']='down';
+$group['p1']['latest']['s:2']['mtn-asiatech']['status']='down';
+checkFleet(FleetEngine::signal($alias,$group,$now)['signal']==='outage_suspect','partial alias outage may repair IPs but cannot authorize a reboot');
+$evidence=[];
+foreach ([$now-240,$now-120,$now] as $i=>$t) {
+    $f=sample($t,['down','blocked','down','weak','ok']);
+    if ($i===1) { unset($f['p1']['latest']['s:1']['rightel']); }
+    $f['p1']['latest']['s:1']['mtn-asiatech']['ts']=$t-170;
+    $s=FleetEngine::signal($node,$f,$t);
+    FleetEngine::countRound($evidence,$s,0);
+}
+checkFleet($evidence['streak']===3 && $evidence['signal']==='pattern','missing worker does not wipe independent red streaks');
+foreach (['normal','primary','ssh','timeout','outage','changed','observe','edge','edge-offline','paused'] as $case) {
     foreach (['used','state:demo','job:demo'] as $key) { $db->set($key,[]); }
     $n=$node;
-    if (in_array($case,['edge','recover'])) { $n['edge']=true; }
+    if (in_array($case,['edge','edge-offline'])) { $n['edge']=true; }
     if (in_array($case,['observe','paused'])) { $n['mode']=$case; }
     $c['nodes']['demo']=$n;
     $api=new DemoApi($c,$base);
     $engine=new FleetEngine($db,$api);
     $api->breakSSH=$case==='ssh'; $api->ambiguous=$case==='timeout';
+    $api->edgeOffline=$case==='edge-offline';
     if ($case==='changed') { $api->ip='1.0.0.2'; }
+    if ($case==='primary') { $api->ip='1.0.0.1'; }
     foreach([$now-215,$now-205,$now-105,$now-15,$now-5] as $i=>$t) {
         $feed=sample($t);
         if ($case==='outage') { $feed=sample($t,array_fill(0,5,'down')); }
-        if ($case==='recover' && $i>1) { $api->traffic=85; }
+        if ($case==='primary') { $feed['p1']['configs'][0]['entry_ip']='1.0.0.1'; }
         $engine->tick($feed,$t);
     }
-    if ($case==='normal' || $case==='edge') {
+    if (in_array($case,['normal','primary','edge','edge-offline'],true)) {
         checkFleet($api->steps===['check','assign','add','patch'] && $api->ip==='1.1.1.4',$case.' ordered, single rotation');
-        checkFleet($api->reloads===(int)$n['edge'],$case.' reload count');
-        checkFleet(!$db->get('job:demo') && isset($db->get('used')['1.1.1.1']),'retire old IP and finish');
+        checkFleet($api->reloads===0,$case.' separate selective pattern from service reload');
+        checkFleet(!$db->get('job:demo') && isset($db->get('used')['1.1.1.4']),'reserve IP and finish');
     } elseif (in_array($case,['ssh','timeout'])) {
         $job=$db->get('job:demo'); $st=$db->get('state:demo');
         checkFleet($job && $api->assigns===1 && $api->patches===(int)($case==='timeout'),$case.' uncertain action held');
@@ -137,9 +171,9 @@ $c['nodes']['demo']=$n; $api=new DemoApi($c,$base); $engine=new FleetEngine($db,
 $db->set('state:demo',[]);
 foreach(range(0,42) as $step) {
     $t=$now-420+$step*10;
-    $engine->tick(sample($t,array_fill(0,5,'down')),$t);
+    $engine->tick(sample($t,array_fill(0,5,'ok')),$t);
 }
-checkFleet($api->reloads===2 && !$api->assigns,'two reload limit and full outage never changes DNS');
+checkFleet($api->reloads===2 && !$api->assigns,'two reload limit for nonselective traffic drop');
 $n['threshold']=4;
 $c['nodes']['demo']=$n;
 $db->set('state:demo',[]); $db->set('used',[]);
@@ -148,7 +182,7 @@ foreach(range(0,24) as $step) {
     $t=$now-240+$step*10;
     $engine->tick(sample($t),$t);
 }
-checkFleet($api->reloads===2 && !$api->assigns,'wait after second reload even when red threshold reached');
+checkFleet($api->reloads===0 && $api->assigns===1,'persistent selective network failures bypass service reload waits');
 foreach (['reboot','present','dns','owner','observe','paused','pending','offline','ssh','stale','partial'] as $case) {
     $n=$node;
     $n['threshold']=4;
@@ -167,14 +201,34 @@ foreach (['reboot','present','dns','owner','observe','paused','pending','offline
     if ($case==='partial') { unset($feed['p1']['latest']['s:1']['rightel']); }
     $engine->tick($feed,$now);
     $st=$db->get('state:demo');
-    $added=in_array($case,['reboot','offline'],true);
-    checkFleet(!empty($st['ipCheck']['added'])===$added && (!$added || $st['grace']===$now+180),'first round repair '.$case);
+    $added=in_array($case,['reboot','offline','dns'],true);
+    checkFleet(!empty($st['ipCheck']['added'])===$added && (!$added || $st['grace']===$now+60),'first round repair '.$case);
     $engine->tick($feed,$now+10);
     $engine->tick($feed,$now+60);
-    $expected=in_array($case,['reboot','offline','present'],true)?1:($case==='ssh'?2:0);
+    $expected=in_array($case,['reboot','offline','present','dns'],true)?1:($case==='ssh'?2:0);
     checkFleet(count($api->steps)===$expected && !$api->assigns && !$api->patches && !$api->reloads && !$db->get('used'),'isolation and repeat safety '.$case);
 }
 unset($ui);
+$n=$node; $n['edge']=true; $n['rebootOnOutage']=true;
+$api=new DemoApi($c,$base);
+$c['nodes']['demo']=$n;
+$api->cfg=$c;
+$engine=new FleetEngine($db,$api);
+foreach (['state:demo','job:demo','reboot:demo'] as $name) { $db->set($name,[]); }
+$api->owner=77;
+$out=array_fill(0,5,'down');
+$engine->tick(sample($now-160,$out),$now-160);
+$engine->tick(sample($now-160,$out),$now-100);
+checkFleet($api->reloads===1 && $api->reboots===0,'five-red outage reloads once without reboot from repeated feed');
+$api->lostRebootResponse=true;
+$engine->tick(sample($now-95,$out),$now-95);
+checkFleet($api->reboots===1 && $db->get('reboot:demo') && !$api->patches,'reboot intent survives lost POST response');
+$engine->tick(sample($now-60,$out),$now-60);
+checkFleet($api->reboots===1 && $db->get('reboot:demo'),'old boot identity does not clear restore job');
+$api->boot='cccccccc-cccc-cccc-cccc-cccccccccccc'; $api->missing=true;
+$engine->tick(sample($now-60,$out),$now-40);
+checkFleet($api->reboots===1 && !$db->get('reboot:demo') && $api->restored===['1.1.1.1','1.1.1.4'] && !$api->patches && !$api->assigns,
+    'restores both old and new owned addresses without changing DNS');
 $n=$node;
 $n['edge']=true;
 $api=new DemoApi($c,$base);

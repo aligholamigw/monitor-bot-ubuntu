@@ -65,7 +65,7 @@ try {
     if ($action==='diagnostics-download') {
         $nodes=[];
         foreach ($db->settings()['nodes'] as $node) {
-            $nodes[]=array_intersect_key($node,array_flip(['name','hosts','dns','mode','edge','iface','threshold','reloads','drop']));
+            $nodes[]=array_intersect_key($node,array_flip(['name','hosts','dns','mode','edge','iface','threshold','reloads','drop','rebootOnOutage']));
         }
         Diagnostics::download($config,['fleet_nodes'=>$nodes,'fleet_last_beat'=>$db->get('beat',0),
             'cdn_domains'=>$config['domains'],'cdn_monitor_max_age'=>$config['max_sample_age']??null]);

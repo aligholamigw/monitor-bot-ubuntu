@@ -68,12 +68,15 @@ const signals = {
   healthy: ['سالم', 'good'],
   pattern: ['الگوی قطعی', 'bad'],
   outage: ['قطعی کامل', 'warn'],
+  outage_suspect: ['بررسی قطعی مشترک', 'warn'],
+  partial: ['شواهد ناقص فیلترینگ', 'warn'],
   mixed: ['ترکیبی', 'warn'],
   missing: ['داده ناقص', ''],
   skew: ['اختلاف زمان', ''],
 };
 const modes = { observe: 'فقط گزارش', live: 'خودکار', paused: 'متوقف' };
 const phases = {
+  edge_unavailable: 'پنل HAProxy پاسخگو نیست',
   watch: 'پایش ترافیک',
   wait: 'انتظار بازیابی',
   recovered: 'بازیابی ترافیک',
@@ -589,7 +592,9 @@ function editor(id) {
  <label>حالت عملیات${select('mode', modes, n.mode)}</label><label>آستانهٔ قرمز هم‌زمان${select('threshold', { 2: '۲ دور', 3: '۳ دور', 4: '۴ دور' }, n.threshold)}</label>
  <label>نوع سرور${select('edge', { 0: 'مستقیم', 1: 'HAProxy' }, +n.edge)}</label>
  <div class="wide" id="edgeFields"><div class="fields">${input('edgeUrl', 'نشانی پنل HTTPS', n.edgeUrl)}${secret('edgeToken', 'توکن اختصاصی پنل', n)}${input('drop', 'درصد افت • ۲۰ تا ۹۰', n.drop, 'number')}
- <label>حداکثر ریلود در هر افت${select('reloads', { 1: 'یک بار', 2: 'دو بار' }, n.reloads)}</label></div><p>دو خوانش پیاپی زیر آستانه، سه دقیقه انتظار پس از هر ریلود و توقف تعویض هنگام برگشت ترافیک به ۸۰٪ مبنا.</p></div>
+ <label>حداکثر ریلود در هر افت${select('reloads', { 1: 'یک بار', 2: 'دو بار' }, n.reloads)}</label>
+ <label>ری‌بوت خودکار در قطعی کامل${select('rebootOnOutage', { 0: 'خاموش', 1: 'روشن' }, n.rebootOnOutage ? 1 : 0)}</label>
+ </div><p>ری‌بوت کامل فقط بعد از بررسی شناورها، تلاش برای بازیابی HAProxy و ثبت دور تازهٔ قطعی هر پنج شبکه انجام می‌شود.</p></div>
  <h3>دسترسی به سرور از IP اصلی</h3>
  ${input('iface', 'کارت شبکه', n.iface)}${input('port', 'پورت SSH', n.port, 'number')}${input('user', 'کاربر SSH', n.user)}
  <label>روش ورود${select('auth', { key: 'کلید ربات', password: 'رمز اختصاصی' }, n.auth)}</label>
@@ -620,6 +625,9 @@ function info(id) {
     ltr(n.name),
     `<p>${ltr(n.dns)} • ${esc(modes[n.mode])} • ${date(s.at)}</p><div class="row">${sig(s)}${tag(phases[s.phase] || 'انتظار')} ${num(s.streak || 0)} از ${num(n.threshold)} دور</div>
  ${s.error ? '<p class="alert">' + esc(s.error) + '</p>' : ''}
+ ${s.edge_error ? '<p class="alert">پنل HAProxy • ' + esc(s.edge_error) + '</p>' : ''}
+ ${j.reboot ? '<p class="tip">در انتظار بازگشت سرور و ثبت دوبارهٔ شناورها</p>' : ''}
+ ${s.repairError ? '<p class="alert">بازیابی • ' + esc(s.repairError) + '</p>' : ''}
  ${s.ipCheck ? '<p class="tip">' + date(s.ipCheck.at) + ' • ' + ltr(s.ipCheck.ip) + (s.ipCheck.added ? ' روی کارت شبکه بازیابی شد.' : ' روی کارت شبکه حاضر بود.') + '</p>' : ''}
  ${j.new ? '<div class="alert">' + ltr(j.old + ' → ' + j.new) + ' • ' + esc(j.stage) + '<div class="row">' + btn('تطبیق و ادامه', 'retry', id) + btn('بستن و توقف', 'abandon', id) + '</div></div>' : ''}
  ${s.edge ? '<p>بار پردازنده ' + num(s.edge.load) + ' • حافظه ' + num(s.edge.memory) + '٪ • ریلود ' + num(s.incident?.attempts || 0) + ' • ترافیک ' + num(s.edge.mbps) + ' مگابیت</p>' : ''}
@@ -627,7 +635,7 @@ function info(id) {
  ${s.incident?.wait > data.time ? '<p>انتظار پس از ریلود تا ' + date(s.incident.wait) + '</p>' : ''}
  ${table(['مقصد', 'آی‌پی', 'شبکه‌ها'], rows)}
  <p>از چپ به راست • همراه اول، مخابرات، رایتل، ایرانسل مشهد و آسیاتک</p>
- <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
+ <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new && !j.reboot ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new && !j.reboot ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
   );
 }
 function render() {
@@ -864,6 +872,8 @@ document.addEventListener('submit', (e) => {
         break;
       }
       case 'nodeForm':
+        if (d.edge === '1' && d.rebootOnOutage === '1' && !cfg.nodes[d.id]?.rebootOnOutage &&
+          !confirm('ری‌بوت خودکار این سرور در قطعی کامل فعال شود؟ راه‌اندازی مجدد کل سرور باعث قطع اتصال‌های فعال می‌شود.')) return;
         if (
           d.mode === 'live' &&
           !confirm('آزمون اتصال انجام می‌شود. در صورت موفقیت عملیات خودکار برای این سرور فعال شود؟')

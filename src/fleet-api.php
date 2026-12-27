@@ -115,7 +115,24 @@ class FleetApi {
         ensureFleet($n['edge'],'این سرور برای HAProxy تعریف نشده است.');
         $this->runSsh($n,$s,null,true);
     }
-    private function runSsh(array $n,array $s,?string $ip,bool $restart): bool {
+    public function restoreFloating(array $n,array $s,array $ips): bool {
+        if (!$ips) { return false; }
+        return $this->runSsh($n,$s,null,false,$ips);
+    }
+    public function bootId(array $n,array $s): string {
+        $value=$this->runSsh($n,$s,null,false,[],true);
+        ensureFleet(is_string($value) && preg_match('/^[0-9a-f-]{36}$/D',$value)===1,'شناسهٔ راه‌اندازی سرور تأیید نشد.');
+        return $value;
+    }
+    public function rebootServer(array $s): array {
+        ensureFleet($this->cfg['hetzner']!=='','توکن هتزنر وارد نشده است.');
+        return $this->http('https://api.hetzner.cloud/v1/servers/'.(int)$s['id'].'/actions/reboot',
+            $this->cfg['hetzner'],'POST',null,10)['action']??[];
+    }
+    public function localBootId(): string {
+        return trim((string)@file_get_contents('/proc/sys/kernel/random/boot_id'));
+    }
+    private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false): bool|string {
         ensureFleet(App::publicIPv4($s['ip']) && ($ip===null || App::publicIPv4($ip)),'نشانی SSH معتبر نیست.');
         ensureFleet(preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$n['hostKey'])===1,'کلید عمومی میزبان SSH را ثبت کنید.');
         $dev=$n['iface']; $port=$n['port']; $user=$n['user'];
@@ -139,27 +156,39 @@ class FleetApi {
             }
             $cmd="ip -4 -o addr show dev $dev | grep -Fq ' ".$s['ip']."/' || exit 22";
             $sudo=$user==='root'?'':'/usr/bin/sudo -n ';
+            if ($boot) { $cmd.='; cat /proc/sys/kernel/random/boot_id'; }
             if ($restart) {
                 $cmd.="; ".$sudo."/usr/bin/systemctl restart haproxy.service || exit 27"
                     ."; /usr/bin/systemctl is-active --quiet haproxy.service || exit 28";
             }
-            if ($ip!==null) {
-                ensureFleet($ip!==$s['ip'],'آدرس شناور و اصلی یکسان است.');
-                $cmd.="; ip -4 -o addr show dev $dev | grep -Fq ' $ip/' && exit 0"
-                    ."; all=\$(ip -4 -o addr show) || exit 23"
-                    ."; printf '%s\\n' \"\$all\" | grep -Fq ' $ip/'; [ \$? -eq 1 ] || exit 24"
-                    ."; ".$sudo."ip addr add $ip/32 dev $dev || exit 25"
-                    ."; ip -4 -o addr show dev $dev | grep -Fq ' $ip/32 ' || exit 26; exit 42";
+            if ($ip!==null) { $ips=[$ip]; }
+            if ($ips) {
+                foreach ($ips as $address) {
+                    ensureFleet(App::publicIPv4($address) && $address!==$s['ip'],'آدرس شناور معتبر نیست.');
+                }
+                $cmd.="; changed=0; error=0; for floating in ".implode(' ',$ips)."; do "
+                    ."ip -4 -o addr show dev $dev | grep -Fq \" \$floating/\" && continue; "
+                    ."all=\$(ip -4 -o addr show) || exit 23; "
+                    ."printf '%s\\n' \"\$all\" | grep -Fq \" \$floating/\"; "
+                    ."if [ \$? -ne 1 ]; then error=24; continue; fi; "
+                    ."if ! ".$sudo."ip addr add \"\$floating/32\" dev $dev; then error=25; continue; fi; "
+                    ."if ! ip -4 -o addr show dev $dev | grep -Fq \" \$floating/32 \"; then error=26; continue; fi; changed=1; done; "
+                    ."if [ \$error -ne 0 ]; then exit \$error; fi; if [ \$changed -eq 1 ]; then exit 42; fi; exit 0";
             }
             array_push($args,$user.'@'.$s['ip'],$cmd);
             $started=microtime(true);
             $proc=proc_open(array_merge(['/usr/bin/timeout',$restart?'40':'18'], $args),
-                [0=>['file','/dev/null','r'],1=>['file','/dev/null','w'],2=>['file','/dev/null','w'],3=>['pipe','r']],$pipes);
+                [0=>['file','/dev/null','r'],1=>$boot?['pipe','w']:['file','/dev/null','w'],
+                    2=>['file','/dev/null','w'],3=>['pipe','r']],$pipes);
             ensureFleet(is_resource($proc),'SSH اجرا نشد.');
             if ($password) { fwrite($pipes[3],$n['password']."\n"); }
-            fclose($pipes[3]); $code=proc_close($proc);
-            Diagnostics::write($this->base,'ssh.result',['node'=>$n['name'],'operation'=>$restart?'restart_haproxy':($ip===null?'check':'configure_ip'),
-                'ip'=>$ip,'exit_code'=>$code,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);
+            fclose($pipes[3]);
+            $output='';
+            if ($boot) { $output=trim((string)stream_get_contents($pipes[1],256)); fclose($pipes[1]); }
+            $code=proc_close($proc);
+            Diagnostics::write($this->base,'ssh.result',['node'=>$n['name'],
+                'operation'=>$boot?'boot_id':($restart?'restart_haproxy':($ips?'configure_ip':'check')),
+                'ips'=>$ips,'exit_code'=>$code,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);
             if ($restart) {
                 $message=match($code) {
                     27=>'systemctl نتوانست HAProxy را ری‌استارت کند.',
@@ -169,9 +198,9 @@ class FleetApi {
                 };
                 ensureFleet($code===0,$message);
             }
-            if ($ip!==null && $code===42) { return true; }
+            if ($ips && $code===42) { return true; }
             ensureFleet($code===0,'خطای SSH یا عدم تطبیق کارت شبکه • کد '.$code);
-            return false;
+            return $boot?$output:false;
         } finally { unlink($known); }
     }
 }
