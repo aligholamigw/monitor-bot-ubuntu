@@ -602,14 +602,32 @@ modal.addEventListener('close',()=>{
 });
 
 function subscriptions(catalog) {
-  dialog('اشتراک‌های پایش', '<p>لینک هر پنل را یک بار ثبت کنید. برای خواندن نسخهٔ تازه، همان دکمه را با کادر خالی بزنید.</p>'+
+  dialog('اشتراک‌های گوداپنل', '<p>لینک خصوصی اشتراک VLESS هر پنل را وارد کنید. برای به‌روزرسانی اشتراک ثبت‌شده، کادر همان پنل را خالی بگذارید.</p>'+
     ['p1','p2'].map(p=>{
       const sub=catalog.subscriptions[p];
       return '<form class="host-form sub-form" id="inventory-sub-'+p+'"><input type="hidden" name="panel" value="'+p+'">'+
         '<h3>پنل '+num(p[1])+' · '+num(sub.count)+' کانفیگ</h3>'+
-        secret('url','لینک خصوصی اشتراک',{url:sub.at})+'<div class="row"><button class="primary">'+(sub.at?'به‌روزرسانی':'دریافت کانفیگ‌ها')+'</button><small>'+date(sub.at)+'</small></div>'+
+        secret('url','لینک خصوصی اشتراک',{url:sub.at})+
+        (sub.error?'<p class="telemetry-warning">'+esc(sub.error)+'</p>':'')+
+        '<div class="row"><button class="primary">'+(sub.at?'به‌روزرسانی':'دریافت کانفیگ‌ها')+'</button><small>'+date(sub.at)+'</small></div>'+
         (sub.count?'<details><summary>کانفیگ‌ها و نام در پایش</summary>'+catalog.entries.filter(x=>x.panel===p).map(configDetails).join('')+'</details>':'')+'</form>';
-    }).join('')+'<p class="tip">برای انتخاب کانفیگ و سیاست تست یک ساعت بعد، در بخش سرورها روی «پیوند و کانفیگ» بزنید.</p>');
+    }).join('')+'<p class="tip">پس از دریافت اشتراک، از ردیف هر سرور در «مخزن شناور» دکمهٔ «کانفیگ تست» را بزنید.</p>');
+}
+
+function floatProfile(id,catalog) {
+  const node=cfg.nodes[id];
+  if (!node) return;
+  const profile=catalog.profiles?.[id]||{};
+  const choices=catalog.entries.filter(x=>node.hosts.includes(x.panel+':'+x.host));
+  const options=Object.fromEntries(choices.map(x=>[x.id,'پنل '+num(x.panel[1])+' · '+x.host+':'+x.port+' · '+(x.name||'VLESS')]));
+  dialog('کانفیگ تست '+esc(node.name),'<form class="host-form" id="float-profile-form">'+
+    '<input type="hidden" name="id" value="'+esc(id)+'">'+
+    '<label>کانفیگ اشتراک'+select('entry',{'':'انتخاب کنید',...options},profile.entry||'')+'</label>'+
+    (choices.length?'':'<p class="telemetry-warning">اشتراک گوداپنل را دریافت کنید. دامنهٔ کانفیگ باید در پایش همین سرور ثبت شده باشد.</p>')+
+    '<label>بعد از تست شناور قدیمی'+select('policy',{off:'خاموش',audit:'فقط تست و گزارش',release:'آزادسازی سالم‌ها',
+      delete:'آزادسازی سالم‌ها و حذف فیلترشده‌ها'},profile.policy||'off')+'</label>'+
+    '<p class="tip">آدرس قدیمی فقط در کانفیگ تست جایگزین می‌شود. آدرس سالم با همان نام به مخزن برمی‌گردد. پس از دو تست مستقلِ فیلتری، شناور لغو تخصیص و سپس حذف می‌شود.</p>'+
+    '<div class="actions"><button class="primary">ذخیره</button>'+btn('اشتراک‌های گوداپنل','inventory-subs')+'</div></form>');
 }
 function configDetails(x) {
   return '<div class="sub-detail"><strong>'+esc(x.name||'VLESS')+'</strong>'+ltr(x.host+':'+x.port)+

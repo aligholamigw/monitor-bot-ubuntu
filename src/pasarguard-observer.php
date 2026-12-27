@@ -5,8 +5,22 @@ require_once __DIR__.'/server-telemetry.php';
 final class PasarGuardObserver
 {
     public const PANELS = ['p1','p2'];
+    public const LIVE_INTERVAL = 6;
+    private const VIEW_TIMEOUT = 24;
 
     public function __construct(private FleetStore $db,private ?FleetApi $api=null) {}
+
+    public function noteViewer(int $now): void
+    {
+        if ((int)$this->db->get('telemetry-view',0)<$now-9) { $this->db->set('telemetry-view',$now); }
+    }
+
+    public function interval(string $panel,int $now): int
+    {
+        if ((int)$this->db->get('telemetry-view',0)<$now-self::VIEW_TIMEOUT) { return ServerTelemetry::INTERVAL; }
+        $nodes=$this->db->get('pg-nodes:'.$panel)['nodes']??[];
+        return count($nodes)<=24?self::LIVE_INTERVAL:12;
+    }
 
     public function config(string $panel): array
     {
@@ -94,6 +108,7 @@ final class PasarGuardObserver
         }
         if ($config!==$this->config($panel)) { return true; }
         $telemetry=new ServerTelemetry($this->db);
+        $saveHistory=intdiv($now,ServerTelemetry::INTERVAL)!==($cache['historySlot']??null);
         $db=$this->db->db;
         $db->beginTransaction();
         try {
@@ -104,13 +119,14 @@ final class PasarGuardObserver
                     $sample=is_array($stats[$id]??null)?$stats[$id]:null;
                     $values=self::normalize($sample);
                     $node['sample']=$values+['at'=>$now,'ok'=>$sample!==null];
-                    $telemetry->write($key,$now,$values,$sample!==null);
-                } else {
+                    if ($saveHistory) { $telemetry->write($key,$now,$values,$sample!==null); }
+                } elseif ($saveHistory) {
                     $telemetry->write($key,$now,[],false);
                 }
             }
             unset($node);
-            $this->db->set('pg-nodes:'.$panel,['scope'=>$config['scope'],'at'=>$at,'nodes'=>$nodes,'error'=>$error,'checked'=>$now]);
+            $this->db->set('pg-nodes:'.$panel,['scope'=>$config['scope'],'at'=>$at,'nodes'=>$nodes,'error'=>$error,'checked'=>$now,
+                'historySlot'=>intdiv($now,ServerTelemetry::INTERVAL)]);
             $db->commit();
         } catch (Throwable $failure) { $db->rollBack(); throw $failure; }
         return $error==='';

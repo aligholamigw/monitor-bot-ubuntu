@@ -20,16 +20,18 @@ function telemetryNodeCard(node,now,edge=false,failed=false) {
   const upload=edge && Number.isFinite(s.upload_mbs)?s.upload_mbs*1e6:s.tx;
   const mem=edge?s.memory:s.ram;
   const ramSize=Number.isFinite(s.memUsed)&&s.memTotal>0 ? num(s.memUsed/1073741824)+' / '+num(s.memTotal/1073741824)+' GB':'';
-  const title=edge?'بار پردازنده':'CPU';
-  const cpu=edge?telemetryNumber(s.load):telemetryNumber(s.cpu,'٪');
+  const resources=edge ?
+    '<div class="cpu"><span>بار پردازنده</span><strong>'+ltr(telemetryNumber(s.load))+'</strong></div>'+
+    '<div class="ram"><span>رم</span><strong>'+ltr(telemetryNumber(mem,'٪'))+'</strong></div>' :
+    '<div class="telemetry-rings">'+hostRing('CPU',s.cpu,'cpu')+
+    hostRing('رم',mem,'ram')+
+    (Number.isFinite(s.cores)?'<small>'+num(s.cores)+' هسته</small>':'<small></small>')+
+    '<small>'+ltr(ramSize||'—')+'</small></div>';
   return '<article class="telemetry-node"><div class="telemetry-title"><div><h3>'+esc(node.name)+
     '</h3><small>'+ltr(node.address||'HAProxy')+(s.at?' · '+date(s.at,false):'')+'</small></div>'+
-    telemetryStatus(s,now,failed)+'</div><div class="telemetry-measures">'+
-    [['دریافت',hostRate(download),'rx'],['ارسال',hostRate(upload),'tx'],
-      [title,cpu,'cpu'],['رم',telemetryNumber(mem,'٪'),'ram']].map(([label,value,key])=>
-      '<div class="'+key+'"><span>'+label+'</span><strong>'+ltr(value)+'</strong>'+
-      (key==='ram'&&ramSize?'<small>'+ltr(ramSize)+'</small>':'')+
-      (key==='cpu'&&!edge&&Number.isFinite(s.cores)?'<small>'+num(s.cores)+' هسته</small>':'')+'</div>').join('')+
+    telemetryStatus(s,now,failed)+'</div><div class="telemetry-measures '+(edge?'':'has-rings')+'">'+
+    [['دریافت',hostRate(download),'rx'],['ارسال',hostRate(upload),'tx']].map(([label,value,key])=>
+      '<div class="'+key+'"><span>'+label+'</span><strong>'+ltr(value)+'</strong></div>').join('')+resources+
     '</div><div class="row">'+btn('نمودار و افت ترافیک','telemetry-history',node.key,'primary')+
     (attach?btn(attach.shell?'SSH سریع':'ورود SSH','inventory-terminal',attach.id):
       node.address?btn('راه‌اندازی SSH','telemetry-ssh',node.key):'')+
@@ -58,7 +60,10 @@ function telemetryNodes() {
       '</small></div>'+tag(num(panel.nodes.length)+' نود')+'</div>'+
       (panel.error&&panel.enabled?'<p class="telemetry-warning">'+esc(panel.error)+'</p>':'')+body+'</section>';
   }).join('');
-  region.innerHTML=edgeSection+panelSection;
+  const markup=edgeSection+panelSection;
+  if (region.dataset.renderedTelemetry===markup) return;
+  region.innerHTML=markup;
+  region.dataset.renderedTelemetry=markup;
   if (focused?.do) {
     Array.from(region.querySelectorAll('button')).find(b=>b.dataset.do===focused.do&&b.dataset.id===focused.id)?.focus({preventScroll:true});
   }
@@ -70,7 +75,7 @@ async function refreshTelemetry() {
   if (telemetryCache && !$('#telemetry-sources').children.length) telemetryNodes();
   telemetryReading=true;
   try {
-    const result=await api('telemetry-nodes');
+    const result=await api('telemetry-nodes',{visible:true});
     if (hostIsVisible() && !modal.open) { telemetryCache=result; telemetryNodes(); }
   } catch (error) {
     if (hostIsVisible() && !telemetryCache && $('#telemetry-sources')) {
@@ -78,7 +83,8 @@ async function refreshTelemetry() {
     }
   } finally { telemetryReading=false; }
 }
-setInterval(()=>{ if (!modal.open) refreshTelemetry(); },20000);
+setInterval(()=>{ if (!modal.open) refreshTelemetry(); },6000);
+document.addEventListener('visibilitychange',()=>{ if (!modal.open) refreshTelemetry(); });
 
 async function openTelemetrySettings() {
   const {panels}=await api('telemetry-nodes');

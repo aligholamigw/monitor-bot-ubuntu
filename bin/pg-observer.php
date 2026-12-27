@@ -11,21 +11,22 @@ $observer=new PasarGuardObserver($db);
 $lock=fopen($base['data_dir'].'/pg-observer-'.$panel.'.lock','c');
 if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) { exit; }
 $previous=[];
-$next=0;
-$interval=ServerTelemetry::INTERVAL;
+$last=0;
+$backoff=0;
 while (true) {
     $now=time();
     try {
         $config=$observer->config($panel);
-        if ($config!==$previous) { $next=0; $interval=ServerTelemetry::INTERVAL; $previous=$config; }
-        if (!empty($config['enabled']) && $now>=$next) {
+        if ($config!==$previous) { $last=0; $backoff=0; $previous=$config; }
+        if (!empty($config['enabled']) && $now-$last>=max($backoff,$observer->interval($panel,$now))) {
             $ok=$observer->collect($panel,$now);
-            $interval=$ok?ServerTelemetry::INTERVAL:min(300,max(60,$interval*2));
-            $next=max(time()+5,$now+$interval);
+            $last=$now;
+            $backoff=$ok?0:min(300,max(60,$backoff*2));
         }
     } catch (Throwable $failure) {
         Diagnostics::write($base,'telemetry.worker',['panel'=>$panel]+Diagnostics::error($failure));
-        $next=$now+120;
+        $last=$now;
+        $backoff=120;
     }
-    sleep(5);
+    sleep(2);
 }

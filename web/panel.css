@@ -1148,7 +1148,14 @@ nav button {
 .telemetry-title h3 { overflow-wrap:anywhere; }
 .telemetry-node .row button { padding:6px 10px; font-size:12px; }
 .telemetry-measures,.telemetry-summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; }
-.telemetry-measures div,.telemetry-summary div { display:flex; flex-direction:column; padding:6px 9px; border-radius:8px; min-width:0; background:var(--tint,#f1f5fa); }
+.telemetry-measures > div,.telemetry-summary > div { display:flex; flex-direction:column; padding:6px 9px; border-radius:8px; min-width:0; background:var(--tint,#f1f5fa); }
+.telemetry-measures.has-rings { grid-template-columns:minmax(65px,1fr) minmax(65px,1fr) auto; align-items:center; }
+.telemetry-measures > .telemetry-rings { display:grid; grid-template-columns:repeat(2,minmax(58px,1fr)); gap:2px 9px; text-align:center; padding:0 2px; background:transparent; }
+.telemetry-rings .host-gauge { width:56px; }
+.telemetry-rings .host-gauge strong { font-size:12px; }
+.telemetry-rings .host-meter { gap:2px; }
+.float-profile-strip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 16px; background:#f6fafb; color:var(--sub); font-size:12px; overflow-wrap:anywhere; }
+.float-profile-strip button,.float-list [data-do=float-mark-retired] { min-height:32px; padding:3px 8px; font-size:11px; flex-shrink:0; }
 .telemetry-measures span,.telemetry-summary span { color:var(--accent,var(--sub)); font-size:11px; }
 .telemetry-measures strong,.telemetry-summary strong { font-size:14px; overflow-wrap:anywhere; }
 .telemetry-measures small { font-size:10px; white-space:normal; }
@@ -1191,5 +1198,7 @@ nav button {
 @media(max-width:520px) {
   .telemetry-section { padding:10px; }
   .telemetry-measures,.telemetry-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .telemetry-measures.has-rings { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .telemetry-measures > .telemetry-rings { grid-column:1/-1; grid-row:1; justify-self:center; gap:2px 18px; }
   .telemetry-plot canvas { height:132px; }
 }

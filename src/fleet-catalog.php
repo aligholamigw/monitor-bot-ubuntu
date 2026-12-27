@@ -35,8 +35,17 @@ final class FleetCatalog
 
     public function read(string $panel): array
     {
-        $raw=$this->db->get('subscription:'.$panel,null);
-        return $raw?$this->db->openSecret($raw):['entries'=>[],'at'=>0];
+        try {
+            $raw=$this->db->get('subscription:'.$panel,null);
+            if ($raw===null || $raw===false || $raw==='') { return ['entries'=>[],'at'=>0]; }
+            ensureFleet(is_string($raw),'قالب ذخیره‌شدهٔ اشتراک معتبر نیست.');
+            $sub=$this->db->openSecret($raw);
+            ensureFleet(is_array($sub['entries']??null),'فهرست اشتراک معتبر نیست.');
+            return $sub+['at'=>0];
+        } catch (Throwable $error) {
+            Diagnostics::write($this->db->base,'subscription.read_error',['panel'=>$panel]+Diagnostics::error($error));
+            return ['entries'=>[],'at'=>0,'error'=>'اشتراک ذخیره‌شده خوانده نشد. لینک همین پنل را دوباره وارد کنید.'];
+        }
     }
 
     public function refresh(string $panel,string $url): void
@@ -44,21 +53,25 @@ final class FleetCatalog
         ensureFleet(in_array($panel,['p1','p2'],true),'پنل معتبر نیست.');
         $url=trim($url)?:($this->read($panel)['url']??'');
         $uri=parse_url($url);
-        ensureFleet(strlen($url)<=4096 && ($uri['scheme']??'')==='https' && ($uri['port']??443)===443
+        ensureFleet(strlen($url)<=4096 && ($uri['scheme']??'')==='https' && ($uri['port']??443)>0
             && !isset($uri['user']) && !isset($uri['fragment']) && filter_var($url,FILTER_VALIDATE_URL)
             && preg_match('/^[a-z0-9.-]+\.[a-z]{2,}$/iD',$uri['host']??'')
             && filter_var($uri['host'],FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME),'لینک HTTPS اشتراک را وارد کنید.');
         $host=$uri['host'];
+        $port=$uri['port']??443;
         $ip=gethostbyname($host);
         ensureFleet(App::publicIPv4($ip),'آدرس عمومی اشتراک پیدا نشد.');
         $ch=curl_init($url); $body='';
-        curl_setopt_array($ch,[CURLOPT_RESOLVE=>["$host:443:$ip"],CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,
+        curl_setopt_array($ch,[CURLOPT_RESOLVE=>["$host:$port:$ip"],CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,
             CURLOPT_FOLLOWLOCATION=>false,CURLOPT_PROXY=>'',CURLOPT_TIMEOUT=>15,CURLOPT_CONNECTTIMEOUT=>5,
             CURLOPT_USERAGENT=>'v2rayNG/1.9.7',CURLOPT_WRITEFUNCTION=>static function($ch,$part) use (&$body) {
                 if (strlen($body)+strlen($part)>2097152) { return 0; }
                 $body.=$part; return strlen($part);
             }]);
-        ensureFleet(curl_exec($ch)!==false && curl_getinfo($ch,CURLINFO_HTTP_CODE)===200,'دریافت اشتراک انجام نشد. لینک و اعتبار حساب را بررسی کنید.');
+        $success=curl_exec($ch);
+        $http=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);
+        if ($success===false) { throw new FleetError('اتصال HTTPS اشتراک برقرار نشد (cURL '.curl_errno($ch).').'); }
+        ensureFleet($http===200,'سرویس اشتراک پاسخ HTTP '.$http.' داد. لینک و اعتبار حساب را بررسی کنید.');
         $entries=self::parse($body,$panel);
         $this->db->locked(fn()=>$this->db->set('subscription:'.$panel,$this->db->seal(compact('url','entries')+['at'=>time()])));
     }
@@ -68,21 +81,85 @@ final class FleetCatalog
         $subscriptions=$entries=[];
         foreach (['p1','p2'] as $p) {
             $sub=$this->read($p);
-            $subscriptions[$p]=['at'=>$sub['at'],'count'=>count($sub['entries'])];
+            $subscriptions[$p]=['at'=>$sub['at'],'count'=>count($sub['entries']),'error'=>$sub['error']??''];
             $feed=$this->db->get('feed:'.$p)['data']??[];
-            $sources=array_column($feed['sources']??[],null,'id');
+            $active=self::activeRows(is_array($feed)?$feed:[]);
             foreach ($sub['entries'] as $item) {
-                unset($item['source']);
-                $item['monitor']=[];
-                foreach ($feed['configs']??[] as $c) {
-                    if (empty($c['enabled']) || empty($sources[$c['source_id']]['enabled'])
-                        || strtolower($c['address'])!==$item['host'] || (int)$c['port']!==$item['port']) { continue; }
-                    $item['monitor'][]=['name'=>$c['name']??'','ip'=>$c['entry_ip']??''];
-                }
-                $entries[]=$item;
+                if (!is_array($item) || !is_string($item['id']??null) || !is_string($item['host']??null)
+                    || !is_int($item['port']??null)) { continue; }
+                $entries[]=['id'=>$item['id'],'panel'=>$p,'host'=>$item['host'],'port'=>$item['port'],
+                    'name'=>is_string($item['name']??null)?$item['name']:'',
+                    'monitor'=>$active[$item['host'].':'.$item['port']]??[]];
             }
         }
         return compact('subscriptions','entries');
+    }
+
+    public static function activeRows(array $feed): array
+    {
+        $enabled=[];
+        foreach ((array)($feed['sources']??[]) as $source) {
+            if (is_array($source) && (is_int($source['id']??null) || is_string($source['id']??null)) && !empty($source['enabled'])) {
+                $enabled[$source['id']]=true;
+            }
+        }
+        $rows=[];
+        foreach ((array)($feed['configs']??[]) as $row) {
+            if (!is_array($row) || empty($row['enabled']) || !is_string($row['address']??null)
+                || !is_numeric($row['port']??null) || (!is_int($row['source_id']??null) && !is_string($row['source_id']??null))
+                || !isset($enabled[$row['source_id']])) { continue; }
+            $key=strtolower(rtrim($row['address'],'.')).':'.(int)$row['port'];
+            $rows[$key][]=['name'=>is_string($row['name']??null)?$row['name']:'',
+                'ip'=>is_string($row['entry_ip']??null)?$row['entry_ip']:''];
+        }
+        return $rows;
+    }
+
+    public static function reviewLinks(FleetStore $db): array
+    {
+        $direct=$db->get('float-profiles');
+        $links=array_filter($db->get('links'),static fn($l)=>!isset($direct[$l['node']??'']));
+        foreach ($direct as $id=>$profile) { $links['fleet:'.$id]=$profile; }
+        return $links;
+    }
+
+    public function profile(string $id,array $input): void
+    {
+        $db=$this->db;
+        $db->locked(function() use ($db,$id,$input) {
+            $node=$db->settings()['nodes'][$id]??null;
+            ensureFleet($node && $node['serverId']>0 && $node['hostKey']!=='','ابتدا مقصد هتزنر و SSH را در پنل پایش سرور تکمیل کنید.');
+            $ref=(string)($input['entry']??'');
+            $policy=$input['policy']??'off';
+            ensureFleet(in_array($policy,['off','audit','release','delete'],true),'سیاست بازیابی نامعتبر است.');
+            $catalog=array_column($this->view()['entries'],null,'id');
+            $entry=$catalog[$ref]??null;
+            ensureFleet($ref==='' || ($entry && in_array($entry['panel'].':'.$entry['host'],$node['hosts'],true)),
+                'کانفیگی از دامنه‌های ثبت‌شدهٔ همین سرور انتخاب کنید.');
+            ensureFleet($policy==='off' || ($entry && $node['mode']==='live' && ($input['confirm']??false)===true),
+                'کانفیگ، حالت واقعی و تأیید سیاست تست لازم است.');
+            ensureFleet(!in_array($policy,['release','delete'],true) || $node['user']==='root','پاکسازی شناور به SSH کاربر root نیاز دارد.');
+            $profiles=$db->get('float-profiles');
+            $profiles[$id]=['node'=>$id,'entry'=>$ref,'policy'=>$policy,'sid'=>$node['serverId'],
+                'dns'=>$node['dns'],'hostPin'=>hash('sha256',$node['hostKey'])];
+            $db->set('float-profiles',$profiles);
+            $db->event($node['name'],'float-profile','تنظیم کانفیگ و سیاست بازآزمایی شناور ثبت شد • '.$policy,false);
+        });
+    }
+
+    public function profiles(?array $entries=null): array
+    {
+        $links=self::reviewLinks($this->db);
+        if (!$links) { return []; }
+        $catalog=array_column($entries??$this->view()['entries'],null,'id');
+        $profiles=[];
+        foreach ($links as $link) {
+            if (empty($link['node'])) { continue; }
+            $match=$catalog[$link['entry']]??null;
+            $profiles[$link['node']]=['entry'=>$link['entry'],'policy'=>$link['policy'],
+                'label'=>$match ? ($match['name']?:$match['host']).' · '.$match['host'].':'.$match['port'] : ''];
+        }
+        return $profiles;
     }
 
     public function bind(array $host,array $d): void

@@ -147,9 +147,22 @@ final class FleetPanel {
         $pub=dirname($base['fleet_key']).'/id_ed25519.pub';
         $reviews=[];
         foreach ($db->get('reviews') as $fid=>$review) {
-            $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at']));
+            $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
-        return compact('reviews','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        $reviewHistory=$db->get('float-review-history');
+        $floatProfiles=($input['view']??null)==='stock'?(new FleetCatalog($db))->profiles():[];
+        if ($floatProfiles) {
+            foreach ($inventory['floats'] as $float) {
+                if (!$float['server'] || isset($reviews[$float['id']])) { continue; }
+                $retired=$db->get('retired:'.$float['ip']);
+                $id=$retired['id']??'';
+                if ($id==='' || ($retired['sid']??null)!==$float['server'] || ($retired['fid']??$float['id'])!==$float['id']
+                    || ($retired['dns']??null)!==($c['nodes'][$id]['dns']??null) || empty($retired['at'])) { continue; }
+                $due=$retired['at']+3600;
+                $reviews[$float['id']]=['stage'=>$due>time()?'wait':'recorded','next'=>$due>time()?$due:0];
+            }
+        }
+        return compact('reviews','reviewHistory','floatProfiles','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -165,6 +178,10 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-mark-retired') {
+            $db->locked(fn()=>(new FleetReview($db,$api))->markRetired($id,(int)($d['fid']??0),($d['confirm']??false)===true));
+            return ['message'=>'IP قبلی برای بازآزمایی ثبت شد.'];
+        }
         if ($action==='stock-dns' && $n) {
             $cached=$db->get('dns:'.$id);
             if (empty($d['force']) && ($cached['domain']??'')===$n['dns'] && time()-($cached['at']??0)<120 && empty($cached['error'])) {

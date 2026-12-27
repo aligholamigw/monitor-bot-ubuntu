@@ -102,11 +102,6 @@ final class ServerInventory
 
     public function run(string $action,array $input,string $owner): array
     {
-        if ($action==='inventory-catalog' || $action==='inventory-refresh-sub') {
-            $catalog=new FleetCatalog($this->db);
-            if ($action==='inventory-refresh-sub') { $catalog->refresh($input['panel']??'',$input['url']??''); }
-            return $catalog->view();
-        }
         if ($action==='inventory-link') {
             (new FleetCatalog($this->db))->bind($this->get($input['id']??null),$input);
             return ['ok'=>true];

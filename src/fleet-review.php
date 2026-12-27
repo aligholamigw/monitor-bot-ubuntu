@@ -34,7 +34,7 @@ final class FleetReview
         if (!$slot || $slot['until']<$now || $db->get('result:'.$slot['fid'])) { return null; }
         $row=$db->get('reviews')[$slot['fid']]??[];
         if (($row['ticket']??'')!==$slot['ticket'] || ($row['stage']??'')!=='checking') { return null; }
-        $link=$db->get('links')[$row['host']]??[];
+        $link=FleetCatalog::reviewLinks($db)[$row['host']]??[];
         $node=$db->settings()['nodes'][$row['id']]??null;
         $state=$db->get('state:'.$row['id']);
         if (!$node || ($state['ip']??'')!==$row['active'] || ($state['signal']??'')!=='healthy'
@@ -56,12 +56,8 @@ final class FleetReview
             if (!$entry || !in_array($panel.':'.$entry['host'],$node['hosts'],true)) { continue; }
             $feed=$this->db->get('feed:'.$panel)['data']??[];
             if (abs($now-($feed['now']??0))>90) { continue; }
-            $sources=array_column($feed['sources']??[],null,'id');
-            foreach ($feed['configs']??[] as $c) {
-                if (!empty($c['enabled']) && !empty($sources[$c['source_id']]['enabled']) &&
-                    strtolower($c['address'])===$entry['host'] && (int)$c['port']===$entry['port'] &&
-                    ($c['entry_ip']??'')===$state['ip']) { return $entry; }
-            }
+            $rows=FleetCatalog::activeRows($feed)[$entry['host'].':'.$entry['port']]??[];
+            if (in_array($state['ip'],array_column($rows,'ip'),true)) { return $entry; }
         }
         return null;
     }
@@ -82,6 +78,26 @@ final class FleetReview
         return [$server,$inv];
     }
 
+    public function markRetired(string $id,int $fid,bool $confirmed): void
+    {
+        $db=$this->db;
+        $node=$this->api->cfg['nodes'][$id]??null;
+        $state=$db->get('state:'.$id);
+        $reviews=$db->get('reviews');
+        ensureFleet($confirmed && $fid>0 && $node && $node['mode']==='live' && !empty($state['ip'])
+            && !$db->get('job:'.$id) && !$db->get('reboot:'.$id) && !isset($reviews[$fid]),
+            'وضعیت سرور یا شناور برای ثبت IP قبلی مناسب نیست.');
+        $f=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??null;
+        ensureFleet($f && $f['server']===$node['serverId'],'شناور اختصاص‌یافته را در مخزن بازخوانی کنید.');
+        $ip=$f['ip'];
+        $existing=$db->get('retired:'.$ip);
+        ensureFleet(empty($existing['id']),'این آدرس از قبل به‌عنوان IP قبلی ثبت شده است.');
+        $this->unused(['fid'=>$fid,'ip'=>$ip,'name'=>$f['name']],$node,$state);
+        $this->api->checkUnused($ip);
+        $db->set('retired:'.$ip,['id'=>$id,'sid'=>$node['serverId'],'dns'=>$node['dns'],'fid'=>$fid,'at'=>time()-3600]);
+        $db->event($node['name'],'float-retired',$ip.' • با تأیید مدیر برای بازآزمایی ثبت شد.',false);
+    }
+
     // Never repeat a provider mutation after a timeout. Resolve its outcome by reading inventory.
     private function reconcile(array $row,int $now): bool
     {
@@ -91,20 +107,42 @@ final class FleetReview
             || $db->get('job:'.$row['id']) || $db->get('reboot:'.$row['id'])) { return false; }
         $inv=$api->inventory(); $server=$api->server($node,$inv);
         $current=array_column($inv['floats'],null,'id')[$row['fid']]??null;
-        if ($row['delete'] ? ($current || in_array($ip,array_column($inv['floats'],'ip'),true)) :
-            (!$current || $current['ip']!==$ip || $current['server']!==null || $current['blocked'])) { return false; }
-        ensureFleet($api->record($node)['content']!==$ip,'رکورد دوباره فعال شده است.');
-        $assigned=[];
-        foreach ($inv['floats'] as $f) {
-            if ($f['server']===$server['id'] && !$f['blocked']) { $assigned[]=$f['ip']; }
+        $deleting=($row['operation']??null)==='delete';
+        $olderDelete=!isset($row['operation']) && $row['delete'];
+        if ($deleting || $olderDelete) {
+            if ($current || in_array($ip,array_column($inv['floats'],'ip'),true)) { return false; }
+        } elseif (!$current || $current['ip']!==$ip || $current['name']!==$row['name']
+            || $current['server']!==null || $current['blocked']) { return false; }
+        if (!$deleting) {
+            ensureFleet($api->record($node)['content']!==$ip,'رکورد دوباره فعال شده است.');
+            $api->checkUnused($ip);
+            $assigned=[];
+            foreach ($inv['floats'] as $f) {
+                if ($f['server']===$server['id'] && !$f['blocked']) { $assigned[]=$f['ip']; }
+            }
+            $result=$api->persistFloating($node,$server,$assigned,[$ip]);
+            ensureFleet(!in_array($ip,$result['present'],true),'پاکسازی آدرس از سرور تأیید نشد.');
         }
-        $api->checkUnused($ip);
-        $result=$api->persistFloating($node,$server,$assigned,[$ip]);
-        ensureFleet(!in_array($ip,$result['present'],true),'پاکسازی آدرس از سرور تأیید نشد.');
+        if ($row['delete'] && !$deleting && !$olderDelete) {
+            ensureFleet((FleetCatalog::reviewLinks($db)[$row['host']]??[])===$row['link'],
+                'سیاست حذف تغییر کرده است. IP برای بررسی دستی نگه داشته شد.');
+            $fresh=$api->hc('floating_ips/'.$row['fid'])['floating_ip']??[];
+            ensureFleet(($fresh['id']??0)===$row['fid'] && ($fresh['ip']??null)===$ip && ($fresh['name']??null)===$row['name']
+                && array_key_exists('server',$fresh) && $fresh['server']===null && ($fresh['blocked']??true)===false
+                && ($fresh['protection']['delete']??true)===false,'آزادسازی یا مجوز حذف IP در هتزنر تأیید نشد.');
+            $reviews=$db->get('reviews');
+            $reviews[$row['fid']]=array_replace($row,['operation'=>'delete','at'=>$now,'next'=>$now+10]);
+            $db->set('reviews',$reviews);
+            $api->retireFloat($row['fid'],true);
+            return false;
+        }
         $used=$db->get('used'); unset($used[$ip]);
         $db->set('inventory',$inv);
         $db->set('retired:'.$ip,[]);
         $db->set('used',$used);
+        $history=$db->get('float-review-history');
+        array_unshift($history,['ip'=>$ip,'node'=>$node['name'],'action'=>$row['delete']?'deleted':'released','at'=>$now]);
+        $db->set('float-review-history',array_slice($history,0,12));
         $db->event($node['name'],'float-reviewed',$ip.($row['delete']?' • حذف در هتزنر تأیید شد.':' • آزاد شد و به مخزن برگشت.'));
         return true;
     }
@@ -112,11 +150,13 @@ final class FleetReview
     public function maintain(int $now): void
     {
         $db=$this->db; $cfg=$this->api->cfg;
-        $reviews=$db->get('reviews'); $links=$db->get('links');
+        $reviews=$db->get('reviews'); $links=FleetCatalog::reviewLinks($db);
         foreach ($reviews as $fid=>$row) {
             if ($row['stage']!=='pending' || $row['next']>$now) { continue; }
             try { $done=$this->reconcile($row,$now); }
             catch (Throwable $e) { $done=false; }
+            $latest=$db->get('reviews');
+            if ($latest!==$reviews) { return; }
             if ($done) { unset($reviews[$fid]); }
             else {
                 if ($now-$row['at']>=600) {
@@ -194,10 +234,10 @@ final class FleetReview
                                 ensureFleet(($fresh['id']??0)===$fid && $fresh['ip']===$ip && $fresh['name']===$row['name']
                                     && $fresh['server']===$server['id'] && ($fresh['blocked']??true)===false
                                     && (!$delete || ($fresh['protection']['delete']??true)===false),'مالکیت یا محافظت حذف تغییر کرد.');
-                                $row['stage']='pending'; $row['at']=$now; $row['next']=$now+10; $row['delete']=$delete;
+                                $row['stage']='pending'; $row['at']=$now; $row['next']=$now+10; $row['delete']=$delete; $row['operation']='unassign';
                                 $used=$db->get('used'); $used[$ip]=$id; $db->set('used',$used);
                                 $reviews[$fid]=$row; $db->set('reviews',$reviews);
-                                $this->api->retireFloat($fid,$delete);
+                                $this->api->retireFloat($fid,false);
                             }
                         }
                     } elseif (($slot['until']??0)<$now) {

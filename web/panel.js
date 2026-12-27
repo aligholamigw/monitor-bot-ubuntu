@@ -280,8 +280,10 @@ function servers() {
 function reviewBadge(ip) {
   const review=data.reviews?.[ip.id];
   if (!review) return '';
-  const label={wait:'نوبت تست',retry:'تلاش بعدی',red:'تأیید مجدد قطعی',green:'سالم',blocked:'احتمال فیلتری',checking:'در حال تست',hold:'نیازمند بررسی',cleanup:'پاکسازی',pending:'بررسی نتیجهٔ هتزنر'};
-  return '<small>'+esc(label[review.stage]||'')+(review.next?' · '+date(review.next):'')+'</small>';
+  const label={wait:'نوبت تست',recorded:'در صف بازآزمایی',retry:'تلاش بعدی',red:'در انتظار تست دوم',green:'سالم',blocked:'فیلتری تأیید شد',checking:'در حال تست لایو',hold:'نیازمند بررسی',cleanup:'پاکسازی',
+    pending:review.operation==='delete'?'در انتظار تأیید حذف':'در انتظار لغو تخصیص'};
+  const tone=review.stage==='green'?'good':review.stage==='hold'||review.stage==='blocked'?'bad':'warn';
+  return tag(label[review.stage]||'بازآزمایی',tone)+(review.next?'<small>'+date(review.next)+'</small>':'');
 }
 function stock() {
   const floats=data.inventory.floats || [];
@@ -306,6 +308,7 @@ function stock() {
     const item=nodes.get(id);
     const name=server?.name || item?.node.name || 'سرور '+id;
     const dns=item ? dnsList[item.id] : null;
+    const profile=item?data.floatProfiles?.[item.id]:null;
     const fresh=dns?.ip && data.time-dns.at<=300;
     let mapping='رکورد مرجع در تنظیمات این سرور ثبت نشده است.';
     if (item) {
@@ -316,20 +319,29 @@ function stock() {
     const sorted=[...ips].sort((a,b)=>Number(b.ip===dns?.ip)-Number(a.ip===dns?.ip) || a.ip.localeCompare(b.ip));
     return '<section class="float-owner"><header><h3>'+ltr(name)+'</h3>'+tag(num(ips.length)+' شناور')+
       '<div class="float-mapping">'+mapping+'</div></header>'+
+      (item?'<div class="float-profile-strip"><span>'+(profile?.label?esc(profile.label):'کانفیگ تست انتخاب نشده')+
+        (profile?.label?' · '+esc({off:'خاموش',audit:'فقط گزارش',release:'بازگشت سالم‌ها',delete:'بازگشت و حذف خودکار'}[profile.policy]||''):'')+
+        '</span>'+btn('کانفیگ تست','float-profile',item.id)+'</div>':'')+
       lines(sorted,(ip)=>line(ip,fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
-        tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)))+'</section>';
+        tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)+
+        (item && fresh && profile?.label && profile.policy!=='off' && !ip.blocked &&
+          ip.name.startsWith(cfg.prefix) && !data.reviews?.[ip.id] ?
+          btn('ثبت IP قبلی','float-mark-retired',item.id+'/'+ip.id):'')))+'</section>';
   }).join('');
   return card('شناورهای هتزنر',
     '<div class="float-overview"><span>آزاد <strong>'+num(free.length)+'</strong></span><span>آمادهٔ تعویض <strong>'+
     num(eligible.size)+'</strong></span><span>متصل <strong>'+num([...assigned.values()].flat().length)+
     '</strong></span><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
-    btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('تنظیم تست مجدد','inventory-subs'))+
+    btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('اشتراک‌های گوداپنل','inventory-subs'))+
     card('آی‌پی‌های آزاد',
       lines(free,(ip)=>line(ip,eligible.has(ip.id)?tag('آمادهٔ تعویض','good'):
-        tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن'))))+
+        tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن')+reviewBadge(ip))))+
     '<section class="float-section"><h2>اختصاص‌یافته به سرورها</h2><div class="float-grid">'+
     (serverCards || '<p class="float-empty">شناور اختصاص‌یافته‌ای پیدا نشد.</p>')+'</div></section>'+
-    (restricted.length?card('خارج از دسترس',lines(restricted,(ip)=>line(ip,tag(ip.blocked?'مسدود':'مالک نامشخص','warn')))):'');
+    (data.reviewHistory?.length?card('نتیجهٔ بازآزمایی‌های اخیر','<ul class="float-list">'+data.reviewHistory.map(r=>
+      '<li><span>'+esc(r.node)+'<small>'+date(r.at)+'</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
+      tag(r.action==='deleted'?'حذف از هتزنر':'بازگشت به مخزن',r.action==='deleted'?'warn':'good')+'</span></li>').join('')+'</ul>'):'')+
+    (restricted.length?card('خارج از دسترس',lines(restricted,(ip)=>line(ip,tag(ip.blocked?'مسدود':'مالک نامشخص','warn')+reviewBadge(ip)))):'');
 }
 async function refreshStockDns(force=false) {
   const ticket=++stockRequest;
@@ -791,7 +803,7 @@ function render() {
 }
 async function load(enter = false) {
   const ticket = ++seq;
-  const result = await api('snapshot', { filter, days });
+  const result = await api('snapshot', { filter, days, view:page });
   if (ticket !== seq) return;
   data = result;
   cfg = data.config;
@@ -840,6 +852,17 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'float-profile':
+        floatProfile(id,await api('inventory-catalog'));
+        break;
+      case 'float-mark-retired': {
+        const [node,fid]=id.split('/');
+        const ip=data.inventory.floats.find(f=>String(f.id)===fid)?.ip;
+        if (ip && confirm('تأیید می‌کنید '+ip+' دست‌کم یک ساعت است که از سرویس خارج شده و باید وارد صف تست مجدد همین سرور شود؟')) {
+          await act(op,{id:node,fid:Number(fid),confirm:true});
+        }
+        break;
+      }
       case 'confirm-domain':
         if (domainDraft) await saveNode(domainDraft.id,domainDraft.node,domainDraft.move);
         break;
@@ -1023,6 +1046,11 @@ document.addEventListener('submit', (e) => {
       return;
     }
     const formName=form.getAttribute('id')||'';
+    if (formName==='float-profile-form') {
+      if (d.policy==='delete' && !confirm('پس از دو تست مستقل با الگوی فیلتری، شناور قدیمی از سرور جدا و در هتزنر حذف شود؟')) return;
+      await act('float-profile',{...d,confirm:true});
+      return;
+    }
     if (formName.startsWith('inventory-') || formName==='terminal-open') { await hostSubmit(form,formName,d); return; }
     switch (formName) {
       case 'login':

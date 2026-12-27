@@ -50,6 +50,9 @@ try {
     verifyTelemetry(array_count_values(array_column($api->requests,1))===
         ['/api/nodes'=>2,'/api/nodes/realtime_stats'=>3] && array_unique(array_column($api->requests,2))===['ApiKey'],
         'one stats request per panel cycle, inventory cached, read-only API key');
+    $observer->noteViewer($now+60);
+    verifyTelemetry($observer->interval('p1',$now+65)===6 && $observer->interval('p1',$now+85)===30,
+        'active viewers share fast sampling and idle interval returns to thirty seconds');
     $panels=$observer->view();
     $first=$panels['p1']['nodes'];
     verifyTelemetry(count($first)===2 && $first[0]['key']!==$panels['p2']['nodes'][0]['key'],'disabled node excluded and overlapping IDs isolated');

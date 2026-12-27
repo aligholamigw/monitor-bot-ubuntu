@@ -10,7 +10,7 @@ class ReviewApi extends FleetApi {
         $inv=['at'=>time(),'servers'=>[['id'=>7,'name'=>'test','zone'=>'eu','ip'=>'1.1.1.1','status'=>'running']],
               'floats'=>[['id'=>42,'ip'=>'1.1.1.2','name'=>'Monitor-2','zone'=>'eu','server'=>7,'blocked'=>false]]];
         if ($this->changes===[false]) { $inv['floats'][0]['server']=null; }
-        if ($this->changes===[true]) { $inv['floats']=[]; }
+        if ($this->changes===[false,true]) { $inv['floats']=[]; }
         return $inv;
     }
     public function restoreFloating(array $n,array $s,array $ips): bool { return true; }
@@ -26,6 +26,7 @@ class ReviewApi extends FleetApi {
     public function checkUnused(string $ip): void { ensureFleet(!$this->used,'still in DNS'); }
     public function retireFloat(int $id,bool $delete): void {
         check($id===42,'wrong floating id');
+        if ($delete) { check($this->changes===[false] && $this->removed===['1.1.1.2'],'delete requires completed unassign and cleanup'); }
         $this->changes[]=$delete;
     }
 }
@@ -54,8 +55,14 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
         $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>$now,'url'=>'private-url']));
         $db->db->exec("CREATE TABLE inventory_hosts (id TEXT PRIMARY KEY); INSERT INTO inventory_hosts VALUES ('a')");
         $catalog=new FleetCatalog($db);
-        $catalog->bind(['id'=>'a','name'=>'card','ip'=>'1.1.1.1','host_key'=>'pin'],
-            ['node'=>'x','entry'=>array_key_first($entries),'policy'=>$case==='audit'?'audit':'delete','confirm'=>true]);
+        $settings=['node'=>'x','entry'=>array_key_first($entries),'policy'=>$case==='audit'?'audit':'delete','confirm'=>true];
+        if ($case==='green') {
+            $catalog->bind(['id'=>'a','name'=>'card','ip'=>'1.1.1.1','host_key'=>'pin'],$settings);
+        } else {
+            $catalog->profile('x',$settings);
+        }
+        $db->set('subscription:p2',$db->seal(['entries'=>null]));
+        $feed['configs'][]=['source_id'=>3,'enabled'=>true,'address'=>['invalid'],'port'=>2053];
         $run=function($t) use ($db,$flow,$feed) {
             $db->set('feed:p1',['data'=>$feed+['now'=>$t]]);
             $db->set('state:x',['at'=>$t,'ip'=>'1.1.1.1','signal'=>'healthy']);
@@ -65,6 +72,7 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
         check(!FleetReview::intent($db,$now),'early test');
         $visible=json_encode($catalog->view());
         check(str_contains($visible,'Region') && !str_contains($visible,'test-secret') && !str_contains($visible,'private-url'),'catalog leaked');
+        check($catalog->view()['subscriptions']['p2']['error']!=='','invalid cached subscription blocked repair UI');
         $pool=$a->state['pool'];
         if ($case==='quota') { $live->liveMode='429'; }
         if ($case==='missing') { $live->liveOverrides=['workers'=>[4=>['online'=>false]]]; }
@@ -93,9 +101,14 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
             check($a->state['pool']===$pool && !$live->patches,'CDN modified');
             if ($case==='red' && !$i) { check(!$api->changes,'removed on first red'); }
         }
-        $expected=match($case){ 'green'=>[false],'red'=>[true],default=>[] };
+        $expected=match($case){ 'green','red'=>[false],default=>[] };
         check($api->changes===$expected,'wrong mutation '.json_encode($db->get('reviews')));
         $run($t+28);
+        if ($case==='red') {
+            $expected=[false,true];
+            check(isset($db->get('used')['1.1.1.2']),'released address entered pool before deletion confirmation');
+            $run($t+44);
+        }
         check($api->changes===$expected && (bool)$api->removed===(bool)$expected,'cleanup or duplicate mutation');
         check(isset($db->get('used')['1.1.1.2'])===!$expected,'incorrect quarantine');
         foreach (glob($dir.'/diagnostics/*') as $file) { unlink($file); }

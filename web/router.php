@@ -71,11 +71,23 @@ try {
         respond(['ok'=>true]);
     }
     session_write_close();
+    if ($action==='inventory-catalog' || $action==='inventory-refresh-sub') {
+        $catalog=new FleetCatalog($db);
+        if ($action==='inventory-refresh-sub') { $catalog->refresh($d['panel']??'',$d['url']??''); }
+        $view=$catalog->view();
+        respond($view+['profiles'=>$catalog->profiles($view['entries'])]);
+    }
+    if ($action==='float-profile') {
+        (new FleetCatalog($db))->profile($d['id']??'',$d);
+        respond(['message'=>'تنظیم کانفیگ و سیاست بازآزمایی ذخیره شد.']);
+    }
     if ($action==='telemetry-settings') {
         respond((new PasarGuardObserver($db))->configure($d['panel']??'',$d));
     }
     if ($action==='telemetry-nodes') {
-        $panels=(new PasarGuardObserver($db))->view();
+        $observer=new PasarGuardObserver($db);
+        if (($d['visible']??false)===true) { $observer->noteViewer(time()); }
+        $panels=$observer->view();
         $edges=[];
         foreach ($db->settings()['nodes'] as $id=>$node) {
             if (empty($node['edge'])) { continue; }
@@ -102,5 +114,8 @@ try {
     }
     respond((new FleetPanel($db))->run($action,$d));
 } catch(Throwable $e) {
+    if (isset($config) && in_array($action??'',['inventory-catalog','inventory-refresh-sub','float-profile'],true)) {
+        Diagnostics::write($config,'subscription.request_error',['action'=>$action]+Diagnostics::error($e));
+    }
     respond(['error'=>$e->getMessage()==='BUSY'?'ربات مشغول است. چند ثانیه دیگر تلاش کنید.':FleetEngine::error($e)],400);
 }
