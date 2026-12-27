@@ -18,6 +18,7 @@ const date = (ts, day = true) =>
     : '—';
 const pages = {
   servers: 'پایش سرورها',
+  hosts: 'سرورها',
   cdn: 'مانیتورینگ CDN',
   stock: 'مخزن شناور',
   reports: 'گزارش‌ها',
@@ -25,6 +26,7 @@ const pages = {
 };
 const paths = {
   servers: 'M3 5h18v6H3z M3 15h18v6H3z M6 8h2 M6 18h2',
+  hosts: 'M4 4h16v12H4z M8 20h8 M12 16v4 M8 8h2 M12 8h4',
   cdn: 'M5 17a4 4 0 0 1 1-8 6 6 0 0 1 12 1 4 4 0 0 1 0 8H6z',
   stock: 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10',
   reports: 'M4 20V10M11 20V4M18 20v-7',
@@ -110,6 +112,7 @@ function toast(text, error = false) {
   noticeTimer = setTimeout(() => (el.hidden = true), 5200);
 }
 function gate() {
+  stopHostReads();
   csrf = '';
   modal.close();
   $('#gate').hidden = false;
@@ -117,9 +120,10 @@ function gate() {
   $('#login').reset();
   $('#login input').focus();
 }
-async function api(action, params = {}) {
+async function api(action, params = {}, signal) {
   const r = await fetch('/api', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json', 'X-CSRF': csrf },
     body: JSON.stringify({ ...params, action }),
   });
@@ -572,7 +576,7 @@ function dialog(title, body, form = '') {
         btn('انصراف', 'close') +
         '</div></form>'
       : body);
-  modal.showModal();
+  if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
 function editor(id) {
@@ -672,15 +676,15 @@ function render() {
   $('#nav').innerHTML = Object.entries(pages)
     .map(
       ([k, s]) =>
-        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'سرورها', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
+        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
     )
     .join('');
   $('#title').textContent = pages[page];
-  $('#beat').innerHTML =
+  $('#beat').innerHTML = page === 'hosts' ? '' :
     data.time - data.beat < 90
       ? tag('فعال • ' + date(data.beat, false), 'good')
       : tag('پایش سرور به‌روز نیست', 'warn');
-  $('#content').innerHTML = { servers, cdn, stock, reports, settings }[page]();
+  $('#content').innerHTML = { servers, hosts: inventoryPage, cdn, stock, reports, settings }[page]();
 }
 async function load(enter = false) {
   const ticket = ++seq;
@@ -719,14 +723,17 @@ document.addEventListener('click', (e) => {
   safe(async () => {
     if (pages[op]) {
       if (page !== op) {
+        if (page === 'hosts') stopHostReads();
         page = op;
         filter = '';
         days = 14;
       }
-      await load(true);
+      if (page==='hosts') { ++seq; await openInventory(); }
+      else await load(true);
       window.scrollTo(0, 0);
       return;
     }
+    if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     switch (op) {
       case 'server-actions':
         dialog('عملیات ' + ltr(cfg.nodes[id].name),
@@ -767,7 +774,8 @@ document.addEventListener('click', (e) => {
         gate();
         break;
       case 'refresh':
-        await load();
+        if (page==='hosts') refreshHosts();
+        else await load();
         break;
       case 'copy':
         await navigator.clipboard.writeText(id);
@@ -884,7 +892,9 @@ document.addEventListener('submit', (e) => {
   const form = e.target,
     d = Object.fromEntries(new FormData(form));
   safe(async () => {
-    switch (form.getAttribute('id')) {
+    const formName=form.getAttribute('id')||'';
+    if (formName.startsWith('inventory-') || formName==='terminal-open') { await hostSubmit(form,formName,d); return; }
+    switch (formName) {
       case 'login':
         csrf = (await api('login', d)).csrf;
         form.reset();
@@ -951,6 +961,7 @@ setInterval(() => {
     !document.hidden &&
     !busy &&
     !modal.open &&
+    page !== 'hosts' &&
     page !== 'settings' &&
     !document.activeElement.matches('select,input,textarea') &&
     Date.now() - lastDisplayPoll >= (page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot) ? 4800 : 14800)

@@ -20,6 +20,7 @@ if (!$viaHttps && !preg_match('/^(127\.0\.0\.1|localhost):[0-9]{1,5}$/D',$host))
 $expectedOrigin=$viaHttps ? $publicOrigin : 'http://'.$host;
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
 $assets=['/'=>'text/html; charset=utf-8','/panel.js'=>'application/javascript','/panel.css'=>'text/css','/vazirmatn.woff2'=>'font/woff2'];
+$assets+=['/inventory.js'=>'application/javascript','/vendor/xterm.js'=>'application/javascript','/vendor/xterm.css'=>'text/css'];
 if (isset($assets[$path])) {
     header('Content-Type: '.$assets[$path]); readfile(__DIR__.($path==='/'?'/index.html':$path)); exit;
 }
@@ -33,6 +34,7 @@ if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORI
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
 require dirname(__DIR__).'/src/bootstrap.php';
+require dirname(__DIR__).'/src/server-inventory.php';
 try {
     [$config]=application();
     $db=new FleetStore($config);
@@ -60,8 +62,16 @@ try {
     $_SESSION['last']=time();
     if ($action==='session' || $action==='login') { respond(['csrf'=>$_SESSION['csrf']]); }
     ensureFleet(hash_equals($_SESSION['csrf'],$_SERVER['HTTP_X_CSRF']??''),'نشست معتبر نیست.');
-    if ($action==='logout') { session_destroy(); respond(['ok'=>true]); }
+    $terminalOwner=hash('sha256',session_id().':'.$_SESSION['csrf']);
+    if ($action==='logout') {
+        session_destroy();
+        try { (new ServerInventory($db))->run('terminal-reset',[],$terminalOwner); } catch (Throwable) {}
+        respond(['ok'=>true]);
+    }
     session_write_close();
+    if (str_starts_with($action,'inventory-') || str_starts_with($action,'terminal-')) {
+        respond((new ServerInventory($db))->run($action,$d,$terminalOwner));
+    }
     if ($action==='diagnostics-download') {
         $nodes=[];
         foreach ($db->settings()['nodes'] as $node) {

@@ -1,0 +1,162 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/inventory-ssh.php';
+
+final class ServerInventory
+{
+    private InventorySsh $ssh;
+
+    public function __construct(private FleetStore $db,?InventorySsh $ssh=null)
+    {
+        $this->ssh=$ssh??new InventorySsh($db->base['data_dir'].'/inventory-keys');
+        $this->db->db->exec('CREATE TABLE IF NOT EXISTS inventory_hosts (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL,
+            host_key TEXT NOT NULL, added INTEGER NOT NULL, UNIQUE(ip,port,user))');
+    }
+
+    private static function name(mixed $name): string
+    {
+        $name=is_string($name)?trim($name):'';
+        ensureFleet($name!=='' && strlen($name)<=160 && !preg_match('/[\x00-\x1f\x7f]/',$name),'نام سرور معتبر نیست.');
+        return $name;
+    }
+
+    public static function host(array $data): array
+    {
+        $packed=inet_pton(trim((string)($data['ip']??'')));
+        ensureFleet($packed!==false,'آدرس IPv4 یا IPv6 معتبر وارد کنید.');
+        $ip=inet_ntop($packed);
+        $port=filter_var($data['port']??22,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>65535]]);
+        $user=trim((string)($data['user']??''));
+        ensureFleet($port!==false && preg_match('/^[a-z_][a-zA-Z0-9_.-]{0,63}$/D',$user)===1,
+            'نام کاربری یا پورت SSH معتبر نیست.');
+        ensureFleet(!in_array($ip,['0.0.0.0','::','::1','255.255.255.255'],true) && !str_starts_with($ip,'127.')
+            && !str_starts_with($ip,'::ffff:') && !str_starts_with($ip,'ff')
+            && (strlen($packed)!==4 || ord($packed[0])<224),'آدرس ورودی باید یک میزبان قابل اتصال باشد.');
+        return ['name'=>self::name($data['name']??''),'ip'=>$ip,'port'=>$port,'user'=>$user];
+    }
+
+    public static function password(mixed $value): string
+    {
+        ensureFleet(is_string($value) && $value!=='' && strlen($value)<=1024 && !strpbrk($value,"\0\r\n"),
+            'رمز SSH معتبر وارد کنید.');
+        return $value;
+    }
+
+    private function get(mixed $id): array
+    {
+        ensureFleet(is_string($id) && preg_match('/^[a-f0-9]{24}$/D',$id)===1,'شناسهٔ سرور معتبر نیست.');
+        $host=$this->db->sql('SELECT * FROM inventory_hosts WHERE id=?',[$id])->fetch();
+        ensureFleet(is_array($host),'سرور پیدا نشد.');
+        return $host;
+    }
+
+    private static function visible(array $host): array
+    {
+        unset($host['host_key']);
+        return $host;
+    }
+
+    public function run(string $action,array $input,string $owner): array
+    {
+        if ($action==='inventory-list') {
+            return ['hosts'=>array_map(self::visible(...),$this->db->sql(
+                'SELECT id,name,ip,port,user,added FROM inventory_hosts ORDER BY added DESC,id')->fetchAll())];
+        }
+        if ($action==='inventory-inspect') {
+            $host=self::host($input);
+            $this->requireUnique($host);
+            return ['host'=>$host]+$this->ssh->inspect($host);
+        }
+        if ($action==='inventory-enroll') { return $this->enroll($input); }
+        if ($action==='inventory-sample') {
+            $ids=$input['ids']??[];
+            ensureFleet(is_array($ids) && count($ids)>0 && count($ids)<=4,'در هر درخواست حداکثر چهار سرور بررسی می‌شوند.');
+            return ['samples'=>$this->ssh->samples(array_map($this->get(...),array_values(array_unique($ids))))];
+        }
+        if ($action==='inventory-rename') {
+            $host=$this->get($input['id']??null);
+            $this->db->sql('UPDATE inventory_hosts SET name=? WHERE id=?',[self::name($input['name']??''),$host['id']]);
+            return ['ok'=>true];
+        }
+        if ($action==='inventory-remove') {
+            $host=$this->get($input['id']??null);
+            $this->ssh->forgetKey($host['id']);
+            $this->db->sql('DELETE FROM inventory_hosts WHERE id=?',[$host['id']]);
+            return ['ok'=>true];
+        }
+        if ($action==='terminal-open') {
+            $host=$this->get($input['id']??null);
+            return $this->terminal(['action'=>'open','owner'=>$owner,'host'=>$host,
+                'password'=>self::password($input['password']??null)]);
+        }
+        if (in_array($action,['terminal-exchange','terminal-close','terminal-reset'],true)) {
+            $id=$input['session']??'';
+            ensureFleet($action==='terminal-reset' || (is_string($id) && preg_match('/^[a-f0-9]{32}$/D',$id)===1),
+                'شناسهٔ نشست SSH معتبر نیست.');
+            $chunk=$input['input']??'';
+            ensureFleet(is_string($chunk) && strlen($chunk)<=45000,'ورودی ترمینال بیش از حد طولانی است.');
+            return $this->terminal(['action'=>substr($action,9),'owner'=>$owner,'session'=>$id,'input'=>$chunk,
+                'cols'=>(int)($input['cols']??80),'rows'=>(int)($input['rows']??24)]);
+        }
+        throw new FleetError('درخواست فهرست سرورها معتبر نیست.');
+    }
+
+    private function requireUnique(array $host): void
+    {
+        $existing=$this->db->sql('SELECT id FROM inventory_hosts WHERE ip=? AND port=? AND user=?',
+            [$host['ip'],$host['port'],$host['user']])->fetchColumn();
+        ensureFleet($existing===false,'این آدرس و کاربر SSH از قبل در فهرست سرورها ثبت شده است.');
+    }
+
+    private function enroll(array $input): array
+    {
+        $host=self::host($input);
+        $this->requireUnique($host);
+        $pin=InventorySsh::hostKey((string)($input['hostKey']??''));
+        ensureFleet(($input['confirmed']??null)===true && ($input['fingerprint']??null)===$pin['fingerprint'],
+            'ابتدا اثرانگشت SSH را تأیید کنید.');
+        $password=self::password($input['password']??null);
+        $host['id']=bin2hex(random_bytes(12));
+        $host['host_key']=$pin['key'];
+        $host['added']=time();
+        $registered=false;
+        try {
+            $public=$this->ssh->createKey($host['id']);
+            $this->ssh->provision($host,$password,$public);
+            $registered=true;
+            $sample=$this->ssh->samples([$host])[$host['id']];
+            ensureFleet(!isset($sample['error']),'کلید ثبت شد اما خواندن آمار تأیید نشد. این حساب باید از authorized_keys استاندارد OpenSSH استفاده کند.');
+            $this->db->sql('INSERT INTO inventory_hosts(id,name,ip,port,user,host_key,added) VALUES(?,?,?,?,?,?,?)',
+                [$host['id'],$host['name'],$host['ip'],$host['port'],$host['user'],$host['host_key'],$host['added']]);
+            return ['host'=>self::visible($host),'sample'=>$sample];
+        } catch (Throwable $error) {
+            if ($registered) {
+                try { $this->ssh->undoProvision($host,$password,$public); } catch (Throwable) {}
+            }
+            $this->ssh->forgetKey($host['id']);
+            throw $error;
+        }
+    }
+
+    private function terminal(array $request): array
+    {
+        $socket=@stream_socket_client('unix:///run/monitor-bot-terminal/bridge.sock',$errno,$error,2);
+        ensureFleet(is_resource($socket),'سرویس ترمینال روی سرور پنل در دسترس نیست.');
+        try {
+            stream_set_timeout($socket,3);
+            $frame=json_encode($request,JSON_THROW_ON_ERROR)."\n";
+            $written=0;
+            while ($written<strlen($frame)) {
+                $count=fwrite($socket,substr($frame,$written));
+                ensureFleet(is_int($count) && $count>0,'ارتباط با نشست SSH قطع شد.');
+                $written+=$count;
+            }
+            $line=fgets($socket,150000);
+            ensureFleet(is_string($line),'سرویس ترمینال پاسخی نداد.');
+            $reply=json_decode($line,true,12,JSON_THROW_ON_ERROR);
+            ensureFleet(is_array($reply) && empty($reply['error']),$reply['error']??'پاسخ ترمینال معتبر نیست.');
+            return $reply;
+        } finally { fclose($socket); }
+    }
+}

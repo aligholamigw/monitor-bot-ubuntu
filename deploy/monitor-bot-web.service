@@ -8,6 +8,7 @@ Type=simple
 User=monitorbot
 Group=monitorbot
 Environment=MONITOR_BOT_CONFIG=/etc/monitor-bot/config.php
+Environment=PHP_CLI_SERVER_WORKERS=4
 ExecStart=/usr/bin/php -d expose_php=0 -S 127.0.0.1:17491 -t /opt/monitor-bot/web /opt/monitor-bot/web/router.php
 WorkingDirectory=/opt/monitor-bot
 Restart=on-failure

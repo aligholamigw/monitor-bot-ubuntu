@@ -55,9 +55,9 @@ install -d -m 0750 -o root -g monitorbot "$config_dir"
 install -d -m 0750 -o monitorbot -g monitorbot "$data_dir"
 if [[ -e "$config_dir/fleet.key" ]]; then panel=1; fi
 if ((panel)); then
-    if ! /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || ! [[ -x /usr/bin/sshpass && -x /usr/bin/ssh ]]; then
+    if ! /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || ! [[ -x /usr/bin/sshpass && -x /usr/bin/ssh && -x /usr/bin/python3 ]]; then
         apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends php-sqlite3 openssh-client sshpass
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends php-sqlite3 openssh-client sshpass python3
     fi
     /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || fail 'SQLite and sodium required.'
     if ! systemctl is-active --quiet monitor-bot-web.service; then
@@ -147,10 +147,12 @@ install -m 0644 "$source_dir/bin/poll.php" "$source_dir/bin/cron.php" "$app_dir/
 install -m 0644 "$source_dir/deploy/server-check.php" "$app_dir/deploy/"
 install -m 0644 "$source_dir/deploy/monitor-bot-poll.service" "$unit_file"
 if ((panel)); then
-    install -d -m 0755 "$app_dir/web"
-    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
-    install -m 0644 "$source_dir"/bin/{fleet,fleet-maintenance,fleet-feed}.php "$app_dir/bin/"
-    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,web}.service /etc/systemd/system/
+    install -d -m 0755 "$app_dir/web" "$app_dir/web/vendor"
+    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
+    install -m 0644 "$source_dir"/web/vendor/{xterm.js,xterm.css,xterm-LICENSE} "$app_dir/web/vendor/"
+    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,inventory-terminal.py} "$app_dir/bin/"
+    install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"
+    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,terminal,web}.service /etc/systemd/system/
 fi
 systemctl daemon-reload
 systemctl enable --now cron.service
@@ -160,13 +162,14 @@ systemctl restart monitor-bot-poll.service
 systemctl is-active --quiet monitor-bot-poll.service || fail 'Polling service did not start. Check journalctl -u monitor-bot-poll.'
 install -m 0644 "$source_dir/deploy/monitor-bot.cron" "$cron_file"
 if ((panel)); then
-    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-web)
+    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-terminal monitor-bot-web)
     systemctl enable "${panel_units[@]}"
     systemctl restart "${panel_units[@]}"
     sleep 2
     for unit in "${panel_units[@]}"; do
         systemctl is-active --quiet "$unit" || fail "Check journalctl -u $unit"
     done
+    [[ -S /run/monitor-bot-terminal/bridge.sock ]] || fail 'The local SSH terminal socket did not start.'
     printf '%s\n' 'Local dashboard: http://127.0.0.1:17491 (SSH tunnel only)'
 fi
 printf '%s\n' 'Monitor Bot is installed. Send /start in Telegram.' \

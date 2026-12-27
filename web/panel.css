@@ -771,7 +771,7 @@ nav button {
 @media (max-width: 760px) {
   nav {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 2px;
   }
   nav button {
@@ -819,4 +819,131 @@ nav button {
   .compact td > div {
     min-width: 0;
   }
+}
+.host-overview { display: grid; gap: 16px; }
+.host-intro, .host-toolbar, .host-card-top, .host-card-actions, .host-pages, .terminal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.host-intro {
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: linear-gradient(125deg,#edf8f5,#fff 63%);
+}
+.host-intro h2, .host-card h3, .host-empty h2 { margin: 0; }
+.host-intro p { margin: 3px 0 0; color: var(--sub); }
+.host-toolbar { justify-content: flex-start; }
+.host-toolbar label { display: flex; align-items: center; gap: 9px; flex: 1 1 280px; max-width: 435px; }
+.host-toolbar label span { white-space: nowrap; }
+.host-toolbar input { margin: 0; direction: rtl; text-align: right; }
+.host-toolbar #host-activity { margin-inline-start: auto; }
+.host-toolbar > span, .host-card-note { color: var(--sub); font-size: 12px; }
+.host-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,360px),1fr)); gap: 14px; }
+.host-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  min-width: 0;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+}
+.host-card-top { flex-wrap: nowrap; align-items: flex-start; }
+.host-card-top > div, .host-card-note { overflow-wrap: anywhere; }
+.host-card-top small { color: var(--sub); }
+.host-card-usage {
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr);
+  align-items: center;
+  gap: clamp(12px,3vw,23px);
+  padding: 13px 0;
+  border-block: 1px solid #edf2f4;
+}
+.host-meters { display: flex; gap: clamp(8px,1.6vw,16px); }
+.host-meter { display: grid; justify-items: center; gap: 4px; color: var(--sub); font-size: 12px; }
+.host-gauge {
+  display: grid;
+  place-items: center;
+  width: clamp(52px,7.5vw,68px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: conic-gradient(var(--gauge) var(--meter),var(--gauge-bg) 0);
+  color: var(--ink);
+}
+.host-gauge.cpu { --gauge: #087f73; --gauge-bg: #dfefee; }
+.host-gauge.ram { --gauge: #6a51ac; --gauge-bg: #ece6f9; }
+.host-gauge strong {
+  display: grid;
+  place-items: center;
+  background: #fff;
+  width: calc(100% - 10px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  color: var(--ink);
+  font-size: clamp(10px,1.6vw,13px);
+  font-variant-numeric: tabular-nums;
+}
+.host-rates { display: grid; gap: 1px; margin: 0; font-size: 12px; }
+.host-rates > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 8px; }
+.host-rates dt { color: var(--sub); }
+.host-rates dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.host-card-actions { justify-content: flex-start; }
+.host-card-actions button { min-height: 36px; padding: 4px 10px; font-size: 12px; }
+.host-empty {
+  padding: 38px 18px;
+  text-align: center;
+  background: #fff;
+  border: 1px dashed #cddce2;
+  border-radius: 16px;
+}
+.host-empty p { margin-bottom: 0; color: var(--sub); }
+.host-pages { justify-content: center; margin-top: 14px; }
+.host-steps {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+.host-steps > * { padding: 8px 12px; background: #f3f6f8; border-radius: 8px; color: var(--sub); }
+.host-steps [aria-current] { background: #dff6ed; color: #005c50; }
+.host-form { display: grid; gap: 12px; }
+.host-form p { margin: 0; color: var(--sub); }
+.host-form .actions { margin-top: 2px; }
+.host-checkbox { display: flex; align-items: center; gap: 8px; }
+.host-checkbox input { width: 18px; height: 18px; min-height: 0; margin: 0; flex: 0 0 auto; accent-color: var(--teal); }
+.host-fingerprint {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #d9e8e5;
+  background: #f2faf8;
+  overflow-wrap: anywhere;
+}
+.host-command { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+.host-command code { overflow-wrap: anywhere; background: #eef4f5; padding: 7px 10px; border-radius: 8px; }
+#dialog.terminal-dialog { width: min(96vw,1000px); max-width: 96vw; }
+.terminal-toolbar { margin: 4px 0 8px; }
+#terminal-keys button { min-height: 34px; padding: 4px 8px; font-size: 12px; }
+#host-terminal {
+  background: #111c25;
+  border-radius: 12px;
+  padding: 5px 8px;
+  height: min(60dvh,540px);
+  overflow: hidden;
+  text-align: left;
+}
+#host-terminal .xterm { height: 100%; }
+#host-terminal .xterm-helper-textarea { padding: 0; border: 0; min-height: 0; margin: 0; }
+@media (max-width: 460px) {
+  .host-intro, .host-card { padding: 12px; }
+  .host-card-usage { gap: 10px; }
+  .host-toolbar label { flex-basis: 100%; }
+  #host-terminal { height: 42dvh; }
 }
