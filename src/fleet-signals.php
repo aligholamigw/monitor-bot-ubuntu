@@ -63,17 +63,20 @@ trait FleetSignals
 
         $votes = [];
         foreach (self::WORKERS as $worker) {
-            $red = $positive = [];
+            $red = $positive = $degraded = [];
             foreach ($votesByIp[$ip][$worker] ?? [] as $statuses) {
                 if (isset($statuses['ok']) || isset($statuses['weak'])) {
                     $positive[] = max($statuses['ok'] ?? 0, $statuses['weak'] ?? 0);
                 } elseif (isset($statuses['red'])) {
                     $red[] = $statuses['red'];
                 }
+                if (!isset($statuses['ok']) && (isset($statuses['red']) || isset($statuses['weak']))) {
+                    $degraded[]=max($statuses['red']??0,$statuses['weak']??0);
+                }
             }
             $votes[$worker] = ['state'=>$positive ? 'up' : (count($red)>=$majority ? 'red' : 'missing'),
                 'ts'=>$positive ? max($positive) : ($red ? max($red) : 0), 'red_hosts'=>count($red),
-                'up_hosts'=>count($positive)];
+                'up_hosts'=>count($positive),'degraded_hosts'=>count($degraded),'degraded_at'=>$degraded?min($degraded):0];
         }
         $primary = array_slice($votes, 0, 3, true);
         $mtn = array_slice($votes, 3, 2, true);
@@ -81,6 +84,9 @@ trait FleetSignals
         $primaryUp = count(array_filter($primary, fn($v)=>$v['state']==='up'));
         $mtnUp = count(array_filter($mtn, fn($v)=>$v['state']==='up' && $v['ts']>=$now-180));
         $allUp = count(array_filter($votes, fn($v)=>$v['up_hosts']>=$majority))===count(self::WORKERS);
+        $broad=$n['edge'] && $primaryRed>=2
+            && count(array_filter($mtn, fn($v)=>$v['degraded_hosts']>=$majority && $v['degraded_at']>=$now-180))===2
+            && count(array_filter($mtn, fn($v)=>$v['state']==='red'))>=1;
         $outage = count(array_filter($outageByIp[$ip] ?? []))===count(array_unique($n['hosts']))
             && count($hostsByIp)===1;
         // Keep evidence visible, but require same-IP consensus before changing DNS.
@@ -88,6 +94,7 @@ trait FleetSignals
             $ip==='' || count(array_filter($votes,fn($v)=>$v['state']!=='missing'))===0 => 'missing',
             $outage => 'outage',
             count(array_filter($votes,fn($v)=>$v['state']==='red'))===count(self::WORKERS) => 'outage_suspect',
+            $broad => 'degraded',
             $primaryRed===3 && $mtnUp>0 => 'pattern',
             $allUp => 'healthy',
             $primaryRed>=2 && $primaryUp===0 && $mtnUp>0 => 'partial',
@@ -96,6 +103,7 @@ trait FleetSignals
         $outageTs = match ($type) {
             'outage' => min($outageSampleTimes),
             'outage_suspect' => min(array_column($votes,'ts')),
+            'degraded' => min(array_column($mtn,'degraded_at')),
             default => null
         };
         return ['signal'=>$type,'rows'=>$rows,'votes'=>$votes,'ip'=>$ip,'at'=>$now,'outage_ts'=>$outageTs];

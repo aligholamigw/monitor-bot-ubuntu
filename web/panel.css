@@ -401,14 +401,19 @@ tbody tr:hover {
   background: #f9fbfc;
 }
 .traffic-readings {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin: 14px 0 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 5px 0 0;
 }
 .traffic-reading {
-  border-radius: 10px;
-  padding: 8px 10px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  border-radius: 6px;
+  padding: 2px 6px;
+  white-space: nowrap;
   background: #eff4f7;
   color: #163c63;
 }
@@ -424,21 +429,27 @@ tbody tr:hover {
   display: flex;
   align-items: baseline;
   gap: 4px;
-  font-size: 12px;
+  font-size: 11px;
 }
 .reading-label i {
   font-style: normal;
   font-weight: 800;
 }
 .traffic-reading strong {
-  display: block;
-  margin-top: 4px;
-  font-size: clamp(18px, 2vw, 25px);
+  font-size: 14px;
   line-height: 1.2;
+  font-variant-numeric: tabular-nums;
 }
-.traffic-reading small {
-  color: inherit;
-  opacity: .85;
+.traffic-unit {
+  font-size: 10px;
+}
+.server-actions-icon {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  font-size: 22px;
+  line-height: 1;
+  color: #166258;
 }
 .traffic-legend {
   margin: 4px 0 8px;
@@ -446,7 +457,7 @@ tbody tr:hover {
 .plot {
   display: block;
   width: 100%;
-  height: 128px;
+  height: clamp(176px,19vw,228px);
   overflow: visible;
   margin: 12px 0 2px;
 }

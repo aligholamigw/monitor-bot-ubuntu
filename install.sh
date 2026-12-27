@@ -149,8 +149,8 @@ install -m 0644 "$source_dir/deploy/monitor-bot-poll.service" "$unit_file"
 if ((panel)); then
     install -d -m 0755 "$app_dir/web"
     install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
-    install -m 0644 "$source_dir/bin/fleet.php" "$app_dir/bin/"
-    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,web}.service /etc/systemd/system/
+    install -m 0644 "$source_dir/bin/fleet.php" "$source_dir/bin/fleet-maintenance.php" "$app_dir/bin/"
+    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,web}.service /etc/systemd/system/
 fi
 systemctl daemon-reload
 systemctl enable --now cron.service
@@ -160,10 +160,10 @@ systemctl restart monitor-bot-poll.service
 systemctl is-active --quiet monitor-bot-poll.service || fail 'Polling service did not start. Check journalctl -u monitor-bot-poll.'
 install -m 0644 "$source_dir/deploy/monitor-bot.cron" "$cron_file"
 if ((panel)); then
-    systemctl enable monitor-bot-fleet.service monitor-bot-web.service
-    systemctl restart monitor-bot-fleet.service monitor-bot-web.service
+    systemctl enable monitor-bot-fleet.service monitor-bot-fleet-maintenance.service monitor-bot-web.service
+    systemctl restart monitor-bot-fleet.service monitor-bot-fleet-maintenance.service monitor-bot-web.service
     sleep 2
-    for unit in monitor-bot-fleet monitor-bot-web; do
+    for unit in monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-web; do
         systemctl is-active --quiet "$unit" || fail "Check journalctl -u $unit"
     done
     printf '%s\n' 'Local dashboard: http://127.0.0.1:17491 (SSH tunnel only)'

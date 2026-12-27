@@ -69,6 +69,7 @@ const signals = {
   pattern: ['الگوی قطعی', 'bad'],
   outage: ['قطعی کامل', 'warn'],
   outage_suspect: ['بررسی قطعی مشترک', 'warn'],
+  degraded: ['اختلال گسترده', 'warn'],
   partial: ['شواهد ناقص فیلترینگ', 'warn'],
   mixed: ['ترکیبی', 'warn'],
   missing: ['داده ناقص', ''],
@@ -134,19 +135,18 @@ function plot(id) {
   const values = data.metrics.filter((r) => r.node === id);
   if (values.length < 2) return '<div class="empty">نمودار پس از دو نمونهٔ دقیقه‌ای نمایش داده می‌شود.</div>';
   const max = Math.max(1, ...values.flatMap((v) => [v.v, v.b])) * 1.08;
-  const path = (k) =>
-    values
-      .map(
-        (p, i) =>
-          (i === 0 || p.t - values[i - 1].t > 120 ? 'M' : 'L') +
-          (100 * (p.t - values[0].t)) / (values.at(-1).t - values[0].t) +
-          ',' +
-          (98 - (94 * p[k]) / max),
-      )
-      .join(' ');
+  const x = (p) => 100 * (p.t - values[0].t) / (values.at(-1).t - values[0].t);
+  const chunks = [];
+  for (const point of values) {
+    if (!chunks.length || point.t - chunks.at(-1).at(-1).t > 120) chunks.push([]);
+    chunks.at(-1).push(point);
+  }
+  const line = (chunk, key) => chunk.map((p, i) => (i ? 'L' : 'M') + x(p) + ',' + (98 - 94 * p[key] / max)).join(' ');
+  const path = (key) => chunks.map((chunk) => line(chunk, key)).join(' ');
+  const area = chunks.map((chunk) => line(chunk, 'v') + ' L' + x(chunk.at(-1)) + ',100 L' + x(chunk[0]) + ',100 Z').join(' ');
   return `<div class="chart"><svg class="plot" preserveAspectRatio="none" viewBox="0 0 100 100" role="img" aria-label="ترافیک و خط مبنا"><defs><linearGradient id="g${id}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#02ae90" stop-opacity=".24"/><stop offset="1" stop-color="#02ae90" stop-opacity="0"/></linearGradient></defs>
  ${[10, 35, 60, 85].map((y) => '<path d="M0 ' + y + 'h100" stroke="#e5edf0" vector-effect="non-scaling-stroke"/>').join('')}
- <path d="${path('v')} L100 100 L0 100Z" fill="url(#g${id})"/>
+ <path d="${area}" fill="url(#g${id})"/>
  <path d="${path('b')}" fill="none" stroke="#517bca" stroke-width="1.5" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
  <path d="${path('v')}" fill="none" stroke="#00997d" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><div class="axis"><span>${date(values[0].t, false)}</span><span>${date(values.at(-1).t, false)}</span></div></div>`;
 }
@@ -154,15 +154,23 @@ function trafficReadings(edge, fresh) {
   const rate = (value) => fresh && typeof value === 'number' && Number.isFinite(value) ? num(value) : '—';
   const total = edge.total_mbs ?? (typeof edge.mbps === 'number' ? edge.mbps / 8 : null);
   const readings = [
-    ['download', '↓', 'دانلود سرور', edge.download_mbs],
-    ['upload', '↑', 'آپلود سرور', edge.upload_mbs],
+    ['download', '↓', 'دانلود', edge.download_mbs],
+    ['upload', '↑', 'آپلود', edge.upload_mbs],
     ['total', '∑', 'جمع', total],
   ];
   return '<div class="traffic-readings" aria-label="نرخ ترافیک از دید سرور">' +
     readings.map(([kind, symbol, label, value]) =>
       '<div class="traffic-reading ' + kind + '"><span class="reading-label"><i aria-hidden="true">' + symbol +
-      '</i>' + label + '</span><strong>' + ltr(rate(value)) + '</strong><small dir="ltr">MB/s</small></div>',
-    ).join('') + '</div>';
+      '</i>' + label + '</span><strong>' + ltr(rate(value)) + '</strong></div>',
+    ).join('') + '<small dir="ltr" class="traffic-unit">MB/s</small></div>';
+}
+
+function serverActions(id) {
+  const job = data.jobs[id] || {};
+  if (job.reboot) return tag('در انتظار بازگشت', 'warn');
+  if (job.new) return tag('تعویض IP در جریان', 'warn');
+  return '<button type="button" class="server-actions-icon" data-do="server-actions" data-id="' +
+    esc(id) + '" aria-label="ری‌استارت HAProxy یا ری‌بوت سرور" title="عملیات سرور">↻</button>';
 }
 const events = (list) =>
   list.length
@@ -245,7 +253,7 @@ function servers() {
           '<div class="legend traffic-legend"><i class="pip alt"></i> خط مبنا ' +
           ltr(fresh ? num(e.base / 8) + ' MB/s' : '—') + ' • ' + (fresh ? num(e.connections) : '—') + ' اتصال</div>' +
           (s.error ? '<div class="alert">' + esc(s.error) + '</div>' : ''),
-        tag(fresh ? 'زنده' : (e.at ? 'آخرین نمونه قدیمی است' : 'بدون داده'), fresh ? 'good' : ''),
+        tag(fresh ? 'زنده' : (e.at ? 'نمونه قدیمی' : 'بدون داده'), fresh ? 'good' : '') + serverActions(id),
       );
     })
     .join('');
@@ -628,6 +636,11 @@ function info(id) {
  ${s.edge_error ? '<p class="alert">پنل HAProxy • ' + esc(s.edge_error) + '</p>' : ''}
  ${j.reboot ? '<p class="tip">در انتظار بازگشت سرور و ثبت دوبارهٔ شناورها</p>' : ''}
  ${s.repairError ? '<p class="alert">بازیابی • ' + esc(s.repairError) + '</p>' : ''}
+ ${s.floating_sync?.at ? '<p>شناورهای ثبت‌شده برای بوت • ' + num(s.floating_sync.assigned?.length || 0) +
+    ' · ' + date(s.floating_sync.at) + '</p>' : ''}
+ ${s.floating_sync?.error ? '<p class="alert">ثبت شناورها در بوت • ' + esc(s.floating_sync.error) + '</p>' : ''}
+ ${s.floating_sync?.unmanaged?.length ? '<details><summary>آدرس‌های بدون سابقه در مدیریت ربات</summary><p>' +
+    s.floating_sync.unmanaged.map(ltr).join(' · ') + '</p></details>' : ''}
  ${s.ipCheck ? '<p class="tip">' + date(s.ipCheck.at) + ' • ' + ltr(s.ipCheck.ip) + (s.ipCheck.added ? ' روی کارت شبکه بازیابی شد.' : ' روی کارت شبکه حاضر بود.') + '</p>' : ''}
  ${j.new ? '<div class="alert">' + ltr(j.old + ' → ' + j.new) + ' • ' + esc(j.stage) + '<div class="row">' + btn('تطبیق و ادامه', 'retry', id) + btn('بستن و توقف', 'abandon', id) + '</div></div>' : ''}
  ${s.edge ? '<p>بار پردازنده ' + num(s.edge.load) + ' • حافظه ' + num(s.edge.memory) + '٪ • ریلود ' + num(s.incident?.attempts || 0) + ' • ترافیک ' + num(s.edge.mbps) + ' مگابیت</p>' : ''}
@@ -698,6 +711,16 @@ document.addEventListener('click', (e) => {
       return;
     }
     switch (op) {
+      case 'server-actions':
+        dialog('عملیات ' + ltr(cfg.nodes[id].name),
+          '<p>ری‌استارت HAProxy فقط همان سرویس را راه‌اندازی می‌کند. ری‌بوت، کل سرور را راه‌اندازی می‌کند و ربات شناورها را دوباره بررسی می‌کند.</p><div class="actions">' +
+          btn('ری‌استارت HAProxy', 'restart-haproxy', id) + btn('Reboot Server', 'reboot-server', id, 'danger') + '</div>');
+        break;
+      case 'reboot-server':
+        if (confirm('کل سرور ' + cfg.nodes[id].name + ' ری‌بوت شود؟ اتصال‌های جاری قطع می‌شوند.')) {
+          await act(op, { id, confirm: cfg.nodes[id].name });
+        }
+        break;
       case 'diagnostics-download': {
         const response = await fetch('/api', {
           method: 'POST',
@@ -903,6 +926,7 @@ safe(async () => {
   csrf = session.csrf;
   await load(true);
 });
+let lastDisplayPoll = 0;
 setInterval(() => {
   if (
     csrf &&
@@ -910,7 +934,10 @@ setInterval(() => {
     !busy &&
     !modal.open &&
     page !== 'settings' &&
-    !document.activeElement.matches('select,input,textarea')
-  )
+    !document.activeElement.matches('select,input,textarea') &&
+    Date.now() - lastDisplayPoll >= (page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot) ? 4800 : 14800)
+  ) {
+    lastDisplayPoll = Date.now();
     load().catch((e) => toast(e.message, true));
-}, 15000);
+  }
+}, 5000);

@@ -3,9 +3,10 @@ declare(strict_types=1);
 require_once __DIR__.'/fleet-api.php';
 require_once __DIR__.'/fleet-signals.php';
 require_once __DIR__.'/fleet-recovery.php';
+require_once __DIR__.'/fleet-floating-sync.php';
 
 final class FleetEngine {
-    use FleetSignals, FleetRecovery;
+    use FleetSignals, FleetRecovery, FleetFloatingSync;
     const WORKERS=['mci-thr','mkh-thr','rightel','mtn-mashhad','mtn-asiatech'];
     public function __construct(public FleetStore $db,public FleetApi $api) {}
     public static function error(Throwable $e): string {
@@ -176,6 +177,7 @@ final class FleetEngine {
     }
     public function tick(array $feeds,int $now): void {
         $db=$this->db;
+        $this->watchReboots($now);
         foreach($this->api->cfg['nodes'] as $id=>$n) {
             $st=$db->get('state:'.$id); $previous=$st['error']??'';
             $job=$db->get('job:'.$id);
@@ -186,16 +188,22 @@ final class FleetEngine {
                 $signal=self::signal($n,$feeds,$now);
                 self::countRound($st,$signal,max($n['floor'],$st['grace']??0));
                 // Reach the primary IP even when the edge panel went down with the floating IP.
-                $this->checkOutage($id,$n,$st,$now,(bool)$job);
+                $rebootPending=(bool)$db->get('reboot:'.$id);
+                if (!$rebootPending) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
                 $rebootPending=(bool)$db->get('reboot:'.$id);
                 if ($st['signal']==='healthy' && isset($st['newIp']) && $st['ip']===$st['newIp']
                     && min(array_column($st['votes'],'ts'))>max($st['lastChange']??0,$st['repairAt']??0)) {
                     unset($st['newIp']); $db->event($n['name'],'recover','سلامت IP جدید تأیید شد.');
                 }
+                if ($st['signal']==='healthy' && isset($st['await_monitor_after_reboot'])
+                    && min(array_column($st['votes'],'ts'))>$st['await_monitor_after_reboot']) {
+                    unset($st['await_monitor_after_reboot']);
+                    $db->event($n['name'],'reboot-healthy','بعد از ری‌بوت، پایش تازه سلامت مسیرها را تأیید کرد.');
+                }
                 if ($st['signal']==='healthy') { unset($st['alarm']); }
                 $phase='direct'; $edgeError=null;
                 $likely=self::filterConfirmed($st,$n,$now);
-                if ($n['edge']) {
+                if ($n['edge'] && !$rebootPending) {
                     try {
                         $edge=$this->api->edge($n);
                         $phase=self::drop($st,$edge,$n,$now);
@@ -216,6 +224,7 @@ final class FleetEngine {
                     $rebootPending=>'waiting_for_reboot_restore',
                     $st['signal']==='outage'=>'full_outage',
                     $st['signal']==='outage_suspect'=>'check_owned_addresses',
+                    $st['signal']==='degraded'=>'check_haproxy_health',
                     $st['signal']!=='pattern'=>'no_filter_pattern',
                     !$likely=>'await_independent_rounds',
                     $n['mode']!=='live'=>'automatic_rotation_off',

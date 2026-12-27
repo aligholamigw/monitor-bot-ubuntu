@@ -12,6 +12,8 @@ class DemoApi extends FleetApi {
     public string $boot='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
     public int $reboots=0;
     public bool $lostRebootResponse=false;
+    public array $health=['service'=>'active','mem_available_pct'=>30,'load_per_cpu'=>0.3];
+    public array $persisted=[];
     public function inventory(): array {
         return ['servers'=>[['name'=>'test','id'=>77,'status'=>'running','zone'=>'eu-central','ip'=>'1.0.0.1']],
             'floats'=>[
@@ -51,6 +53,11 @@ class DemoApi extends FleetApi {
         $this->reboots++;
         if ($this->lostRebootResponse) { throw new FleetError('mock request timeout'); }
         return ['id'=>11,'status'=>'running'];
+    }
+    public function haproxyHealth(array $n,array $server): array { return $this->health; }
+    public function persistFloating(array $n,array $server,array $assigned,array $remove): array {
+        $this->persisted=['assigned'=>$assigned,'remove'=>$remove];
+        return ['removed'=>$remove,'present'=>$assigned];
     }
     public function restartHaproxy(array $n,array $s): void {
         $this->restarts++;
@@ -221,7 +228,7 @@ $engine->tick(sample($now-160,$out),$now-160);
 $engine->tick(sample($now-160,$out),$now-100);
 checkFleet($api->reloads===1 && $api->reboots===0,'five-red outage reloads once without reboot from repeated feed');
 $api->lostRebootResponse=true;
-$engine->tick(sample($now-95,$out),$now-95);
+$engine->tick(sample($now-85,$out),$now-85);
 checkFleet($api->reboots===1 && $db->get('reboot:demo') && !$api->patches,'reboot intent survives lost POST response');
 $engine->tick(sample($now-60,$out),$now-60);
 checkFleet($api->reboots===1 && $db->get('reboot:demo'),'old boot identity does not clear restore job');
@@ -229,6 +236,52 @@ $api->boot='cccccccc-cccc-cccc-cccc-cccccccccccc'; $api->missing=true;
 $engine->tick(sample($now-60,$out),$now-40);
 checkFleet($api->reboots===1 && !$db->get('reboot:demo') && $api->restored===['1.1.1.1','1.1.1.4'] && !$api->patches && !$api->assigns,
     'restores both old and new owned addresses without changing DNS');
+$n['user']='root';
+$c['nodes']['demo']=$n;
+$api=new DemoApi($c,$base);
+$engine=new FleetEngine($db,$api);
+foreach (['state:demo','job:demo','reboot:demo','floats:demo'] as $key) { $db->set($key,[]); }
+$broad=sample($now-50,['down','blocked','down','down','weak']);
+checkFleet(FleetEngine::signal($n,$broad,$now-50)['signal']==='degraded','shared MTN degradation enters recovery branch');
+$api->health=['service'=>'failed','mem_available_pct'=>2,'load_per_cpu'=>3];
+$engine->tick($broad,$now-50);
+checkFleet($api->restarts===1 && $api->reboots===0 && !$api->assigns,'confirmed local failure restarts HAProxy before reboot');
+$engine->tick($broad,$now-35);
+checkFleet($api->reboots===0,'single post-restart local failure cannot reboot');
+$engine->tick($broad,$now-25);
+$job=$db->get('reboot:demo');
+checkFleet($api->reboots===1 && $job['next']===$now-20 && !$api->patches,'two new local observations can escalate before monitor refresh');
+$api->boot='dddddddd-dddd-dddd-dddd-dddddddddddd';
+$api->owner=77;
+$engine->watchReboots($now-20);
+checkFleet($api->restored===['1.1.1.1','1.1.1.4'] && !$db->get('reboot:demo'),'five-second watcher checks changed boot and restores addresses');
+$engine->maintainFloating($now);
+checkFleet($api->persisted['assigned']===['1.1.1.1','1.1.1.4'] && !$api->persisted['remove'],'persistent boot plan contains all assigned addresses');
+$api=new DemoApi($c,$base); $engine=new FleetEngine($db,$api);
+$db->set('state:demo',[]);
+$broad=['down','blocked','down','down','weak'];
+$engine->tick(sample($now-90,array_fill(0,5,'ok')),$now-90);
+$engine->tick(sample($now-80,$broad),$now-80);
+$engine->tick(sample($now-70,$broad),$now-70);
+$engine->tick(sample($now-60,$broad),$now-60);
+$engine->tick(sample($now-42,$broad),$now-42);
+checkFleet($api->reboots===1,'fresh broad degradation and persistent corroborating traffic drop can escalate');
+$db->set('reboot:demo',[]);
+
+$original=['managed'=>['1.1.1.1','1.1.1.2','8.8.8.8','9.9.9.9'],'missing'=>[]];
+$plan=FleetEngine::floatingReconciliation(['1.1.1.1'],['1.1.1.1','9.9.9.9'],$original,['8.8.8.8'],true,$now);
+checkFleet(!$plan['remove'] && isset($plan['missing']['1.1.1.2']),'first trusted absence cannot remove an address');
+$plan=FleetEngine::floatingReconciliation(['1.1.1.1'],['1.1.1.1','9.9.9.9'],$plan,['8.8.8.8'],true,$now+43200);
+checkFleet($plan['remove']===['1.1.1.2'],'second absence removes only known orphan and protects current DNS and remaining owned IPs');
+$script=FleetBootPlan::script('eth0','1.0.0.1',['1.1.1.1','1.1.1.4'],['1.1.1.2']);
+checkFleet(str_contains($script,'Before=haproxy.service') && str_contains($script,'for address in 1.1.1.2')
+    && !str_contains($script,'flush'), 'boot service only applies explicit IPv4 additions and removals');
+$db->set('state:demo',[]);
+$engine->manualReboot('demo',$n,$now);
+$blocked=false;
+try { $engine->manualReboot('demo',$n,$now+1); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && $db->get('reboot:demo')['next']===$now+5,'manual reboot persists once and schedules immediate recovery watcher');
+$db->set('reboot:demo',[]);
 $n=$node;
 $n['edge']=true;
 $api=new DemoApi($c,$base);

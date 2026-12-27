@@ -72,6 +72,8 @@ final class FleetPanel {
         $db=$this->db; $states=[]; $jobs=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
         foreach($c['nodes'] as $id=>$n) {
             $states[$id]=$db->get('state:'.$id);
+            $states[$id]['floating_sync']=array_intersect_key($db->get('floats:'.$id),
+                array_flip(['at','assigned','missing','unmanaged','error']));
             $jobs[$id]=$db->get('job:'.$id);
             if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
         }
@@ -132,6 +134,17 @@ final class FleetPanel {
                 ensureFleet($n && $n['edge'] && ($d['confirm']??false)===true,'درخواست ری‌استارت معتبر نیست.');
                 (new FleetEngine($db,$api))->manualRestart($id,$n);
                 return ['message'=>'HAProxy راه‌اندازی مجدد شد و فعال است.'];
+            }
+            if ($action==='reboot-server') {
+                ensureFleet($n && $n['edge'] && ($d['confirm']??'')===$n['name'],'نام سرور و تأیید ری‌بوت را بررسی کنید.');
+                try {
+                    (new FleetEngine($db,$api))->manualReboot($id,$n,time());
+                } catch (Throwable $error) {
+                    if (!$db->get('reboot:'.$id)) { throw $error; }
+                    Diagnostics::write($base,'fleet.manual_reboot_unknown',['node'=>$n['name']]+Diagnostics::error($error));
+                    return ['message'=>'پاسخ هتزنر قطعی نیست. وضعیت بوت در پس‌زمینه بررسی می‌شود.'];
+                }
+                return ['message'=>'درخواست ری‌بوت ثبت شد. بازیابی شناورها در پس‌زمینه انجام می‌شود.'];
             }
             if ($action==='repair' && $n) {
                 $st=$db->get('state:'.$id);
@@ -220,7 +233,8 @@ final class FleetPanel {
             try {
                 foreach ($reset as $key) {
                     $old=$db->get('state:'.$key);
-                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at','last_reboot','outage_recovery'])));
+                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at',
+                        'last_reboot','outage_recovery','outage_service_at'])));
                 }
                 $db->saveSettings($c);
                 $db->event($n['name']??'Panel','control','تنظیمات ذخیره شد • '.$action,false);

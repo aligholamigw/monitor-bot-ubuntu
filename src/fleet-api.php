@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__.'/fleet-store.php';
+require_once __DIR__.'/fleet-boot-plan.php';
 
 class FleetApi {
     public function __construct(public array $cfg, public array $base) {}
@@ -68,7 +69,15 @@ class FleetApi {
             $d=$this->hc($resource.'?per_page=50&page='.$i);
             ensureFleet(is_array($d[$resource]??null),'فهرست هتزنر ناقص است.');
             array_push($all,...$d[$resource]);
-            if (empty($d['meta']['pagination']['next_page'])) { return $all; }
+            $pages=$d['meta']['pagination']??null;
+            ensureFleet(is_array($pages) && array_key_exists('next_page',$pages)
+                && (int)($pages['page']??0)===$i,'صفحه‌بندی هتزنر قابل تأیید نیست.');
+            if ($pages['next_page']===null) {
+                ensureFleet(($pages['total_entries']??count($all))===count($all),'تعداد موارد هتزنر کامل نیست.');
+                ensureFleet(count(array_unique(array_column($all,'id')))===count($all),'شناسه‌های هتزنر ناقص یا تکراری‌اند.');
+                return $all;
+            }
+            ensureFleet((int)$pages['next_page']===$i+1,'ترتیب صفحه‌بندی هتزنر معتبر نیست.');
         }
         throw new FleetError('فهرست هتزنر بیش از حد طولانی است.');
     }
@@ -132,7 +141,31 @@ class FleetApi {
     public function localBootId(): string {
         return trim((string)@file_get_contents('/proc/sys/kernel/random/boot_id'));
     }
-    private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false): bool|string {
+    public function haproxyHealth(array $n,array $server): array {
+        ensureFleet($n['edge'],'این مقصد HAProxy ندارد.');
+        $out=$this->runSsh($n,$server,null,false,[],false,null,true);
+        ensureFleet(is_string($out) && preg_match('/^(active|inactive|failed|activating|deactivating|reloading) ([0-9.]+) ([0-9.]+) ([1-9][0-9]*)$/D',$out,$m)===1,
+            'وضعیت محلی HAProxy قابل تأیید نیست.');
+        return ['service'=>$m[1],'mem_available_pct'=>(float)$m[2],'load_per_cpu'=>(float)$m[3]/(int)$m[4]];
+    }
+    public function persistFloating(array $n,array $server,array $assigned,array $remove): array {
+        ensureFleet($n['user']==='root','ثبت شناورها در زمان بوت به SSH با کاربر root نیاز دارد.');
+        $script=FleetBootPlan::script($n['iface'],$server['ip'],$assigned,$remove);
+        $out=$this->runSsh($n,$server,null,false,[],false,$script);
+        $deleted=[]; $present=[];
+        foreach (explode("\n",(string)$out) as $line) {
+            if (str_starts_with($line,'removed ') && in_array(substr($line,8),$remove,true)) {
+                $deleted[]=substr($line,8);
+            }
+            if (str_starts_with($line,'present ') && App::publicIPv4(substr($line,8))) {
+                $present[]=substr($line,8);
+            }
+        }
+        return ['removed'=>$deleted,'present'=>array_values(array_unique($present))];
+    }
+    private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false,
+        ?string $bootPlan=null,bool $health=false): bool|string
+    {
         ensureFleet(App::publicIPv4($s['ip']) && ($ip===null || App::publicIPv4($ip)),'نشانی SSH معتبر نیست.');
         ensureFleet(preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$n['hostKey'])===1,'کلید عمومی میزبان SSH را ثبت کنید.');
         $dev=$n['iface']; $port=$n['port']; $user=$n['user'];
@@ -157,6 +190,16 @@ class FleetApi {
             $cmd="ip -4 -o addr show dev $dev | grep -Fq ' ".$s['ip']."/' || exit 22";
             $sudo=$user==='root'?'':'/usr/bin/sudo -n ';
             if ($boot) { $cmd.='; cat /proc/sys/kernel/random/boot_id'; }
+            if ($bootPlan!==null) { $cmd.='; exec /bin/sh -s'; }
+            if ($health) {
+                $cmd.=<<<'SH'
+; service=$(systemctl is-active haproxy.service);
+mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0 && a>0) printf "%.3f", 100*a/t; else exit 1}' /proc/meminfo) || exit 29;
+read -r load rest < /proc/loadavg;
+cpus=$(getconf _NPROCESSORS_ONLN) || exit 29;
+printf '%s %s %s %s\n' "$service" "$mem" "$load" "$cpus"
+SH;
+            }
             if ($restart) {
                 $cmd.="; ".$sudo."/usr/bin/systemctl restart haproxy.service || exit 27"
                     ."; /usr/bin/systemctl is-active --quiet haproxy.service || exit 28";
@@ -177,17 +220,26 @@ class FleetApi {
             }
             array_push($args,$user.'@'.$s['ip'],$cmd);
             $started=microtime(true);
-            $proc=proc_open(array_merge(['/usr/bin/timeout',$restart?'40':'18'], $args),
-                [0=>['file','/dev/null','r'],1=>$boot?['pipe','w']:['file','/dev/null','w'],
+            $capture=$boot || $health || $bootPlan!==null;
+            $limit=$boot?'5':($health?'8':($restart || $bootPlan!==null?'35':'18'));
+            $proc=proc_open(array_merge(['/usr/bin/timeout',$limit], $args),
+                [0=>$bootPlan!==null?['pipe','r']:['file','/dev/null','r'],1=>$capture?['pipe','w']:['file','/dev/null','w'],
                     2=>['file','/dev/null','w'],3=>['pipe','r']],$pipes);
             ensureFleet(is_resource($proc),'SSH اجرا نشد.');
             if ($password) { fwrite($pipes[3],$n['password']."\n"); }
             fclose($pipes[3]);
+            if ($bootPlan!==null) {
+                fwrite($pipes[0],$bootPlan);
+                fclose($pipes[0]);
+            }
             $output='';
-            if ($boot) { $output=trim((string)stream_get_contents($pipes[1],256)); fclose($pipes[1]); }
+            if ($capture) { $output=trim((string)stream_get_contents($pipes[1],32768)); fclose($pipes[1]); }
             $code=proc_close($proc);
             Diagnostics::write($this->base,'ssh.result',['node'=>$n['name'],
-                'operation'=>$boot?'boot_id':($restart?'restart_haproxy':($ips?'configure_ip':'check')),
+                'operation'=>match(true) {
+                    $boot=>'boot_id', $health=>'haproxy_health', $bootPlan!==null=>'persist_floating',
+                    $restart=>'restart_haproxy', !empty($ips)=>'configure_ip', default=>'check'
+                },
                 'ips'=>$ips,'exit_code'=>$code,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);
             if ($restart) {
                 $message=match($code) {
@@ -200,7 +252,7 @@ class FleetApi {
             }
             if ($ips && $code===42) { return true; }
             ensureFleet($code===0,'خطای SSH یا عدم تطبیق کارت شبکه • کد '.$code);
-            return $boot?$output:false;
+            return $capture?$output:false;
         } finally { unlink($known); }
     }
 }

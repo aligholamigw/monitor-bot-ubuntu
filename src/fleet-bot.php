@@ -58,7 +58,7 @@ trait FleetBot {
         $c=$db->settings(); $rows=[];
         $modes=['paused'=>'متوقف','live'=>'خودکار','observe'=>'فقط گزارش'];
         $signals=['healthy'=>'🟢 وصل','pattern'=>'🔴 الگوی قطعی','outage'=>'🟠 قطع سراسری','missing'=>'⚪ داده ناقص','mixed'=>'🟡 ترکیبی','skew'=>'⚪ اختلاف زمان'];
-        $signals+=['partial'=>'🟡 شواهد ناقص','outage_suspect'=>'🟠 بررسی قطعی مشترک'];
+        $signals+=['partial'=>'🟡 شواهد ناقص','outage_suspect'=>'🟠 بررسی قطعی مشترک','degraded'=>'🟠 اختلال گسترده'];
         $text="🖥 پایش سرورها\n";
         if (in_array($page,['pause','observe','resume'],true)) {
             try {
