@@ -7,8 +7,17 @@ header('Cache-Control: no-store');
 header("Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'");
 header('Referrer-Policy: no-referrer');
 $host=$_SERVER['HTTP_HOST']??'';
-if (PHP_SAPI!=='cli-server' || !in_array($_SERVER['REMOTE_ADDR'],['127.0.0.1','::1'],true)
-    || !preg_match('/^(127\.0\.0\.1|localhost):[0-9]{1,5}$/D',$host)) { http_response_code(403); exit; }
+if (PHP_SAPI!=='cli-server' || !in_array($_SERVER['REMOTE_ADDR'],['127.0.0.1','::1'],true)) {
+    http_response_code(403); exit;
+}
+$configFile=getenv('MONITOR_BOT_CONFIG') ?: '/etc/monitor-bot/config.php';
+$originFile=dirname($configFile).'/web-origin';
+$publicOrigin=is_file($originFile) ? trim((string)@file_get_contents($originFile)) : '';
+$viaHttps=$publicOrigin!=='' && hash_equals($publicOrigin,'https://'.$host);
+if (!$viaHttps && !preg_match('/^(127\.0\.0\.1|localhost):[0-9]{1,5}$/D',$host)) {
+    http_response_code(403); exit;
+}
+$expectedOrigin=$viaHttps ? $publicOrigin : 'http://'.$host;
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
 $assets=['/'=>'text/html; charset=utf-8','/panel.js'=>'application/javascript','/panel.css'=>'text/css','/vazirmatn.woff2'=>'font/woff2'];
 if (isset($assets[$path])) {
@@ -19,7 +28,7 @@ function respond(array $reply,int $code=200): never {
     http_response_code($code);
     echo json_encode($reply,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); exit;
 }
-if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!=='http://'.$host
+if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!==$expectedOrigin
     || ($_SERVER['CONTENT_TYPE']??'')!=='application/json' || (int)($_SERVER['CONTENT_LENGTH']??0)>131072) {
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
@@ -29,10 +38,11 @@ try {
     $db=new FleetStore($config);
     $d=json_decode(file_get_contents('php://input',false,null,0,131073),true,24,JSON_THROW_ON_ERROR);
     $action=$d['action']??'';
-    session_name('monitor_fleet');
+    session_name($viaHttps?'__Host-monitor_fleet':'monitor_fleet');
     ini_set('session.use_strict_mode','1');
     session_save_path($config['data_dir']);
-    session_start(['cookie_httponly'=>true,'cookie_samesite'=>'Strict','gc_maxlifetime'=>3600]);
+    session_start(['cookie_path'=>'/','cookie_secure'=>$viaHttps,'cookie_httponly'=>true,
+        'cookie_samesite'=>'Strict','gc_maxlifetime'=>3600]);
     if ($action==='login') {
         $attempts=array_values(array_filter($db->get('attempts'),fn($x)=>$x>time()-300));
         ensureFleet(count($attempts)<8,'تلاش زیاد بود. پنج دقیقه صبر کنید.');

@@ -1,0 +1,26 @@
+[Unit]
+Description=Monitor Bot HTTPS reverse proxy
+After=network-online.target monitor-bot-web.service
+Wants=network-online.target monitor-bot-web.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+StateDirectory=monitor-bot-https
+Environment=XDG_DATA_HOME=/var/lib/monitor-bot-https
+Environment=XDG_CONFIG_HOME=/var/lib/monitor-bot-https
+LoadCredential=proxy.conf:/etc/monitor-bot-https/Caddyfile
+LoadCredential=fullchain.pem:/etc/monitor-bot-https/acme/live/monitor-bot-panel/fullchain.pem
+LoadCredential=privkey.pem:/etc/monitor-bot-https/acme/live/monitor-bot-panel/privkey.pem
+ExecStart=/opt/monitor-bot/https/caddy run --config ${CREDENTIALS_DIRECTORY}/proxy.conf --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target
