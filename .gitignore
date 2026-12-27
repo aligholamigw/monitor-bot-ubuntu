@@ -4,3 +4,9 @@ var/
 monitor-status*.json
 dist/
 *.log
+*.fleet
+*.key
+*.db*
+profile-key.txt
+id_ed25519*
+web.hash

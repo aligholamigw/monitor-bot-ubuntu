@@ -7,7 +7,7 @@ function application(float $networkBudget = 45): array
     if (!is_file($file)) {
         throw new RuntimeException('Copy config.example.php to config.php and fill settings.');
     }
-    $config = require $file;
+    $config = fleetConfig(require $file);
     $required = ['monitor_url', 'cloudflare_token', 'cloudflare_zone_id', 'telegram_token', 'telegram_chat_id'];
     if (($config['telegram_mode'] ?? 'webhook') !== 'polling') { $required[] = 'webhook_secret'; }
     foreach ($required as $key) {

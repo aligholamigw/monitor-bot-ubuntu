@@ -6,12 +6,16 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 switch_webhook=0
 import_state=''
 configure_backup=0
+panel=0
+reset_password=0
 while (($#)); do
     case "$1" in
+        --panel) panel=1; shift ;;
+        --reset-password) reset_password=1; panel=1; shift ;;
         --configure-backup) configure_backup=1; shift ;;
         --switch-webhook) switch_webhook=1; shift ;;
         --state) (($# >= 2)) || fail '--state requires the path to state.json.'; import_state="$2"; shift 2 ;;
-        -h|--help) printf '%s\n' 'Usage: sudo bash install.sh [--configure-backup] [--switch-webhook] [--state /path/to/state.json]'; exit ;;
+        -h|--help) printf '%s\n' 'Usage: sudo bash install.sh [--panel] [--reset-password] [--configure-backup] [--switch-webhook] [--state /path/to/state.json]'; exit ;;
         *) fail "Unknown argument: $1" ;;
     esac
 done
@@ -49,6 +53,36 @@ fi
 install -d -m 0755 "$app_dir" "$app_dir/src" "$app_dir/bin" "$app_dir/deploy"
 install -d -m 0750 -o root -g monitorbot "$config_dir"
 install -d -m 0750 -o monitorbot -g monitorbot "$data_dir"
+if [[ -e "$config_dir/fleet.key" ]]; then panel=1; fi
+if ((panel)); then
+    if ! /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || ! [[ -x /usr/bin/sshpass && -x /usr/bin/ssh ]]; then
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends php-sqlite3 openssh-client sshpass
+    fi
+    /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || fail 'SQLite and sodium required.'
+    if ! systemctl is-active --quiet monitor-bot-web.service; then
+        /usr/bin/php -r '$s=@stream_socket_server("tcp://127.0.0.1:17491"); exit($s ? 0 : 1);' || fail 'Local port 17491 is busy. No service was stopped.'
+    fi
+    if [[ ! -s "$config_dir/web.hash" || "$reset_password" == 1 ]]; then
+        read -r -s -p 'New dashboard password (12+ characters): ' pass </dev/tty; printf '\n'
+        read -r -s -p 'Repeat password: ' pass2 </dev/tty; printf '\n'
+        [[ "$pass" == "$pass2" && ${#pass} -ge 12 && ${#pass} -le 72 ]] || fail 'Passwords must match (12-72 characters).'
+        printf '%s' "$pass" | /usr/bin/php -r 'echo password_hash(stream_get_contents(STDIN), PASSWORD_ARGON2ID);' >"$config_dir/web.hash.tmp"
+        mv -- "$config_dir/web.hash.tmp" "$config_dir/web.hash"
+        unset pass pass2
+    fi
+    if [[ ! -e "$config_dir/id_ed25519" ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C monitor-bot -f "$config_dir/id_ed25519"
+    fi
+    if [[ ! -e "$config_dir/fleet.key" ]]; then
+        [[ ! -e "$data_dir/fleet.db" ]] || fail 'Restore the original fleet.key before updating.'
+        /usr/bin/php -r 'echo random_bytes(32);' >"$config_dir/fleet.key"
+    fi
+    for name in fleet.key web.hash id_ed25519 id_ed25519.pub; do
+        chown root:monitorbot "$config_dir/$name"
+        chmod 0640 "$config_dir/$name"
+    done
+fi
 
 if [[ ! -e "$config_dir/config.php" ]]; then
     [[ -r /dev/tty ]] || fail 'First install needs an interactive terminal.'
@@ -112,6 +146,12 @@ install -m 0644 "$source_dir"/src/*.php "$app_dir/src/"
 install -m 0644 "$source_dir/bin/poll.php" "$source_dir/bin/cron.php" "$app_dir/bin/"
 install -m 0644 "$source_dir/deploy/server-check.php" "$app_dir/deploy/"
 install -m 0644 "$source_dir/deploy/monitor-bot-poll.service" "$unit_file"
+if ((panel)); then
+    install -d -m 0755 "$app_dir/web"
+    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
+    install -m 0644 "$source_dir/bin/fleet.php" "$app_dir/bin/"
+    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,web}.service /etc/systemd/system/
+fi
 systemctl daemon-reload
 systemctl enable --now cron.service
 systemctl enable monitor-bot-poll.service
@@ -119,6 +159,15 @@ if ((check_status == 12)); then run_check "$app_dir/deploy/server-check.php" swi
 systemctl restart monitor-bot-poll.service
 systemctl is-active --quiet monitor-bot-poll.service || fail 'Polling service did not start. Check journalctl -u monitor-bot-poll.'
 install -m 0644 "$source_dir/deploy/monitor-bot.cron" "$cron_file"
+if ((panel)); then
+    systemctl enable monitor-bot-fleet.service monitor-bot-web.service
+    systemctl restart monitor-bot-fleet.service monitor-bot-web.service
+    sleep 2
+    for unit in monitor-bot-fleet monitor-bot-web; do
+        systemctl is-active --quiet "$unit" || fail "Check journalctl -u $unit"
+    done
+    printf '%s\n' 'Local dashboard: http://127.0.0.1:17491 (SSH tunnel only)'
+fi
 printf '%s\n' 'Monitor Bot is installed. Send /start in Telegram.' \
     'Polling logs: sudo journalctl -u monitor-bot-poll -n 50' \
     'Cron logs: sudo journalctl -t monitor-bot-cron -n 50'

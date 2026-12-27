@@ -3,6 +3,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/live.php';
 require_once __DIR__ . '/bot-ui.php';
 require_once __DIR__ . '/dashboard.php';
+require_once __DIR__ . '/fleet-bot.php';
 
 interface Gateway
 {
@@ -210,6 +211,7 @@ final class App
     use LiveOperations;
     use BotUi;
     use Dashboard;
+    use FleetBot;
     public array $state;
     public function __construct(public array $config, private Store $store, private Gateway $api)
     {
@@ -346,6 +348,7 @@ final class App
         unset($t['manual_sample_after']);
         $t['samples'] = []; $t['pending'] = null; $t['awaiting_health'] = true;
         $t['last_live_verification'] = $p['proof'] ?? null;
+        $this->cdnEvent($domain,'rotate',$p['old'].' → '.$p['new']);
         $this->queue("🔄 تغییر DNS تأیید شد\n{$domain}\n{$p['old']} → {$p['new']}\nعلت: {$p['reason']}\nدر انتظار تست تازه پس از مهلت DNS.");
         $this->save();
     }
@@ -560,9 +563,14 @@ final class App
                 $t['rotation_note'] = 'خرابی تأیید شد. در انتظار تست نهایی جایگزین.';
             }
             if (!$shouldRotate) {
+                if ($healthy && $healthy===$responding) { unset($t['reported_filter']); }
                 $t['rotation_note'] = 'در انتظار تعداد لازم از تست‌های تازه و مستقل.';
                 $this->cancelUnsent($domain);
                 continue;
+            }
+            if (($t['reported_filter']??null)!==$t['current_ip']) {
+                $this->cdnEvent($domain,'filter','الگوی قطعی CDN • '.$t['current_ip'].' • '.implode(', ',$trigger));
+                $t['reported_filter']=$t['current_ip'];
             }
             if ($this->state['paused']) { $t['rotation_note'] = 'تعویض دستی متوقف شده است.'; continue; }
             if ($now < $t['not_before']) {

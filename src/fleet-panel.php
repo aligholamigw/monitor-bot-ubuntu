@@ -1,0 +1,223 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/fleet-engine.php';
+
+final class FleetPanel {
+    public function __construct(public FleetStore $db) {}
+    public static function url(string $url,bool $edge=false): string {
+        $url=rtrim(trim($url),'/');
+        $pattern=$edge?'~^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$~D':'~^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/api/u/[a-zA-Z0-9_-]+/status(\?hours=1)?$~D';
+        ensureFleet($url==='' || (filter_var($url,FILTER_VALIDATE_URL) && preg_match($pattern,$url)),'نشانی پنل نادرست است.');
+        return $url;
+    }
+    public static function secret(array $data,string $field,string $fallback=''): string {
+        if (!is_string($data[$field]??null) || $data[$field]==='') { return $fallback; }
+        $v=$data[$field];
+        ensureFleet(strlen($v)<=4096 && !preg_match('/[\x00-\x1f]/',$v),'مقدار واردشده معتبر نیست.');
+        return $v;
+    }
+    public static function node(array $d,array $old=[]): array {
+        $n=[];
+        foreach (['name','dns','zone','iface','user','auth','mode','hostKey'] as $k) { $n[$k]=trim((string)($d[$k]??'')); }
+        foreach(['serverId','threshold','reloads','drop','port'] as $k) { $n[$k]=(int)($d[$k]??0); }
+        $n['edge']=!empty($d['edge']); $n['edgeUrl']=self::url($d['edgeUrl']??'',true);
+        $n['hosts']=array_values(array_unique(array_filter(array_map('trim',$d['hosts']??[]))));
+        $n['hostKey']=implode(' ',array_slice(preg_split('/\s+/',$n['hostKey']),0,2));
+        $same=($old['serverId']??-1)===$n['serverId'] && ($old['hostKey']??'')===$n['hostKey'] && ($old['name']??'')===$n['name'];
+        $n['password']=$n['auth']==='password'?self::secret($d,'password',$same?$old['password']:''):'';
+        $n['edgeToken']=self::secret($d,'edgeToken',($old['edgeUrl']??'')===$n['edgeUrl']?($old['edgeToken']??''):'');
+        ensureFleet(preg_match('/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$/D',$n['name']) && $n['hosts'] && count($n['hosts'])<=25,'نام سرور یا فهرست دامنه‌ها نادرست است.');
+        foreach($n['hosts'] as $host) { ensureFleet(preg_match('/^p[12]:[a-z0-9.-]+\.[a-z]+$/D',$host)===1,'هر دامنه با p1: یا p2: شروع می‌شود.'); }
+        ensureFleet(filter_var($n['dns'],FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME) && str_ends_with($n['dns'],'.'.$n['zone'])
+            && preg_match('/^[a-z0-9.-]+\.[a-z]+$/D',$n['zone']),'دامنهٔ مرجع با منطقهٔ DNS منطبق نیست.');
+        ensureFleet(in_array($n['mode'],['observe','paused','live'],true) && in_array($n['auth'],['key','password'],true)
+            && $n['threshold']>=2 && $n['threshold']<=4 && $n['reloads']>=1 && $n['reloads']<=2 && $n['drop']>=20
+            && $n['drop']<=90 && $n['port']>=1 && $n['port']<=65535,'مقادیر تنظیمات خارج از محدوده‌اند.');
+        if ($n['mode']==='live') {
+            ensureFleet($n['serverId']>0 && $n['hostKey']!=='' && (!$n['edge'] || ($n['edgeToken'] && $n['edgeUrl'])), 'اتصال سرور، SSH و پنل را کامل کنید.');
+        }
+        $n['floor']=time();
+        return $n;
+    }
+    public static function checkUnique(array $nodes): void {
+        foreach (['name','dns','serverId'] as $k) {
+            $keys=array_filter(array_column($nodes,$k));
+            ensureFleet(count($keys)===count(array_unique($keys)),'تخصیص تکراری سرور یا رکورد DNS مجاز نیست.');
+        }
+        $hosts=[];
+        foreach($nodes as $n) {
+            ensureFleet(!array_intersect($hosts,$n['hosts']),'دامنهٔ مانیتورینگ تکراری است.');
+            array_push($hosts,...$n['hosts']);
+        }
+    }
+    public function probe(array $n,FleetApi $api): string {
+        $inv=$api->inventory();
+        $server=$api->server($n,$inv);
+        $a=$api->record($n);
+        ensureFleet(count(array_filter($inv['floats'],fn($f)=>$f['ip']===$a['content'] && $f['server']===$server['id']))===1,
+            'IP فعلی رکورد به این سرور هتزنر متصل نیست.');
+        $feeds=[];
+        foreach ($n['hosts'] as $h) {
+            $p=explode(':',$h)[0]; $feeds[$p]??=$api->panel($p);
+        }
+        $result=FleetEngine::signal($n,$feeds,time());
+        ensureFleet($result['ip']===$a['content'] && $result['signal']!=='missing','مانیتورینگ ناقص است یا با DNS تطبیق ندارد.');
+        if ($n['edge']) { $api->edge($n); }
+        $api->ssh($n,$server);
+        return 'ارتباط هتزنر، مانیتورینگ، DNS و SSH تأیید شد.'.($n['edge']?' پنل ترافیک هم پاسخ داد.':'');
+    }
+    public function snapshot(array $c,array $input): array {
+        $db=$this->db; $states=[]; $jobs=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
+        foreach($c['nodes'] as $id=>$n) {
+            $states[$id]=$db->get('state:'.$id);
+            $jobs[$id]=$db->get('job:'.$id);
+        }
+        $pool=FleetEngine::pool($inventory,$c['prefix'],$used);
+        $inventory['floats']=array_values(array_filter($inventory['floats']??[],fn($f)=>str_starts_with($f['name'],$c['prefix'])));
+        $base=$db->base;
+        $state=(new Store($base['data_dir']))->read($base);
+        $cdn=array_intersect_key($state,array_flip(['threshold','paused','dry_run','last_run','scan','manual']));
+        $cdn['targets']=[];
+        foreach($base['domains'] as $domain) {
+            $cdn['targets'][$domain]=array_intersect_key($state['targets'][$domain]??[],array_flip(['current_ip','samples','rotation_note','changed_at','not_before']));
+        }
+        $cdn['pool']=array_count_values(array_column($state['pool'],'status'));
+        $cdn['ready']=array_keys(array_filter($state['pool'],fn($p)=>$p['status']==='available'));
+        foreach ($cdn['scan']['ranges']??[] as $i=>$r) {
+            $cdn['scan']['ranges'][$i]['id']??=substr(hash('sha256',$r['start'].':'.$r['end']),0,16);
+        }
+        $cdn['active']=$state['live']['active']['ip']??null;
+        $cdn['quota']=$state['live']['observed_used']??0;
+        $report=$db->report((int)($input['days']??14),(string)($input['filter']??''));
+        $metrics=$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll();
+        $pub=dirname($base['fleet_key']).'/id_ed25519.pub';
+        return compact('states','inventory','jobs','pool','cdn','report','metrics')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+            'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
+            'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
+    }
+    public function run(string $action,array $d): array {
+        $db=$this->db; $c=$db->settings(); $base=$db->base;
+        if ($action==='snapshot') { return $this->snapshot($c,$d); }
+        if ($action==='cdn') {
+            $app=new App($base,new Store($base['data_dir']),new Network($base));
+            $msg=$app->panelCommand($d['cmd']??'',trim($d['value']??''));
+            $app->save(); $db->event('CDN','control',$msg,false);
+            return ['message'=>$msg];
+        }
+        $id=$d['id']??'';
+        $n=$c['nodes'][$id]??null;
+        if ($action==='probe') {
+            ensureFleet((bool)$n,'ابتدا تنظیمات را ذخیره کنید.');
+            return ['message'=>$this->probe($n,new FleetApi($c,$base))];
+        }
+        if ($action==='discover') {
+            $test=$c; $test['hetzner']=self::secret($d,'hetzner',$c['hetzner']);
+            $inv=(new FleetApi($test,$base))->inventory();
+            return ['servers'=>$inv['servers'],'message'=>count($inv['servers']).' سرور پیدا شد.'];
+        }
+        if ($action==='node' && ($d['node']['mode']??'')==='live') {
+            $this->probe(self::node($d['node'],$n??[]),new FleetApi($c,$base));
+        }
+        return $db->locked(function() use ($db,$base,$action,$d,$id,$n,$c) {
+            ensureFleet($db->settings()['revision']===$c['revision'] && (int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
+            $api=new FleetApi($c,$base);
+            if ($action==='refresh') {
+                (new FleetEngine($db,$api))->refreshPool();
+                return ['message'=>'مخزن از هتزنر دریافت شد.'];
+            }
+            if ($action==='repair' && $n) {
+                $st=$db->get('state:'.$id);
+                $added=(new FleetEngine($db,$api))->repair($id,$n,$d['ip']??'',time(),$st);
+                return ['message'=>$added?'IP فعلی روی کارت شبکه بازیابی شد.':'IP از قبل روی کارت شبکه وجود داشت.'];
+            }
+            if ($action==='retry' || $action==='close') {
+                $job=$db->get('job:'.$id);
+                ensureFleet($job && $job['new']===($d['ip']??''),'عملیات پیدا نشد.');
+                $st=$db->get('state:'.$id);
+                if ($action==='retry') {
+                    (new FleetEngine($db,$api))->complete($id,$n,$st,$job);
+                } else {
+                    $st['grace']=time()+600; $st['streak']=0; $db->set('state:'.$id,$st);
+                    $db->set('job:'.$id,[]); $c['nodes'][$id]['mode']='paused'; $db->saveSettings($c);
+                    $db->event($n['name'],'control','عملیات بسته شد. IP در قرنطینه و تعویض متوقف است.');
+                }
+                return ['message'=>'وضعیت عملیات ثبت شد.'];
+            }
+            $reset=[];
+            if ($action==='connections') {
+                foreach(['p1','p2','cdnMain','cdnBackup'] as $k) { $c[$k]=self::url(self::secret($d,$k,$c[$k])); }
+                foreach(['hetzner','cdnToken','cdnZone','cdnTemplate','prefix'] as $k) { $c[$k]=self::secret($d,$k,$c[$k]); }
+                ensureFleet(preg_match('/^[a-zA-Z0-9_-]{1,60}$/D',$c['prefix']) && (!$c['cdnTemplate'] || str_starts_with($c['cdnTemplate'],'vless://')),'پیشوند یا قالب تست معتبر نیست.');
+                $effective=FleetStore::applyCdn($base,$c);
+                if (!empty($effective['backup_monitor_url'])) { Network::validateBackupUrl($effective['backup_monitor_url'],$effective['monitor_url']); }
+                foreach (['monitor_url','cloudflare_token','cloudflare_zone_id','live_template'] as $field) {
+                    ensureFleet(!str_contains($effective[$field]??'','CHANGE_ME'),'مقدار نمونه را با تنظیم واقعی جایگزین کنید.');
+                }
+                if (array_diff_assoc(array_intersect_key($effective,array_flip(['monitor_url','backup_monitor_url',
+                    'cloudflare_zone_id','cloudflare_token','live_template'])),$base)) {
+                    $store=new Store($base['data_dir']); $store->acquire(); $state=$store->read($base);
+                    ensureFleet(empty($state['live']['active']) && !array_filter(array_column($state['targets'],'pending')),
+                        'پیش از تغییر اتصال CDN، منتظر پایان عملیات جاری بمانید.');
+                }
+                foreach($d['zones']??[] as $z) {
+                    $domain=strtolower(trim($z['domain']));
+                    if (!$domain || (empty($z['id']) && empty($z['token']) && !isset($c['zones'][$domain]))) { continue; }
+                    ensureFleet(preg_match('/^[a-z0-9.-]+\.[a-z]+$/D',$domain) && preg_match('/^[a-f0-9]{32}$/iD',$z['id']),'نام دامنه یا Zone ID معتبر نیست.');
+                    $c['zones'][$domain]=['id'=>$z['id'],'token'=>self::secret($z,'token',$c['zones'][$domain]['token']??'')];
+                }
+                foreach($c['nodes'] as $key=>&$node) {
+                    ensureFleet(!$db->get('job:'.$key),'پیش از تغییر اتصال‌ها عملیات ناتمام را بررسی کنید.');
+                    if ($node['mode']==='live') { $node['mode']='observe'; }
+                    $node['floor']=time(); $reset[]=$key;
+                }
+                unset($node);
+                $db->set('inventory',[]);
+            } elseif ($action==='profile') {
+                ensureFleet(!$c['nodes'],'برای حفظ تنظیمات، ورود گروهی فقط در فهرست خالی مجاز است.');
+                $profile=$d['profile'];
+                foreach(['p1','p2'] as $p) { $c[$p]=self::url($profile[$p]??''); }
+                foreach ($profile['nodes'] as $item) {
+                    $item['mode']='observe'; $item['serverId']=0;
+                    $c['nodes'][bin2hex(random_bytes(6))]=self::node($item);
+                }
+            } elseif ($action==='node') {
+                ensureFleet($n || $id==='','سرور پیدا نشد.');
+                $id=$id?:bin2hex(random_bytes(6));
+                $new=self::node($d['node'],$n??[]);
+                if ($db->get('job:'.$id)) {
+                    foreach (['serverId','dns','name','zone','hosts','edge','edgeUrl'] as $k) { ensureFleet($new[$k]===$n[$k],'ابتدا عملیات ناتمام را بررسی کنید.'); }
+                }
+                $c['nodes'][$id]=$new; $reset[]=$id;
+            } elseif ($action==='remove' && $n) {
+                ensureFleet(!$db->get('job:'.$id),'عملیات ناتمام است.');
+                unset($c['nodes'][$id]); $reset[]=$id;
+            } elseif (in_array($action,['pause','observe'],true) && $n) {
+                $c['nodes'][$id]['resumeLive']=$action==='pause' && ($n['mode']==='live' || !empty($n['resumeLive']));
+                $c['nodes'][$id]['mode']=$action==='pause'?'paused':'observe';
+                $c['nodes'][$id]['floor']=time(); $reset[]=$id;
+            } elseif ($action==='resume' && $n && $n['mode']==='paused' && !empty($n['resumeLive'])) {
+                ensureFleet(!$db->get('job:'.$id),'ابتدا وضعیت عملیات ناتمام را در پنل بررسی کنید.');
+                unset($c['nodes'][$id]['resumeLive']);
+                $c['nodes'][$id]['mode']='live';
+                $c['nodes'][$id]['floor']=time(); $reset[]=$id;
+            } else { throw new FleetError('درخواست معتبر نیست.'); }
+            ensureFleet(count($c['nodes'])<=30,'حداکثر ۳۰ سرور پشتیبانی می‌شود.');
+            self::checkUnique($c['nodes']);
+            if ($action==='connections') {
+                foreach($c['nodes'] as &$node) { unset($node['resumeLive']); }
+                unset($node);
+            }
+            $db->db->beginTransaction();
+            try {
+                foreach ($reset as $key) {
+                    $old=$db->get('state:'.$key);
+                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm'])));
+                }
+                $db->saveSettings($c);
+                $db->event($n['name']??'Panel','control','تنظیمات ذخیره شد • '.$action,false);
+                $db->db->commit();
+            } catch (Throwable $e) { $db->db->rollBack(); throw $e; }
+            return ['message'=>'تنظیمات ذخیره شد.'];
+        });
+    }
+}

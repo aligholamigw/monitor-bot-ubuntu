@@ -33,6 +33,7 @@ while (true) {
         foreach ($updates as $update) {
             if (!is_array($update) || !is_int($update['update_id'] ?? null)) { continue; }
             try {
+                if (isset($config['fleet_key'])) { [$config]=application(); }
                 $store = new Store($config['data_dir']);
                 $app = new App($config, $store, new Network($config, 30));
                 $app->command($update);

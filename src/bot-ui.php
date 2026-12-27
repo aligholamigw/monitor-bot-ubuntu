@@ -128,6 +128,11 @@ trait BotUi
 
     private function menuAction(string $action, array $message): void
     {
+        if (str_starts_with($action,'fleet:') && isset($this->config['fleet_key'])) {
+            unset($this->state['ui']['input']);
+            $this->fleetMenu($action,$message);
+            return;
+        }
         $prompts = [
             'input-scan' => ['scan', "یک IPv4 یا رنج بفرستید.\nنمونهٔ رنج: 104.16.0.0/24\nنمونهٔ بازه: 104.16.0.10-104.16.0.20"],
             'input-add' => ['manual', "🧾 افزودن فهرست دستی\n\nتا ۱۰۰ نشانی IPv4 عمومی را در پیام بفرستید یا یک فایل ‎.txt‎ پیوست کنید. آدرس‌ها را با فاصله، ویرگول یا خط جدید جدا کنید.\nبعد از ثبت، دکمهٔ «شروع تست» را بزنید."],
@@ -317,6 +322,10 @@ trait BotUi
                     [['🔎 اسکن IP', 'scan'], ['📦 مخزن IP', 'pool']],
                     [['⚙️ تعویض DNS', 'dns'], ['❔ راهنمای کار', 'help']],
                 ];
+                if (isset($this->config['fleet_key'])) {
+                    $text=str_replace('کنترل مانیتورینگ','مانیتورینگ CDN',$text);
+                    array_unshift($rows,[['🖥 سرورها و ترافیک','fleet:list','primary'],['📈 گزارش‌ها','fleet:report']]);
+                }
         }
         $lines = explode("\n", self::html($text), 2);
         $text = '<b>' . $lines[0] . '</b>';

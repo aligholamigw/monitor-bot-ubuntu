@@ -1,0 +1,24 @@
+[Unit]
+Description=Monitor Bot Local Dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=monitorbot
+Group=monitorbot
+Environment=MONITOR_BOT_CONFIG=/etc/monitor-bot/config.php
+ExecStart=/usr/bin/php -d expose_php=0 -S 127.0.0.1:17491 -t /opt/monitor-bot/web /opt/monitor-bot/web/router.php
+WorkingDirectory=/opt/monitor-bot
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/monitor-bot
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

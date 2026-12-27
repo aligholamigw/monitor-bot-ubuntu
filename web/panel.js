@@ -1,0 +1,858 @@
+'use strict';
+const $ = (s) => document.querySelector(s),
+  esc = (x) =>
+    String(x ?? '').replace(
+      /[&<>"']/g,
+      (s) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[s],
+    );
+const ltr = (x) => '<bdi dir="ltr">' + esc(x ?? '—') + '</bdi>',
+  num = (x) => Number(x).toLocaleString('fa-IR', { maximumFractionDigits: 1 });
+const date = (ts, day = true) =>
+  ts
+    ? new Date(ts * 1000).toLocaleString('fa-IR', {
+        timeZone: 'Asia/Tehran',
+        ...(day ? { month: 'short', day: 'numeric' } : {}),
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '—';
+const pages = {
+  servers: 'پایش سرورها',
+  cdn: 'مانیتورینگ CDN',
+  stock: 'مخزن شناور',
+  reports: 'گزارش‌ها',
+  settings: 'اتصال‌ها',
+};
+const paths = {
+  servers: 'M3 5h18v6H3z M3 15h18v6H3z M6 8h2 M6 18h2',
+  cdn: 'M5 17a4 4 0 0 1 1-8 6 6 0 0 1 12 1 4 4 0 0 1 0 8H6z',
+  stock: 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10',
+  reports: 'M4 20V10M11 20V4M18 20v-7',
+  settings: 'M3 7h5m4 0h9M3 17h10m4 0h4M8 5h4v4H8z M13 15h4v4h-4z',
+  signal: 'M2 12h5l3-8 5 16 3-8h4',
+};
+const icon = (k) => '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[k] + '"/></svg>';
+const btn = (name, op, id = '', cls = '') =>
+  `<button type="button" class="${cls}" data-do="${op}" data-id="${esc(id)}">${esc(name)}</button>`;
+const tag = (s, t = '') => `<span class="tag ${t}">${esc(s)}</span>`;
+const card = (name, body, actions = '') =>
+  `<section class="panel"><div class="bar"><h2>${name}</h2><div class="row">${actions}</div></div>${body}</section>`;
+const stat = (label, value, hint, ico) =>
+  `<div class="stat">${icon(ico)}<span>${label}</span><strong>${value}</strong><small>${hint}</small></div>`;
+const table = (heads, rows) =>
+  '<div class="scroll"><table class="' +
+  (heads.length >= 5 ? 'compact' : '') +
+  '"><thead><tr>' +
+  heads.map((x) => '<th>' + x + '</th>').join('') +
+  '</tr></thead><tbody>' +
+  rows
+    .map(
+      (row) =>
+        '<tr>' +
+        row.map((x, i) => '<td data-label="' + heads[i] + '"><div>' + x + '</div></td>').join('') +
+        '</tr>',
+    )
+    .join('') +
+  '</tbody></table></div>';
+const workers = ['MCI-THR', 'MKH-THR', 'RIGHTEL', 'MTN-Mashhad', 'MTN-ASIATECH'];
+const dots = (vals) =>
+  '<div class="dots">' +
+  workers
+    .map(
+      (w, i) =>
+        `<span class="dot ${esc(vals[i])}" title="${w} • ${esc(vals[i] || '—')}" aria-label="${w} ${esc(vals[i] || '—')}"></span>`,
+    )
+    .join('') +
+  '</div>';
+const signals = {
+  healthy: ['سالم', 'good'],
+  pattern: ['الگوی قطعی', 'bad'],
+  outage: ['قطعی کامل', 'warn'],
+  mixed: ['ترکیبی', 'warn'],
+  missing: ['داده ناقص', ''],
+  skew: ['اختلاف زمان', ''],
+};
+const modes = { observe: 'فقط گزارش', live: 'خودکار', paused: 'متوقف' };
+const phases = {
+  watch: 'پایش ترافیک',
+  wait: 'انتظار بازیابی',
+  recovered: 'بازیابی ترافیک',
+  persistent: 'افت ماندگار',
+  failed: 'ریلود تأیید نشد',
+  stale: 'ترافیک قدیمی',
+  direct: 'پایش مستقیم',
+  reload: 'افت ترافیک',
+};
+let csrf = '',
+  data,
+  cfg,
+  page = 'servers',
+  days = 14,
+  filter = '',
+  busy = false,
+  noticeTimer,
+  seq = 0,
+  detail = '',
+  editRevision;
+const modal = $('#dialog');
+function toast(text, error = false) {
+  const el = $('#toast');
+  el.textContent = text;
+  el.hidden = false;
+  el.className = error ? 'error' : '';
+  if (modal.open) $('#modal').append(el);
+  else document.body.append(el);
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (el.hidden = true), 5200);
+}
+function gate() {
+  csrf = '';
+  modal.close();
+  $('#gate').hidden = false;
+  $('#shell').hidden = true;
+  $('#login').reset();
+  $('#login input').focus();
+}
+async function api(action, params = {}) {
+  const r = await fetch('/api', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF': csrf },
+    body: JSON.stringify({ ...params, action }),
+  });
+  const d = await r.json();
+  if (r.status === 401) gate();
+  if (!r.ok) throw Error(d.error || 'اتصال برقرار نشد');
+  return d;
+}
+function plot(id) {
+  const values = data.metrics.filter((r) => r.node === id);
+  if (values.length < 2) return '<div class="empty">نمودار پس از دو نمونهٔ دقیقه‌ای نمایش داده می‌شود.</div>';
+  const max = Math.max(1, ...values.flatMap((v) => [v.v, v.b])) * 1.08;
+  const path = (k) =>
+    values
+      .map(
+        (p, i) =>
+          (i === 0 || p.t - values[i - 1].t > 120 ? 'M' : 'L') +
+          (100 * (p.t - values[0].t)) / (values.at(-1).t - values[0].t) +
+          ',' +
+          (98 - (94 * p[k]) / max),
+      )
+      .join(' ');
+  return `<div class="chart"><svg class="plot" preserveAspectRatio="none" viewBox="0 0 100 100" role="img" aria-label="ترافیک و خط مبنا"><defs><linearGradient id="g${id}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#02ae90" stop-opacity=".24"/><stop offset="1" stop-color="#02ae90" stop-opacity="0"/></linearGradient></defs>
+ ${[10, 35, 60, 85].map((y) => '<path d="M0 ' + y + 'h100" stroke="#e5edf0" vector-effect="non-scaling-stroke"/>').join('')}
+ <path d="${path('v')} L100 100 L0 100Z" fill="url(#g${id})"/>
+ <path d="${path('b')}" fill="none" stroke="#517bca" stroke-width="1.5" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
+ <path d="${path('v')}" fill="none" stroke="#00997d" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><div class="axis"><span>${date(values[0].t, false)}</span><span>${date(values.at(-1).t, false)}</span></div></div>`;
+}
+const events = (list) =>
+  list.length
+    ? list
+        .map(
+          (e) =>
+            `<div class="entry"><small>${date(e.at)}</small><b>${ltr(e.node)}</b><div>${esc(e.msg)}</div></div>`,
+        )
+        .join('')
+    : '<div class="empty">هنوز رخدادی در این بازه ثبت نشده است.</div>';
+const entries = () => Object.entries(cfg.nodes);
+const sig = (s) =>
+  data.time - (s.at || 0) > 90 ? tag('بدون داده') : tag(...(signals[s.signal] || ['در انتظار']));
+function servers() {
+  const all = entries(),
+    edges = all.filter(([id, n]) => n.edge);
+  const newNode = btn('＋ افزودن سرور', 'node', '', 'primary');
+  if (!all.length)
+    return card(
+      'راه‌اندازی پایش',
+      '<p>پروفایل سرورها را وارد کنید یا اولین سرور را بسازید. تا فعال کردن حالت خودکار، فقط داده می‌خوانیم.</p><div class="actions">' +
+        btn('ورود فایل تنظیمات', 'import', '', 'primary') +
+        newNode +
+        btn('تنظیم اتصال‌ها', 'settings') +
+        '</div>',
+    );
+  const stats =
+    stat(
+      'سرورهای سالم',
+      num(
+        all.filter(([id]) => data.states[id].signal === 'healthy' && data.time - data.states[id].at < 90).length,
+      ) +
+        ' از ' +
+        num(all.length),
+      'آخرین بررسی پنج شبکه',
+      'servers',
+    ) +
+    stat(
+      'ترافیک کل',
+      num(
+        edges.reduce(
+          (v, [id]) => v + (data.time - data.states[id].edge?.at < 45 ? data.states[id].edge.mbps : 0),
+          0,
+        ),
+      ),
+      'مگابیت بر ثانیه • HAProxy',
+      'signal',
+    ) +
+    stat(
+      'شناور آزاد',
+      data.inventory.at ? num(data.pool.length) : '—',
+      data.inventory.at ? 'به‌روز شده در ' + date(data.inventory.at, false) : 'اتصال هتزنر لازم است',
+      'stock',
+    ) +
+    stat(
+      'تعویض امروز',
+      num(Object.values(data.report.daily).at(-1)?.[1] || 0),
+      'سرورها و CDN • تهران',
+      'reports',
+    );
+  const rows = all.map(([id, n]) => {
+    const s = data.states[id];
+    return [
+      '<b>' + ltr(n.name) + '</b><small>' + ltr(n.dns) + '</small>',
+      ltr(s.ip || '—'),
+      sig(s) + '<small>' + esc(s.error ? 'نیاز به بررسی' : phases[s.phase] || '') + '</small>',
+      ltr((s.streak || 0) + ' / ' + n.threshold),
+      tag(modes[n.mode], n.mode === 'live' ? 'good' : ''),
+      btn('جزئیات', 'detail', id) + ' ' + btn('تنظیمات', 'node', id),
+    ];
+  });
+  const graphs = edges
+    .map(([id, n]) => {
+      const s = data.states[id],
+        e = s.edge || {};
+      return card(
+        ltr(n.name),
+        `<div class="pair"><span class="traffic">${ltr(e.mbps != null ? num(e.mbps) + ' Mbps' : '—')}</span><span class="legend"><i class="pip alt"></i> مبنا ${num(e.base || 0)} • ${num(e.connections || 0)} اتصال</span></div>${plot(id)}` +
+          (s.error ? '<div class="alert">' + esc(s.error) + '</div>' : ''),
+        tag(data.time - e.at < 45 ? 'زنده' : 'بدون داده', data.time - e.at < 45 ? 'good' : ''),
+      );
+    })
+    .join('');
+  return (
+    '<div class="stats">' +
+    stats +
+    '</div><div class="split">' +
+    graphs +
+    '</div>' +
+    card(
+      'وضعیت سرورها',
+      table(['سرور و رکورد مرجع', 'آی‌پی ورودی', 'وضعیت شبکه', 'دور قرمز', 'عملیات', 'مدیریت'], rows),
+      newNode,
+    ) +
+    card('آخرین رویدادها', events(data.report.events.slice(0, 4)), btn('همهٔ گزارش‌ها', 'reports'))
+  );
+}
+function stock() {
+  const rows = (data.inventory.floats || []).map((f) => [
+    ltr(f.name),
+    ltr(f.ip),
+    ltr(f.zone),
+    data.pool.some((p) => p.id === f.id) ? tag('آزاد', 'good') : tag(f.server ? 'متصل' : 'کنار گذاشته'),
+    ltr(data.inventory.servers?.find((s) => s.id === f.server)?.name),
+  ]);
+  return card(
+    'شناورهای هتزنر',
+    '<p>پیشوند ' +
+      ltr(cfg.prefix) +
+      ' • ' +
+      num(data.pool.length) +
+      ' نشانی آماده • ' +
+      date(data.inventory.at) +
+      '</p>' +
+      (rows.length
+        ? table(['نام', 'IPv4', 'منطقه', 'وضعیت', 'سرور'], rows)
+        : '<div class="empty">شناور منطبق پیدا نشد. اتصال و پیشوند را بررسی کنید.</div>'),
+    btn('دریافت از هتزنر', 'inventory', '', 'primary') + btn('اتصال‌ها', 'settings'),
+  );
+}
+function bars(series, labels) {
+  const max = Math.max(1, ...series.flat());
+  return (
+    '<div class="bars">' +
+    series
+      .map(
+        (a, i) =>
+          `<div class="col" tabindex="0" title="${esc(labels[i])} • ${a.map(num).join(' / ')}">${a.map((x) => '<i style="height:' + Math.round((x * 95) / max) + '%"></i>').join('')}${a[0] && series.length <= 24 ? '<span>' + num(a[0]) + '</span>' : ''}</div>`,
+      )
+      .join('') +
+    '</div><div class="axis"><span>' +
+    esc(labels[0]) +
+    '</span><span>' +
+    esc(labels.at(-1)) +
+    '</span></div>'
+  );
+}
+function reports() {
+  const r = data.report,
+    labels = Object.keys(r.daily).map((d) =>
+      new Date(d + 'T12:00Z').toLocaleDateString('fa-IR', { month: 'short', day: 'numeric' }),
+    );
+  return (
+    card(
+      'تحلیل رخدادها',
+      '<p>ساعت تهران • ' +
+        num(r.hourly.reduce((a, b) => a + b, 0)) +
+        ' قطعی محتمل و ' +
+        num(Object.values(r.daily).reduce((a, b) => a + b[1], 0)) +
+        ' تعویض تأییدشده</p><div class="tip">' +
+        (r.peak == null
+          ? 'برای برآورد ساعت پرتکرار حداقل ۵ رخداد در ۳ روز و یک ساعت تکراری لازم است.'
+          : 'بازهٔ پرتکرار از ساعت ' +
+            num(r.peak) +
+            ' تا ' +
+            num(r.peak + 1) +
+            ' • وزن هر رخداد بعد از هفت روز نصف می‌شود. این برآورد در تعویض نقشی ندارد.') +
+        '</div>',
+      select(
+        'filter',
+        {
+          '': 'همهٔ مقصدها',
+          ...Object.fromEntries(
+            [...Object.keys(data.cdn.targets), ...entries().map(([, n]) => n.name)].map((k) => [k, k]),
+          ),
+        },
+        filter,
+      ) + select('days', { 7: '۷ روز', 14: '۱۴ روز', 30: '۳۰ روز', 90: '۹۰ روز' }, days),
+    ) +
+    '<div class="split">' +
+    card(
+      'قطعی بر حسب ساعت',
+      bars(
+        r.hourly.map((x) => [x]),
+        r.hourly.map((_, i) => num(i) + ':۰۰'),
+      ),
+    ) +
+    card(
+      'گزارش روزانه',
+      '<small><i class="pip"></i> قطعی محتمل <i class="pip alt"></i> تعویض</small>' +
+        bars(Object.values(r.daily), labels),
+    ) +
+    '</div>' +
+    card('تاریخچه • ۱۵۰ مورد اخیر', events(r.events))
+  );
+}
+function rangeRow(r, paused) {
+  const count = r.next - r.start,
+    total = r.end - r.start + 1,
+    s = r.stats || {};
+  const labels = { green: 'تأیید', fallback: 'ذخیره', failed: 'رد', unknown: 'نامشخص', skipped: 'بدون تست' };
+  return (
+    '<div class="stack range"><div class="pair">' +
+    ltr(r.label) +
+    tag(r.next > r.end ? 'کامل' : r.paused ? 'توقف رنج' : paused ? 'توقف کل صف' : 'در صف') +
+    '</div><div class="pair">' +
+    num(count) +
+    ' از ' +
+    num(total) +
+    '<strong>' +
+    num((100 * count) / total) +
+    '٪</strong></div><progress value="' +
+    count +
+    '" max="' +
+    total +
+    '"></progress><small>' +
+    Object.entries(labels)
+      .map(([k, label]) => label + ' ' + num(s[k] || 0))
+      .join(' • ') +
+    '</small><div class="row">' +
+    btn(r.paused ? 'ادامهٔ رنج' : 'توقف رنج', r.paused ? 'range-resume' : 'range-pause', r.id) +
+    btn('از ابتدا', 'range-restart', r.id) +
+    btn('حذف از صف', 'range-remove', r.id, 'danger') +
+    '</div></div>'
+  );
+}
+function cdn() {
+  const c = data.cdn;
+  const actions =
+    btn(c.paused ? 'ادامهٔ تعویض' : 'توقف تعویض', 'cmd', c.paused ? 'resume' : 'pause') +
+    btn(c.dry_run ? 'حالت واقعی' : 'شبیه‌سازی', 'cmd', c.dry_run ? 'live' : 'dryrun');
+  return (
+    card(
+      'تعویض CDN',
+      '<p>آخرین دریافت ' +
+        date(c.last_run) +
+        ' • ' +
+        (c.paused ? 'متوقف' : c.dry_run ? 'شبیه‌سازی' : 'فعال و واقعی') +
+        ' • ' +
+        num(c.threshold) +
+        ' قرمز متوالی</p><div class="row">' +
+        btn('آستانه ۲', 'threshold', 2) +
+        btn('آستانه ۳', 'threshold', 3) +
+        btn('اتصال‌ها', 'settings') +
+        '</div>',
+      actions,
+    ) +
+    '<div class="split">' +
+    Object.entries(c.targets)
+      .map(([domain, t]) =>
+        card(
+          ltr(domain),
+          '<p>' +
+            ltr(t.current_ip) +
+            '</p>' +
+            table(
+              ['شبکه', 'وضعیت', 'آخرین تست'],
+              workers.map((w) => {
+                const x = t.samples?.[w.toLowerCase()] || {};
+                return [
+                  ltr(w),
+                  data.time - x.ts <= 300
+                    ? tag(
+                        ...({
+                          ok: ['وصل', 'good'],
+                          weak: ['کند', 'warn'],
+                          down: ['قطع', 'bad'],
+                          blocked: ['قطع', 'bad'],
+                        }[x.status] || ['نامشخص']),
+                      )
+                    : tag('قدیمی'),
+                  date(x.ts, false),
+                ];
+              }),
+            ) +
+            '<p>' +
+            esc(t.rotation_note) +
+            '</p>',
+          btn('بررسی و تعویض', 'check', domain),
+        ),
+      )
+      .join('') +
+    '</div>' +
+    card(
+      'اسکن رنج‌ها',
+      '<p>' +
+        (c.active ? 'تست جاری ' + ltr(c.active) : 'تست جاری ندارد') +
+        ' • سهمیهٔ مصرفی ' +
+        num(c.quota) +
+        '</p>' +
+        (c.scan?.ranges || []).map((r) => rangeRow(r, c.scan.paused)).join(''),
+      btn(c.scan?.paused ? 'ادامه اسکن' : 'توقف اسکن', 'cmd', c.scan?.paused ? 'scanresume' : 'scanstop') +
+        btn('افزودن رنج', 'range'),
+    ) +
+    card(
+      'مخزن CDN',
+      '<p>' +
+        num(c.ready.length) +
+        ' آماده • ' +
+        num(c.pool.queued || 0) +
+        ' در صف دستی</p><div class="row">' +
+        c.ready.map((ip) => btn(ip, 'copy', ip)).join('') +
+        '</div>',
+      btn('افزودن فهرست', 'manual') +
+        btn(c.manual?.paused ? 'شروع تست' : 'توقف تست', 'manual-run', c.manual?.paused ? 'start' : 'stop'),
+    )
+  );
+}
+function select(name, opts, v) {
+  return (
+    '<select aria-label="' +
+    esc(name) +
+    '" name="' +
+    name +
+    '">' +
+    Object.entries(opts)
+      .map(([k, o]) => `<option value="${esc(k)}" ${String(v) === k ? 'selected' : ''}>${esc(o)}</option>`)
+      .join('') +
+    '</select>'
+  );
+}
+function input(name, title, value = '', type = 'text', placeholder = '') {
+  return `<label>${esc(title)}<input name="${name}" type="${type}" autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(value)}"></label>`;
+}
+const secret = (k, title, c = cfg) =>
+  input(k, title, '', 'password', c[k] ? 'ثبت شده • خالی بگذارید تا حفظ شود' : '');
+function settings() {
+  const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
+  return (
+    '<form id="connections" class="stack">' +
+    card(
+      'اتصال هتزنر',
+      '<div class="fields">' +
+        secret('hetzner', 'توکن پروژه') +
+        input('prefix', 'پیشوند مخزن', cfg.prefix) +
+        '</div><div id="discovered" class="row"></div>',
+      btn('خواندن سرورها', 'discover'),
+    ) +
+    card(
+      'مانیتورینگ سرورها',
+      '<div class="fields">' +
+        secret('p1', 'پنل اول • Status URL') +
+        secret('p2', 'پنل دوم • Status URL') +
+        '</div><p>در صورت خالی بودن، نشانی پشتیبان CDN برای پنل اول و نشانی اصلی برای پنل دوم خوانده می‌شود. برای انتقال امن از HTTPS استفاده کنید.</p><div class="row">' +
+        ['p1', 'p2', 'hetzner']
+          .map((k) =>
+            tag(
+              { p1: 'پنل اول', p2: 'پنل دوم', hetzner: 'هتزنر' }[k] + ' • ' + (data.health[k] || 'نامشخص'),
+              data.health[k] === 'متصل' ? 'good' : '',
+            ),
+          )
+          .join('') +
+        '</div>',
+    ) +
+    card(
+      'Cloudflare سرورها',
+      zones
+        .map(
+          (domain, i) =>
+            '<div class="fields zone">' +
+            input('domain' + i, 'دامنهٔ اصلی', domain) +
+            input('zone' + i, 'Zone ID', cfg.zones[domain]?.id) +
+            secret('token' + i, 'توکن DNS', { ['token' + i]: cfg.zones[domain]?.token }) +
+            '</div>',
+        )
+        .join(''),
+    ) +
+    card(
+      'اتصال‌های CDN',
+      '<p>برای حفظ تنظیمات نصب قبلی، فیلدها را خالی بگذارید.</p><div class="fields">' +
+        secret('cdnMain', 'Status URL اصلی') +
+        secret('cdnBackup', 'Status URL پشتیبان') +
+        input('cdnZone', 'Zone ID', cfg.cdnZone) +
+        secret('cdnToken', 'توکن DNS') +
+        secret('cdnTemplate', 'قالب VLESS') +
+        '</div>',
+    ) +
+    card(
+      'کلید عمومی ربات',
+      '<p>برای ورود با کلید، این خط را در فایل authorized_keys کاربر SSH روی مقصد اضافه کنید.</p><code>' +
+        esc(data.key) +
+        '</code>',
+      btn('کپی کلید', 'copy', data.key),
+    ) +
+    '<div class="tip">ذخیرهٔ اتصال‌ها، تعویض خودکار سرورها را به حالت فقط گزارش می‌برد. فعال‌سازی دوباره از تنظیمات هر سرور انجام می‌شود.</div><button class="primary">ذخیرهٔ اتصال‌ها</button></form>'
+  );
+}
+function dialog(title, body, form = '') {
+  editRevision = cfg.revision;
+  if ($('#toast')) document.body.append($('#toast'));
+  $('#modal').innerHTML =
+    '<div class="bar"><h2>' +
+    title +
+    '</h2>' +
+    btn('بستن', 'close') +
+    '</div>' +
+    (form
+      ? '<form id="' +
+        form +
+        '">' +
+        body +
+        '<div class="actions"><button class="primary">ذخیره و ادامه</button>' +
+        btn('انصراف', 'close') +
+        '</div></form>'
+      : body);
+  modal.showModal();
+  modal.scrollTop = 0;
+}
+function editor(id) {
+  const n = cfg.nodes[id] || {
+    mode: 'observe',
+    auth: 'key',
+    threshold: 3,
+    iface: 'eth0',
+    port: 22,
+    user: 'root',
+    drop: 50,
+    reloads: 1,
+    hosts: [],
+  };
+  const choices = data.inventory.servers || [];
+  const servers = Object.fromEntries(choices.map((s) => [s.id, s.name + ' • ' + s.ip]));
+  const selectedId = n.serverId || choices.find((s) => s.name === n.name)?.id || 0;
+  if (n.serverId && !servers[n.serverId]) servers[n.serverId] = n.name;
+  dialog(
+    id ? 'تنظیمات ' + ltr(n.name) : 'سرور جدید',
+    `<input name="id" type="hidden" value="${esc(id)}"><div class="fields">
+ <label>سرور هتزنر${select('serverId', { 0: 'انتخاب کنید', ...servers }, selectedId)}</label>${input('name', 'نام دقیق سرور', n.name)}
+ ${input('dns', 'رکورد مرجع A', n.dns)}${input('zone', 'دامنهٔ اصلی Cloudflare', n.zone)}
+ <label class="wide">دامنه‌های پایش • هر خط با شناسهٔ پنل<textarea name="hosts" placeholder="p1:edge.example.org&#10;p2:relay.example.org">${esc(n.hosts.join('\n'))}</textarea></label>
+ <label>حالت عملیات${select('mode', modes, n.mode)}</label><label>آستانهٔ قرمز هم‌زمان${select('threshold', { 2: '۲ دور', 3: '۳ دور', 4: '۴ دور' }, n.threshold)}</label>
+ <label>نوع سرور${select('edge', { 0: 'مستقیم', 1: 'HAProxy' }, +n.edge)}</label>
+ <div class="wide" id="edgeFields"><div class="fields">${input('edgeUrl', 'نشانی پنل HTTPS', n.edgeUrl)}${secret('edgeToken', 'توکن اختصاصی پنل', n)}${input('drop', 'درصد افت • ۲۰ تا ۹۰', n.drop, 'number')}
+ <label>حداکثر ریلود در هر افت${select('reloads', { 1: 'یک بار', 2: 'دو بار' }, n.reloads)}</label></div><p>دو خوانش پیاپی زیر آستانه، سه دقیقه انتظار پس از هر ریلود و توقف تعویض هنگام برگشت ترافیک به ۸۰٪ مبنا.</p></div>
+ <h3>دسترسی به سرور از IP اصلی</h3>
+ ${input('iface', 'کارت شبکه', n.iface)}${input('port', 'پورت SSH', n.port, 'number')}${input('user', 'کاربر SSH', n.user)}
+ <label>روش ورود${select('auth', { key: 'کلید ربات', password: 'رمز اختصاصی' }, n.auth)}</label>
+ <div id="pwd">${secret('password', 'رمز سرور', n)}</div>
+ <div class="wide">${input('hostKey', 'کلید عمومی خود سرور • از ترمینال مقصد', n.hostKey)}<code>cat /etc/ssh/ssh_host_ed25519_key.pub</code></div>
+ <div class="wide tip">فقط گزارش هیچ تغییری ایجاد نمی‌کند. در حالت خودکار، پس از تأیید شرایط، ریلود، تخصیص شناور، تغییر شبکه و ثبت DNS مجاز خواهند بود.</div></div>`,
+    'nodeForm',
+  );
+  const f = $('#nodeForm');
+  function fields() {
+    $('#edgeFields').hidden = f.elements.edge.value !== '1';
+    $('#pwd').hidden = f.elements.auth.value !== 'password';
+  }
+  f.onchange = (e) => {
+    fields();
+    if (e.target.name === 'serverId')
+      f.elements.name.value =
+        data.inventory.servers?.find((s) => String(s.id) === e.target.value)?.name || n.name || '';
+  };
+  fields();
+}
+function info(id) {
+  const n = cfg.nodes[id],
+    s = data.states[id],
+    j = data.jobs[id];
+  const rows = (s.rows || []).map((r) => [ltr(r.host), ltr(r.ip), dots(r.values)]);
+  dialog(
+    ltr(n.name),
+    `<p>${ltr(n.dns)} • ${esc(modes[n.mode])} • ${date(s.at)}</p><div class="row">${sig(s)}${tag(phases[s.phase] || 'انتظار')} ${num(s.streak || 0)} از ${num(n.threshold)} دور</div>
+ ${s.error ? '<p class="alert">' + esc(s.error) + '</p>' : ''}
+ ${s.ipCheck ? '<p class="tip">' + date(s.ipCheck.at) + ' • ' + ltr(s.ipCheck.ip) + (s.ipCheck.added ? ' روی کارت شبکه بازیابی شد.' : ' روی کارت شبکه حاضر بود.') + '</p>' : ''}
+ ${j.new ? '<div class="alert">' + ltr(j.old + ' → ' + j.new) + ' • ' + esc(j.stage) + '<div class="row">' + btn('تطبیق و ادامه', 'retry', id) + btn('بستن و توقف', 'abandon', id) + '</div></div>' : ''}
+ ${s.edge ? '<p>بار پردازنده ' + num(s.edge.load) + ' • حافظه ' + num(s.edge.memory) + '٪ • ریلود ' + num(s.incident?.attempts || 0) + ' • ترافیک ' + num(s.edge.mbps) + ' مگابیت</p>' : ''}
+ ${s.grace > data.time ? '<p>مهلت بازیابی تا ' + date(s.grace) + '</p>' : ''}
+ ${s.incident?.wait > data.time ? '<p>انتظار پس از ریلود تا ' + date(s.incident.wait) + '</p>' : ''}
+ ${table(['مقصد', 'آی‌پی', 'شبکه‌ها'], rows)}
+ <p>از چپ به راست • همراه اول، مخابرات، رایتل، ایرانسل مشهد و آسیاتک</p>
+ <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
+  );
+}
+function render() {
+  $('#nav').innerHTML = Object.entries(pages)
+    .map(
+      ([k, s]) =>
+        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'سرورها', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
+    )
+    .join('');
+  $('#title').textContent = pages[page];
+  $('#beat').innerHTML =
+    data.time - data.beat < 90
+      ? tag('فعال • ' + date(data.beat, false), 'good')
+      : tag('پایش سرور به‌روز نیست', 'warn');
+  $('#content').innerHTML = { servers, cdn, stock, reports, settings }[page]();
+}
+async function load(enter = false) {
+  const ticket = ++seq;
+  const result = await api('snapshot', { filter, days });
+  if (ticket !== seq) return;
+  data = result;
+  cfg = data.config;
+  $('#gate').hidden = true;
+  $('#shell').hidden = false;
+  $('#content').className = enter ? 'reveal' : '';
+  render();
+}
+async function act(action, params = {}) {
+  const r = await api(action, { revision: modal.open ? editRevision : cfg.revision, ...params });
+  modal.close();
+  toast(r.message || 'انجام شد.');
+  await load();
+}
+async function safe(fn, button) {
+  if (busy) return;
+  busy = true;
+  if (button) button.disabled = true;
+  try {
+    await fn();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    busy = false;
+    if (button) button.disabled = false;
+  }
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-do]');
+  if (!b) return;
+  const { do: op, id } = b.dataset;
+  safe(async () => {
+    if (pages[op]) {
+      if (page !== op) {
+        page = op;
+        filter = '';
+        days = 14;
+      }
+      await load(true);
+      window.scrollTo(0, 0);
+      return;
+    }
+    switch (op) {
+      case 'logout':
+        await api('logout');
+        gate();
+        break;
+      case 'refresh':
+        await load();
+        break;
+      case 'copy':
+        await navigator.clipboard.writeText(id);
+        toast('کپی شد.');
+        break;
+      case 'close':
+        modal.close();
+        break;
+      case 'node':
+        if (cfg.hetzner && !data.inventory.servers?.length) {
+          try {
+            data.inventory.servers = (await api('discover')).servers;
+          } catch (e) {
+            toast(e.message, true);
+          }
+        }
+        editor(id);
+        break;
+      case 'detail':
+        info(id);
+        break;
+      case 'probe':
+        toast((await api('probe', { id })).message);
+        break;
+      case 'pause':
+        await act('pause', { id });
+        break;
+      case 'repair':
+        if (confirm('آدرس فعلی دوباره روی کارت شبکه بررسی و در صورت نیاز ثبت شود؟'))
+          await act('repair', { id, ip: data.states[id].ip });
+        break;
+      case 'range-pause':
+      case 'range-resume':
+      case 'range-remove':
+      case 'range-restart':
+        if (op === 'range-remove' && !confirm('رنج از صف حذف شود؟')) return;
+        if (op === 'range-restart' && !confirm('اسکن از ابتدا شروع شود؟ موجودی مخزن حفظ می‌شود.')) return;
+        await act('cdn', { cmd: op, value: id });
+        break;
+      case 'remove':
+        if (confirm('فقط از فهرست پایش حذف شود؟')) await act('remove', { id });
+        break;
+      case 'retry':
+      case 'abandon':
+        if (
+          confirm(
+            op === 'retry'
+              ? 'همان شناور را تطبیق دهم و در صورت اعتبار شرایط DNS را ثبت کنم؟'
+              : 'عملیات را بدون آزادسازی IP ببندم و تعویض را متوقف کنم؟',
+          )
+        )
+          await act(op === 'retry' ? 'retry' : 'close', { id, ip: data.jobs[id].new });
+        break;
+      case 'inventory':
+        await act('refresh');
+        break;
+      case 'discover': {
+        const r = await api('discover', { hetzner: $('#connections').elements.hetzner.value });
+        $('#discovered').innerHTML = r.servers.map((s) => tag(s.name + ' • ' + s.ip, 'good')).join('');
+        toast(r.message + ' برای فعال‌سازی، اتصال‌ها را ذخیره کنید.');
+        break;
+      }
+      case 'check':
+        if (confirm('پس از تأیید خرابی و تست جایگزین، تعویض انجام شود؟'))
+          await act('cdn', { cmd: 'check', value: id });
+        break;
+      case 'cmd':
+        if (
+          !['live', 'resume'].includes(id) ||
+          confirm('در حالت واقعی، رکورد DNS می‌تواند تغییر کند. ادامه می‌دهید؟')
+        )
+          await act('cdn', { cmd: id });
+        break;
+      case 'threshold':
+        await act('cdn', { cmd: 'threshold', value: id });
+        break;
+      case 'manual-run':
+        await act('cdn', { cmd: 'manual', value: id });
+        break;
+      case 'manual':
+        dialog(
+          'ورود فهرست دستی',
+          '<label>تا هزار IP عمومی، هر نشانی در یک خط<textarea name="value" required></textarea></label>',
+          'add',
+        );
+        break;
+      case 'range':
+        dialog(
+          'افزودن رنج',
+          input('value', 'رنج مجاز برای تست • CIDR') + '<p>با ثبت رنج، صف اسکن شروع می‌شود.</p>',
+          'scan',
+        );
+        break;
+      case 'import':
+        dialog(
+          'ورود تنظیمات خصوصی',
+          '<p>فایل رمزگذاری‌شده و کلید بازکردن آن را وارد کنید. همهٔ سرورها در حالت فقط گزارش بارگذاری می‌شوند.</p><label>فایل پروفایل<input type="file" name="file" required></label>' +
+            input('key', 'کلید ورود', '', 'password'),
+          'profile',
+        );
+        break;
+    }
+  }, b);
+});
+document.addEventListener('change', (e) => {
+  if (page === 'reports' && ['filter', 'days'].includes(e.target.name)) {
+    if (e.target.name === 'days') days = Number(e.target.value);
+    else filter = e.target.value;
+    safe(() => load());
+  }
+});
+document.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const form = e.target,
+    d = Object.fromEntries(new FormData(form));
+  safe(async () => {
+    switch (form.getAttribute('id')) {
+      case 'login':
+        csrf = (await api('login', d)).csrf;
+        form.reset();
+        await load(true);
+        break;
+      case 'profile': {
+        let profile;
+        try {
+          const bytes = new Uint8Array(await d.file.arrayBuffer());
+          const key = await crypto.subtle.importKey(
+            'raw',
+            Uint8Array.from(atob(d.key.trim()), (c) => c.charCodeAt(0)),
+            'AES-GCM',
+            false,
+            ['decrypt'],
+          );
+          profile = JSON.parse(
+            new TextDecoder().decode(
+              await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12)),
+            ),
+          );
+        } catch {
+          throw Error('فایل یا کلید تنظیمات صحیح نیست.');
+        }
+        await act('profile', { profile });
+        break;
+      }
+      case 'nodeForm':
+        if (
+          d.mode === 'live' &&
+          !confirm('آزمون اتصال انجام می‌شود. در صورت موفقیت عملیات خودکار برای این سرور فعال شود؟')
+        )
+          return;
+        await act('node', { id: d.id, node: { ...d, hosts: d.hosts.trim().split(/\r?\n/) } });
+        break;
+      case 'connections':
+        if (!confirm('اتصال‌ها ذخیره و سرورهای خودکار به حالت فقط گزارش برگردند؟')) return;
+        d.zones = Array.from(form.querySelectorAll('.zone'), (_, i) => ({
+          domain: d['domain' + i],
+          id: d['zone' + i],
+          token: d['token' + i],
+        }));
+        await act('connections', d);
+        break;
+      case 'add':
+      case 'scan':
+        await act('cdn', { cmd: form.id, value: d.value });
+        break;
+    }
+  }, e.submitter);
+});
+safe(async () => {
+  csrf = (await api('session')).csrf;
+  await load(true);
+});
+setInterval(() => {
+  if (
+    csrf &&
+    !document.hidden &&
+    !busy &&
+    !modal.open &&
+    page !== 'settings' &&
+    !document.activeElement.matches('select,input,textarea')
+  )
+    load().catch((e) => toast(e.message, true));
+}, 15000);

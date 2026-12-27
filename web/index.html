@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-type="software">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="page-type" content="software" />
+    <meta name="site-kind" content="software" />
+    <meta name="description" content="مدیریت سرورها، شبکه‌های پایش و وضعیت ترافیک" />
+    <title>نبض شبکه | مدیریت پایش</title>
+    <link rel="stylesheet" href="/panel.css" />
+    <script defer src="/panel.js"></script>
+  </head>
+  <body>
+    <svg class="defs" aria-hidden="true">
+      <symbol id="mark" viewBox="0 0 40 40">
+        <path
+          d="M3 21H11L16 8L23 32L28 18L31 21H37"
+          fill="none"
+          stroke="currentColor"
+          stroke-linejoin="round"
+          stroke-linecap="round"
+          stroke-width="3.6"
+        />
+      </symbol>
+    </svg>
+    <section id="gate" hidden>
+      <form id="login">
+        <svg class="logo"><use href="#mark" /></svg>
+        <h1>نبض شبکه</h1>
+        <p>برای مدیریت سرورها و CDN وارد شوید.</p>
+        <label>رمز پنل<input type="password" name="password" autocomplete="current-password" required /></label>
+        <button class="primary">ورود به پنل</button>
+      </form>
+    </section>
+    <div id="shell" hidden>
+      <a href="#content" class="skip">رفتن به محتوا</a>
+      <aside>
+        <div class="brand">
+          <svg class="logo"><use href="#mark" /></svg>نبض شبکه
+        </div>
+        <nav id="nav" aria-label="بخش‌ها"></nav>
+        <button data-do="logout" id="logout">خروج از حساب</button>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <small id="kicker">پایش زیرساخت</small>
+            <h1 id="title"></h1>
+          </div>
+          <div class="row">
+            <span id="beat"></span><button id="refresh" data-do="refresh" aria-label="تازه‌سازی">↻</button>
+          </div>
+        </header>
+        <div id="content" tabindex="-1"></div>
+      </main>
+    </div>
+    <dialog id="dialog"><div id="modal"></div></dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

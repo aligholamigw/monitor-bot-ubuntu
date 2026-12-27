@@ -1,0 +1,58 @@
+<?php
+declare(strict_types=1);
+umask(0077);
+ini_set('display_errors','0');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
+header("Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'");
+header('Referrer-Policy: no-referrer');
+$host=$_SERVER['HTTP_HOST']??'';
+if (PHP_SAPI!=='cli-server' || !in_array($_SERVER['REMOTE_ADDR'],['127.0.0.1','::1'],true)
+    || !preg_match('/^(127\.0\.0\.1|localhost):[0-9]{1,5}$/D',$host)) { http_response_code(403); exit; }
+$path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+$assets=['/'=>'text/html; charset=utf-8','/panel.js'=>'application/javascript','/panel.css'=>'text/css','/vazirmatn.woff2'=>'font/woff2'];
+if (isset($assets[$path])) {
+    header('Content-Type: '.$assets[$path]); readfile(__DIR__.($path==='/'?'/index.html':$path)); exit;
+}
+header('Content-Type: application/json; charset=utf-8');
+function respond(array $reply,int $code=200): never {
+    http_response_code($code);
+    echo json_encode($reply,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); exit;
+}
+if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!=='http://'.$host
+    || ($_SERVER['CONTENT_TYPE']??'')!=='application/json' || (int)($_SERVER['CONTENT_LENGTH']??0)>131072) {
+    respond(['error'=>'درخواست مجاز نیست.'],403);
+}
+require dirname(__DIR__).'/src/bootstrap.php';
+try {
+    [$config]=application();
+    $db=new FleetStore($config);
+    $d=json_decode(file_get_contents('php://input',false,null,0,131073),true,24,JSON_THROW_ON_ERROR);
+    $action=$d['action']??'';
+    session_name('monitor_fleet');
+    ini_set('session.use_strict_mode','1');
+    session_save_path($config['data_dir']);
+    session_start(['cookie_httponly'=>true,'cookie_samesite'=>'Strict','gc_maxlifetime'=>3600]);
+    if ($action==='login') {
+        $attempts=array_values(array_filter($db->get('attempts'),fn($x)=>$x>time()-300));
+        ensureFleet(count($attempts)<8,'تلاش زیاد بود. پنج دقیقه صبر کنید.');
+        $hash=trim(file_get_contents(dirname($config['fleet_key']).'/web.hash'));
+        if (!password_verify($d['password']??'',$hash)) {
+            $db->set('attempts',[...$attempts,time()]); respond(['error'=>'رمز ورود نادرست است.'],401);
+        }
+        $db->set('attempts',[]); session_regenerate_id(true);
+        $_SESSION=['start'=>time(),'last'=>time(),'csrf'=>bin2hex(random_bytes(24)),'version'=>hash('sha256',$hash)];
+    }
+    if (time()-($_SESSION['last']??0)>3600 || time()-($_SESSION['start']??0)>28800
+        || ($_SESSION['version']??'')!==hash('sha256',trim(file_get_contents(dirname($config['fleet_key']).'/web.hash')))) {
+        respond(['error'=>'وارد حساب شوید.'],401);
+    }
+    $_SESSION['last']=time();
+    if ($action==='session' || $action==='login') { respond(['csrf'=>$_SESSION['csrf']]); }
+    ensureFleet(hash_equals($_SESSION['csrf'],$_SERVER['HTTP_X_CSRF']??''),'نشست معتبر نیست.');
+    if ($action==='logout') { session_destroy(); respond(['ok'=>true]); }
+    session_write_close();
+    respond((new FleetPanel($db))->run($action,$d));
+} catch(Throwable $e) {
+    respond(['error'=>$e->getMessage()==='BUSY'?'ربات مشغول است. چند ثانیه دیگر تلاش کنید.':FleetEngine::error($e)],400);
+}
