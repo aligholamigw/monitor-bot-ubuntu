@@ -11,7 +11,9 @@ final class ServerInventory
         $this->ssh=$ssh??new InventorySsh($db->base['data_dir'].'/inventory-keys');
         $this->db->db->exec('CREATE TABLE IF NOT EXISTS inventory_hosts (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL,
-            host_key TEXT NOT NULL, added INTEGER NOT NULL, UNIQUE(ip,port,user))');
+            host_key TEXT NOT NULL, added INTEGER NOT NULL, UNIQUE(ip,port,user));
+            CREATE TABLE IF NOT EXISTS inventory_layout (
+                host TEXT PRIMARY KEY, panel INTEGER NOT NULL CHECK(panel IN (1,2)), position INTEGER NOT NULL)');
     }
 
     private static function name(mixed $name): string
@@ -57,12 +59,43 @@ final class ServerInventory
         return $host;
     }
 
+    private function hosts(): array
+    {
+        return $this->db->sql('SELECT h.id,h.name,h.ip,h.port,h.user,h.added,COALESCE(l.panel,1) AS panel
+            FROM inventory_hosts h LEFT JOIN inventory_layout l ON l.host=h.id
+            ORDER BY panel,l.position IS NULL,l.position,h.added DESC,h.id')->fetchAll();
+    }
+
+    private function move(array $input): array
+    {
+        $panel=filter_var($input['panel']??null,FILTER_VALIDATE_INT);
+        ensureFleet(in_array($panel,[1,2],true),'پنل مقصد معتبر نیست.');
+        $db=$this->db->db;
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $id=$this->get($input['id']??null)['id'];
+            $before=$input['before']??null;
+            $order=array_column(array_filter($this->hosts(),fn($h)=>$h['panel']===$panel && $h['id']!==$id),'id');
+            $index=$before===null?count($order):array_search($before,$order,true);
+            ensureFleet($index!==false,'ترتیب سرورها تغییر کرده است. فهرست را تازه کنید.');
+            array_splice($order,$index,0,[$id]);
+            $save=$db->prepare('INSERT INTO inventory_layout(host,panel,position) VALUES(?,?,?)
+                ON CONFLICT(host) DO UPDATE SET panel=excluded.panel,position=excluded.position');
+            foreach ($order as $position=>$host) { $save->execute([$host,$panel,$position]); }
+            $db->exec('COMMIT');
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK');
+            throw $error;
+        }
+        return ['hosts'=>$this->hosts()];
+    }
+
     public function run(string $action,array $input,string $owner): array
     {
         if ($action==='inventory-list') {
-            return ['hosts'=>array_map(self::visible(...),$this->db->sql(
-                'SELECT id,name,ip,port,user,added FROM inventory_hosts ORDER BY added DESC,id')->fetchAll())];
+            return ['hosts'=>$this->hosts()];
         }
+        if ($action==='inventory-move') { return $this->move($input); }
         if ($action==='inventory-inspect') {
             $host=self::host($input);
             $this->requireUnique($host);
@@ -82,6 +115,7 @@ final class ServerInventory
         if ($action==='inventory-remove') {
             $host=$this->get($input['id']??null);
             $this->ssh->forgetKey($host['id']);
+            $this->db->sql('DELETE FROM inventory_layout WHERE host=?',[$host['id']]);
             $this->db->sql('DELETE FROM inventory_hosts WHERE id=?',[$host['id']]);
             return ['ok'=>true];
         }

@@ -11,6 +11,21 @@ final class FleetEngine {
     use FleetSignals, FleetRecovery, FleetFloatingSync, FleetFastEdge, FleetPasarGuard;
     const WORKERS=['mci-thr','mkh-thr','rightel','mtn-mashhad','mtn-asiatech'];
     public function __construct(public FleetStore $db,public FleetApi $api) {}
+    public static function domainAwaiting(array $n,array $st): bool {
+        return !empty($n['domainPending']) && ($st['domain_verified']??null)!==$n['domainPending'];
+    }
+    private static function domainSampleReady(array $n,array $signal,int $now): bool {
+        $move=$n['domainPending'];
+        if ($signal['ip']!==$move['ip']) { return false; }
+        $ready=[];
+        foreach ($signal['rows'] as $row) {
+            if (($row['ip']??'')!==$move['ip']) { continue; }
+            foreach (array_values($row['sample_times']) as $i=>$sample) {
+                if ($row['values'][$i]!=='missing' && $sample>max($move['at'],$now-180)) { $ready[$row['host']]=true; }
+            }
+        }
+        return !array_diff($n['hosts'],array_keys($ready));
+    }
     public static function error(Throwable $e): string {
         return $e instanceof FleetError ? $e->getMessage() : ($e instanceof HttpFailure?'HTTP '.$e->status.' / cURL '.$e->curlCode:'پاسخ یا اتصال معتبر نیست.');
     }
@@ -131,6 +146,7 @@ final class FleetEngine {
             $api->patch($n,$a['id'],$job['new']);
             ensureFleet($api->record($n)['content']===$job['new'],'بازخوانی DNS تأیید نشد.');
         }
+        $db->set('dns:'.$id,['domain'=>$n['dns'],'ip'=>$job['new'],'at'=>time()]);
         $st['grace']=time()+max(600,180+(int)($a['ttl']??0)); $st['streak']=0; $st['low']=0;
         $st['lastChange']=time(); $st['newIp']=$job['new']; $st['last_rotated_ip']=$job['new'];
         unset($st['incident'],$st['error']);
@@ -174,6 +190,12 @@ final class FleetEngine {
             $decision='monitor';
             try {
                 $signal=self::signal($n,$feeds,$now);
+                if (self::domainAwaiting($n,$st) && self::domainSampleReady($n,$signal,$now)) {
+                    $st['domain_verified']=$n['domainPending'];
+                    $db->event($n['name'],'domain-ready','دامنه و IP جدید در پایش تأیید شدند.',false);
+                }
+                $domainWaiting=self::domainAwaiting($n,$st);
+                if ($domainWaiting) { $n['mode']='observe'; }
                 self::countRound($st,$signal,max($n['floor'],$st['grace']??0));
                 // Reach the primary IP even when the edge panel went down with the floating IP.
                 $rebootPending=(bool)$db->get('reboot:'.$id);
@@ -223,14 +245,15 @@ final class FleetEngine {
                 if ($pasarReason!==null && !$rebootPending && !$job && $n['mode']==='live') {
                     $this->queuePasarGuard($id,$n,$pasarReason,$now);
                 }
-                if (!$rebootPending && $pasarReason===null) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
+                if (!$domainWaiting && !$rebootPending && $pasarReason===null) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
                 $rebootPending=(bool)$db->get('reboot:'.$id);
                 $pgPending=!empty($db->get('pg:'.$id)['job']);
-                $likely=$pasarReason===null && !$pgPending && (self::filterConfirmed($st,$n,$now)
+                $likely=!$domainWaiting && $pasarReason===null && !$pgPending && (self::filterConfirmed($st,$n,$now)
                     || ($n['edge'] && self::targetedAfterReload($st,$now)));
                 $st['phase']=$phase;
                 $st['edge_error']=$edgeError;
                 $decision=match(true) {
+                    $domainWaiting=>'waiting_for_new_domain',
                     $rebootPending=>'waiting_for_reboot_restore',
                     $pasarReason!==null=>$pasarReason,
                     $pgPending=>'waiting_for_pasarguard',

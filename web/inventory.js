@@ -1,18 +1,29 @@
 'use strict';
 
 const hostView = {
-  hosts: [], stats: new Map(), pending: new Set(), query: '', offset: 0, checked: 0, loading: false,
-  controller: null, ticket: 0, available: false
+  hosts: [], stats: new Map(), errors: new Map(), history: new Map(), pending: new Set(),
+  query: '', offset: {1:0,2:0}, checked: 0, loading: false, controller: null, ticket: 0,
+  available: false, drag: null, batchSize: 0
 };
-const hostPageSize = 16;
+const hostPageSize = 8;
+const hostPanels = [1,2];
+const hostFolded = new Set((()=>{
+  try {
+    const stored=JSON.parse(localStorage.getItem('monitor-host-folded')||'[]');
+    return Array.isArray(stored)?stored.filter((key)=>typeof key==='string'):[];
+  } catch { return []; }
+})());
 let hostProof = null;
 let activeTerminal = null;
 let terminalAssets = null;
 
 const hostResult = (id) => hostView.hosts.find((host) => host.id === id);
-const hostMatches = () => hostView.hosts.filter((h) => [h.name,h.ip,h.user].some((s) =>
+const hostPanel = (host) => Number(host.panel)===2?2:1;
+const hostMatches = (panel) => hostView.hosts.filter((h) => hostPanel(h)===panel && [h.name,h.ip,h.user].some((s) =>
   s.toLocaleLowerCase().includes(hostView.query.toLocaleLowerCase())));
-const visibleHosts = () => hostMatches().slice(hostView.offset,hostView.offset+hostPageSize);
+const visibleHosts = (panel) => hostMatches(panel).slice(hostView.offset[panel],hostView.offset[panel]+hostPageSize);
+const sampledHosts = () => hostPanels.filter((panel)=>!hostFolded.has('panel-'+panel))
+  .flatMap(visibleHosts).filter((host)=>!hostFolded.has(host.id));
 const hostIsVisible = () => page === 'hosts' && !!csrf && !document.hidden && !$('#shell').hidden;
 
 function hostRate(bytes) {
@@ -32,17 +43,44 @@ function hostUptime(seconds) {
 function hostRing(label,value,tone) {
   const fill = Number.isFinite(value) ? Math.max(0,Math.min(100,value)) : 0;
   const display = Number.isFinite(value) ? num(value)+'٪' : '—';
-  return '<div class="host-meter"><div class="host-gauge '+tone+'" style="--meter:'+fill+'%" role="img" aria-label="'+
+  const level=fill>=90?' critical':fill>=75?' elevated':'';
+  return '<div class="host-meter"><div class="host-gauge '+tone+level+'" style="--meter:'+fill+'%" role="img" aria-label="'+
     esc(label+' '+display)+'"><strong>'+ltr(display)+'</strong></div><span>'+label+'</span></div>';
+}
+
+function hostTrend(id) {
+  const history=hostView.history.get(id) || [];
+  if (history.length<2) return '';
+  const start=history[0].at;
+  const elapsed=Math.max(1,history.at(-1).at-start);
+  const series=(metric)=>history.map((point)=>
+    ((point.at-start)*240/elapsed).toFixed(1)+','+(29-point[metric]*0.25).toFixed(1)).join(' ');
+  return '<div class="host-trend"><svg viewBox="0 0 240 32" preserveAspectRatio="none" role="img" aria-label="روند کوتاه پردازنده و رم">'+
+    '<path d="M0 30H240"/><polyline class="cpu" points="'+series('cpu')+'"/><polyline class="ram" points="'+series('ram')+'"/>'+
+    '</svg></div>';
+}
+
+function hostFoldButton(key,closed,label) {
+  return '<button type="button" class="host-expand" data-do="inventory-fold" data-id="'+esc(key)+
+    '" aria-label="'+esc((closed?'باز کردن ':'جمع کردن ')+label)+'" aria-expanded="'+(!closed)+'">'+
+    (closed?'‹':'⌄')+'</button>';
 }
 
 function hostCard(host) {
   const sample = hostView.stats.get(host.id) || {};
-  const status = hostView.pending.has(host.id) ? tag('در حال دریافت','warn')
-    : sample.error ? tag('خطای اتصال','bad') : sample.at ? tag('متصل','good') : tag('در انتظار');
-  return `<article class="host-card">
-    <div class="host-card-top"><div><h3>${esc(host.name)}</h3><small>${ltr(host.user+'@'+host.ip+' · '+host.port)}</small></div>${status}</div>
-    <div class="host-card-usage">
+  const pending=hostView.pending.has(host.id);
+  const error=hostView.errors.get(host.id);
+  const closed=hostFolded.has(host.id);
+  const age=sample.at?Math.max(0,Math.floor(Date.now()/1000)-sample.at):null;
+  const status = !sample.at && pending ? tag('در حال دریافت','warn')
+    : error ? tag('خطای اتصال','bad') : age===null ? tag('در انتظار') : age>70 ? tag('نمونهٔ قدیمی','warn') : tag('متصل','good');
+  return `<article class="host-card ${pending?'is-updating':''} ${closed?'is-folded':''}" data-host-id="${esc(host.id)}" aria-busy="${pending}">
+    <div class="host-card-top">
+      <button type="button" class="host-grip" draggable="true" data-drag-host="${esc(host.id)}" data-do="inventory-edit" data-id="${esc(host.id)}" aria-label="جابه‌جایی یا مدیریت ${esc(host.name)}">⠿</button>
+      <div class="host-identity"><h3>${esc(host.name)}</h3><small>${ltr(host.ip+' · '+host.port)}</small></div>
+      ${status}${hostFoldButton(host.id,closed,host.name)}
+    </div>
+    ${closed?'':`<div class="host-card-usage ${pending && !sample.at?'host-skeleton':''}">
       <div class="host-meters">${hostRing('پردازنده',sample.cpu,'cpu')}${hostRing('رم',sample.ram,'ram')}</div>
       <dl class="host-rates">
         <div><dt>↓ دریافت</dt><dd>${ltr(hostRate(sample.rx))}</dd></div>
@@ -51,28 +89,41 @@ function hostCard(host) {
         <div><dt>نوشتن دیسک</dt><dd>${ltr(hostRate(sample.write))}</dd></div>
       </dl>
     </div>
-    <div class="host-card-note">${sample.error ? esc(sample.error) : 'زمان روشن‌بودن ' + hostUptime(sample.uptime) +
-      (sample.at ? ' · '+date(sample.at,false) : '')}</div>
+    ${hostTrend(host.id)}
+    <div class="host-card-note ${error?'bad':''}">${error ? esc(error)+(sample.at?' · آخرین نمونه '+date(sample.at,false):'')
+      : 'زمان روشن‌بودن ' + hostUptime(sample.uptime) + (sample.at ? ' · '+date(sample.at,false) : '')}</div>
     <div class="host-card-actions">
       ${btn('ورود SSH','inventory-terminal',host.id,'primary')}
       ${btn('تازه‌سازی','inventory-one',host.id)}${btn('مدیریت','inventory-edit',host.id)}
-    </div>
+    </div>`}
   </article>`;
 }
 
-function hostCards() {
-  const matches=hostMatches();
-  const hosts=visibleHosts();
-  if (!hosts.length) {
-    return '<div class="host-empty"><h2>'+(hostView.loading?'در حال خواندن فهرست سرورها':
-      matches.length?'صفحه خالی است':hostView.hosts.length?'سروری با این جست‌وجو پیدا نشد':'هنوز سروری ثبت نشده است')+'</h2>'+
-      (!hostView.loading && !hostView.hosts.length?'<p>اتصال SSH یک سرور لینوکسی را ثبت کنید تا کارت آمار آن اینجا نمایش داده شود.</p>':'')+'</div>';
-  }
+function hostGroup(panel) {
+  const matches=hostMatches(panel);
+  const hosts=visibleHosts(panel);
+  const closed=hostFolded.has('panel-'+panel);
+  const offset=hostView.offset[panel];
+  const name='پنل '+num(panel);
+  const connected=matches.filter((h)=>!hostView.errors.has(h.id) && Date.now()/1000-(hostView.stats.get(h.id)?.at||0)<=70).length;
   const paging=matches.length>hostPageSize?'<div class="host-pages">'+
-    (hostView.offset?btn('قبلی','inventory-prev'):'')+
-    '<span>'+num(hostView.offset+1)+' تا '+num(hostView.offset+hosts.length)+' از '+num(matches.length)+'</span>'+
-    (hostView.offset+hosts.length<matches.length?btn('بعدی','inventory-next'):'')+'</div>':'';
-  return '<div class="host-grid">'+hosts.map(hostCard).join('')+'</div>'+paging;
+    (offset?btn('قبلی','inventory-prev',panel):'')+
+    '<span>'+num(offset+1)+' تا '+num(offset+hosts.length)+' از '+num(matches.length)+'</span>'+
+    (offset+hosts.length<matches.length?btn('بعدی','inventory-next',panel):'')+'</div>':'';
+  const content=hosts.length?'<div class="host-grid">'+hosts.map(hostCard).join('')+'</div>'+paging:
+    '<div class="host-drop-empty">'+(hostView.query?'نتیجه‌ای در این پنل نیست':'سرور را به این بخش بکشید')+'</div>';
+  return `<section class="host-group" data-host-group="${panel}">
+    <header class="host-group-head"><div><h2>${name}</h2><span>${num(matches.length)} سرور · ${num(connected)} متصل</span></div>
+    ${hostFoldButton('panel-'+panel,closed,name)}</header>${closed?'':content}</section>`;
+}
+
+function hostCards() {
+  if (hostView.loading && !hostView.hosts.length) {
+    return '<div class="host-layout" role="status" aria-label="در حال دریافت فهرست">'+hostPanels.map(()=>
+      '<div class="host-group host-list-skeleton"><i></i><i></i><i></i></div>').join('')+'</div>';
+  }
+  const empty=!hostView.hosts.length?'<div class="host-empty"><h2>هنوز سروری ثبت نشده است</h2></div>':'';
+  return empty+'<div class="host-layout">'+hostPanels.map(hostGroup).join('')+'</div>';
 }
 
 function inventoryPage() {
@@ -82,12 +133,13 @@ function inventoryPage() {
     <div class="host-toolbar"><label><span>جست‌وجوی سرور</span><input id="host-search" type="search" autocomplete="off" placeholder="نام یا آدرس IP" value="${esc(hostView.query)}"></label>
       <span id="host-count">${num(hostView.hosts.length)} سرور</span>
       <span id="host-activity" role="status"></span></div>
+    <div id="host-loadmeter" hidden></div>
     <div id="host-results">${hostCards()}</div>
   </section>`;
 }
 
 function drawHosts() {
-  if (page!=='hosts' || !$('#host-results')) return;
+  if (page!=='hosts' || !$('#host-results') || hostView.drag) return;
   const focused=$('#host-results').contains(document.activeElement)?document.activeElement.dataset:null;
   $('#host-results').innerHTML=hostCards();
   if (focused?.do) {
@@ -96,8 +148,12 @@ function drawHosts() {
     target?.focus({preventScroll:true});
   }
   $('#host-count').textContent=num(hostView.hosts.length)+' سرور';
-  $('#host-activity').textContent=hostView.pending.size ? 'در حال نمونه‌گیری'
+  $('#host-activity').textContent=hostView.pending.size ? 'دریافت آمار · '+num(hostView.batchSize-hostView.pending.size)+' از '+num(hostView.batchSize)
     : hostView.checked ? 'آخرین بررسی '+date(hostView.checked,false) : '';
+  const meter=$('#host-loadmeter');
+  meter.hidden=!hostView.pending.size;
+  meter.innerHTML=hostView.pending.size?'<progress aria-label="پیشرفت دریافت آمار" value="'+
+    (hostView.batchSize-hostView.pending.size)+'" max="'+hostView.batchSize+'"></progress>':'';
 }
 
 function stopHostReads() {
@@ -107,12 +163,13 @@ function stopHostReads() {
   hostView.pending.clear();
 }
 
-async function refreshHosts(ids = visibleHosts().map((host)=>host.id)) {
-  if (!hostIsVisible() || !ids.length) return;
+async function refreshHosts(ids = sampledHosts().map((host)=>host.id)) {
+  if (!hostIsVisible() || !ids.length || hostView.drag) return;
   stopHostReads();
   const ticket=hostView.ticket;
   const controller=new AbortController();
   hostView.controller=controller;
+  hostView.batchSize=ids.length;
   hostView.pending=new Set(ids);
   drawHosts();
   try {
@@ -122,13 +179,21 @@ async function refreshHosts(ids = visibleHosts().map((host)=>host.id)) {
         const response=await api('inventory-sample',{ids:batch},controller.signal);
         if (ticket!==hostView.ticket || !hostIsVisible()) return;
         for (const id of batch) {
-          hostView.stats.set(id,response.samples[id] || {error:'نمونه‌ای دریافت نشد.'});
+          const sample=response.samples[id];
+          if (sample && !sample.error) {
+            hostView.stats.set(id,sample);
+            hostView.errors.delete(id);
+            const history=hostView.history.get(id) || [];
+            if (history.at(-1)?.at!==sample.at && Number.isFinite(sample.cpu) && Number.isFinite(sample.ram)) {
+              hostView.history.set(id,[...history.slice(-11),sample]);
+            }
+          } else hostView.errors.set(id,sample?.error || 'نمونه‌ای دریافت نشد.');
           hostView.pending.delete(id);
         }
       } catch (error) {
         if (controller.signal.aborted || ticket!==hostView.ticket) return;
         for (const id of batch) {
-          hostView.stats.set(id,{error:error.message});
+          hostView.errors.set(id,error.message);
           hostView.pending.delete(id);
         }
       }
@@ -155,7 +220,7 @@ async function openInventory() {
     if (page!=='hosts' || ticket!==hostView.ticket) return;
     hostView.hosts=result.hosts;
     hostView.available=true;
-    hostView.offset=0;
+    hostView.offset={1:0,2:0};
     hostView.loading=false;
     drawHosts();
     refreshHosts();
@@ -171,7 +236,7 @@ let hostSearchTimer;
 document.addEventListener('input',(e)=>{
   if (e.target.id!=='host-search') return;
   hostView.query=e.target.value.trim();
-  hostView.offset=0;
+  hostView.offset={1:0,2:0};
   stopHostReads();
   drawHosts();
   clearTimeout(hostSearchTimer);
@@ -186,6 +251,62 @@ document.addEventListener('visibilitychange',()=>{
 setInterval(()=>{
   if (hostIsVisible() && hostView.available && !modal.open && !hostView.controller) refreshHosts();
 },25000);
+
+async function moveHost(id,panel,before=null) {
+  stopHostReads();
+  const result=await api('inventory-move',{id,panel,before});
+  hostView.hosts=result.hosts;
+  for (const group of hostPanels) {
+    if (hostView.offset[group]>=hostMatches(group).length) hostView.offset[group]=0;
+  }
+  modal.close();
+  drawHosts();
+  refreshHosts(sampledHosts().filter((h)=>!hostView.stats.has(h.id)).map((h)=>h.id));
+}
+
+function clearHostDrop() {
+  for (const el of document.querySelectorAll('.host-drop-target,.host-drop-before,.host-dragging')) {
+    el.classList.remove('host-drop-target','host-drop-before','host-dragging');
+  }
+}
+document.addEventListener('dragstart',(event)=>{
+  const handle=event.target.closest('[data-drag-host]');
+  if (!handle || page!=='hosts') return;
+  hostView.drag=handle.dataset.dragHost;
+  stopHostReads();
+  event.dataTransfer.effectAllowed='move';
+  event.dataTransfer.setData('text/plain',hostView.drag);
+  handle.closest('.host-card').classList.add('host-dragging');
+});
+document.addEventListener('dragover',(event)=>{
+  const group=event.target.closest('[data-host-group]');
+  if (!hostView.drag || !group) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect='move';
+  for (const el of document.querySelectorAll('.host-drop-target,.host-drop-before')) {
+    el.classList.remove('host-drop-target','host-drop-before');
+  }
+  group.classList.add('host-drop-target');
+  const card=event.target.closest('[data-host-id]');
+  if (card?.dataset.hostId!==hostView.drag) card?.classList.add('host-drop-before');
+});
+document.addEventListener('drop',(event)=>{
+  const group=event.target.closest('[data-host-group]');
+  if (!hostView.drag || !group) return;
+  event.preventDefault();
+  const id=hostView.drag;
+  const before=event.target.closest('[data-host-id]')?.dataset.hostId||null;
+  hostView.drag=null;
+  clearHostDrop();
+  if (before===id) { refreshHosts(); return; }
+  safe(()=>moveHost(id,Number(group.dataset.hostGroup),before));
+});
+document.addEventListener('dragend',()=>{
+  if (!hostView.drag) return;
+  hostView.drag=null;
+  clearHostDrop();
+  refreshHosts();
+});
 
 function hostWizard(host={}) {
   hostProof=null;
@@ -218,24 +339,43 @@ function hostConfirm(proof) {
 async function hostAction(op,id) {
   const host=hostResult(id);
   switch (op) {
+    case 'inventory-fold':
+      const opening=hostFolded.has(id);
+      if (opening) hostFolded.delete(id); else hostFolded.add(id);
+      try { localStorage.setItem('monitor-host-folded',JSON.stringify([...hostFolded])); } catch {}
+      stopHostReads();
+      drawHosts();
+      if (opening) {
+        const ids=id.startsWith('panel-')?visibleHosts(Number(id.slice(6))).filter((h)=>!hostFolded.has(h.id)).map((h)=>h.id):[id];
+        refreshHosts(ids);
+      }
+      return;
+    case 'inventory-move-panel':
+      if (host) await moveHost(id,hostPanel(host)===1?2:1);
+      return;
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
     case 'inventory-one': refreshHosts([id]); return;
     case 'inventory-prev':
     case 'inventory-next':
-      hostView.offset+=op==='inventory-prev'?-hostPageSize:hostPageSize;
+      hostView.offset[id]+=op==='inventory-prev'?-hostPageSize:hostPageSize;
+      drawHosts();
       refreshHosts(); return;
     case 'inventory-edit':
       if (!host) return;
       dialog('مدیریت '+esc(host.name),`<form id="inventory-rename" class="host-form">
         <input type="hidden" name="id" value="${esc(id)}">
         <label>نام نمایشی<input name="name" value="${esc(host.name)}" maxlength="80" required></label>
-        <div class="actions"><button class="primary">ذخیرهٔ نام</button>${btn('حذف سرور','inventory-remove',id,'danger')}</div></form>`);
+        <div class="actions"><button class="primary">ذخیرهٔ نام</button>
+        ${btn('انتقال به پنل '+num(hostPanel(host)===1?2:1),'inventory-move-panel',id)}
+        ${btn('حذف سرور','inventory-remove',id,'danger')}</div></form>`);
       return;
     case 'inventory-remove':
       if (!host || !confirm('«'+host.name+'» و کلید محلی مانیتورینگ آن حذف شود؟')) return;
       await api(op,{id});
       hostView.stats.delete(id);
+      hostView.errors.delete(id);
+      hostView.history.delete(id);
       modal.close();
       await openInventory();
       return;

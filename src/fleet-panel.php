@@ -3,7 +3,7 @@ declare(strict_types=1);
 require_once __DIR__.'/fleet-engine.php';
 
 final class FleetPanel {
-    public function __construct(public FleetStore $db) {}
+    public function __construct(public FleetStore $db,private ?FleetApi $providedApi=null) {}
     public static function url(string $url,bool $edge=false): string {
         $url=rtrim(trim($url),'/');
         $pattern=$edge?'~^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$~D':'~^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/api/u/[a-zA-Z0-9_-]+/status(\?hours=1)?$~D';
@@ -76,13 +76,13 @@ final class FleetPanel {
             }
         }
     }
-    public function probe(array $n,FleetApi $api): string {
-        $inv=$api->inventory();
-        $server=$api->server($n,$inv);
-        $a=$api->record($n);
-        ensureFleet($server['ip']===$a['content'] || count(array_filter($inv['floats'],
-            fn($f)=>$f['ip']===$a['content'] && $f['server']===$server['id']))===1,
-            'IP فعلی رکورد به این سرور هتزنر متصل نیست.');
+    private static function ownsRecord(array $server,array $inv,string $ip): bool {
+        return $server['ip']===$ip || count(array_filter($inv['floats'],
+            fn($f)=>$f['ip']===$ip && $f['server']===$server['id'] && !$f['blocked']))===1;
+    }
+    public function probe(array $n,FleetApi $api,?array $context=null): string {
+        [$inv,$server,$a]=$context??$this->dnsContext($n,$api);
+        ensureFleet(self::ownsRecord($server,$inv,$a['content']),"IP رکورد ".$n['dns']." (".$a['content'].") به ".$server['name']." متصل نیست.");
         $feeds=[];
         foreach ($n['hosts'] as $h) {
             $p=explode(':',$h)[0]; $feeds[$p]??=$api->panel($p);
@@ -93,10 +93,28 @@ final class FleetPanel {
         $api->ssh($n,$server);
         return 'ارتباط هتزنر، مانیتورینگ، DNS و SSH تأیید شد.'.($n['edge']?' پنل ترافیک هم پاسخ داد.':'');
     }
+    private function dnsContext(array $n,FleetApi $api): array {
+        $inv=$api->inventory();
+        $server=$api->server($n,$inv);
+        return [$inv,$server,$api->record($n)];
+    }
+    private function domainMove(array $old,array $new,FleetApi $api,array $context): array {
+        [$inv,$server,$record]=$context;
+        ensureFleet($new['dns']!==$old['dns'] && $new['serverId']===$old['serverId'] && $new['name']===$old['name'],
+            'انتقال DNS فقط برای ساب‌دامین جدید روی همان سرور ثبت‌شده انجام می‌شود.');
+        $source=$api->record($old);
+        ensureFleet(self::ownsRecord($server,$inv,$source['content']),
+            'IP دامنهٔ قبلی روی همین سرور تأیید نشد. اتصال DNS و مالکیت شناور را بررسی کنید.');
+        return ['from'=>$old['dns'],'to'=>$new['dns'],'server'=>$server['name'],
+            'targetIp'=>$source['content'],'recordIp'=>$record['content'],'recordId'=>$record['id'],'sourceId'=>$source['id']];
+    }
     public function snapshot(array $c,array $input): array {
-        $db=$this->db; $states=[]; $jobs=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
+        $db=$this->db; $states=[]; $jobs=[]; $dnsRecords=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
         foreach($c['nodes'] as $id=>$n) {
             $states[$id]=$db->get('state:'.$id);
+            $states[$id]['domain_waiting']=FleetEngine::domainAwaiting($n,$states[$id]);
+            $cachedDns=$db->get('dns:'.$id);
+            if (($cachedDns['domain']??null)===$n['dns']) { $dnsRecords[$id]=$cachedDns; }
             $pg=$db->get('pg:'.$id);
             $states[$id]['pasarguard']=['phase'=>$pg['job']['phase']??null,'last'=>$pg['last']??null,'swap'=>$pg['swap']??null];
             $states[$id]['floating_sync']=array_intersect_key($db->get('floats:'.$id),
@@ -105,7 +123,7 @@ final class FleetPanel {
             if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
         }
         $pool=FleetEngine::pool($inventory,$c['prefix'],$used);
-        $inventory['floats']=array_values(array_filter($inventory['floats']??[],fn($f)=>str_starts_with($f['name'],$c['prefix'])));
+        $inventory['floats']=array_values($inventory['floats']??[]);
         $base=$db->base;
         $state=(new Store($base['data_dir']))->read($base);
         $cdn=array_intersect_key($state,array_flip(['threshold','paused','dry_run','last_run','scan','manual']));
@@ -123,7 +141,7 @@ final class FleetPanel {
         $report=$db->report((int)($input['days']??14),(string)($input['filter']??''));
         $metrics=$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll();
         $pub=dirname($base['fleet_key']).'/id_ed25519.pub';
-        return compact('states','inventory','jobs','pool','cdn','report','metrics')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        return compact('states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -138,9 +156,26 @@ final class FleetPanel {
         }
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
+        $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='stock-dns' && $n) {
+            $cached=$db->get('dns:'.$id);
+            if (empty($d['force']) && ($cached['domain']??'')===$n['dns'] && time()-($cached['at']??0)<120 && empty($cached['error'])) {
+                return ['dns'=>$cached];
+            }
+            try {
+                $record=$api->record($n);
+                $cached=['domain'=>$n['dns'],'ip'=>$record['content'],'at'=>time()];
+            } catch (Throwable $error) {
+                $cached=['domain'=>$n['dns'],'error'=>FleetEngine::error($error),'at'=>time()];
+            }
+            $current=$db->get('dns:'.$id);
+            if ($db->settings()['revision']===$c['revision'] && ($current['at']??0)<=$cached['at']) {
+                $db->set('dns:'.$id,$cached);
+            }
+            return ['dns'=>$cached];
+        }
         if ($action==='probe') {
             ensureFleet((bool)$n,'ابتدا تنظیمات را ذخیره کنید.');
-            $api=new FleetApi($c,$base);
             $message=$this->probe($n,$api);
             if (!empty($n['pgToken'])) {
                 $api->pasarGuardNode($n);
@@ -153,12 +188,21 @@ final class FleetPanel {
             $inv=(new FleetApi($test,$base))->inventory();
             return ['servers'=>$inv['servers'],'message'=>count($inv['servers']).' سرور پیدا شد.'];
         }
-        if ($action==='node' && ($d['node']['mode']??'')==='live') {
-            $this->probe(self::node($d['node'],$n??[]),new FleetApi($c,$base));
+        if ($action==='node' && ($d['node']['mode']??'')==='live' && !isset($d['domainMove'])) {
+            $new=self::node($d['node'],$n??[]);
+            $context=$this->dnsContext($new,$api);
+            [$inv,$server,$record]=$context;
+            if ($n && $n['dns']!==$new['dns'] && !self::ownsRecord($server,$inv,$record['content'])) {
+                ensureFleet((int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
+                ensureFleet(!$db->get('job:'.$id) && !$db->get('reboot:'.$id),'ابتدا عملیات ناتمام را بررسی کنید.');
+                self::checkUnique(array_replace($c['nodes'],[$id=>$new]));
+                return ['domainMove'=>$this->domainMove($n,$new,$api,$context)];
+            }
+            $this->probe($new,$api,$context);
         }
-        return $db->locked(function() use ($db,$base,$action,$d,$id,$n,$c) {
+        return $db->locked(function() use ($db,$base,$action,$d,$id,$n,$c,$api) {
             ensureFleet($db->settings()['revision']===$c['revision'] && (int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
-            $api=new FleetApi($c,$base);
+            $move=null;
             if ($action==='refresh') {
                 (new FleetEngine($db,$api))->refreshPool();
                 return ['message'=>'مخزن از هتزنر دریافت شد.'];
@@ -242,6 +286,28 @@ final class FleetPanel {
                 if ($db->get('job:'.$id)) {
                     foreach (['serverId','dns','name','zone','hosts','edge','edgeUrl'] as $k) { ensureFleet($new[$k]===$n[$k],'ابتدا عملیات ناتمام را بررسی کنید.'); }
                 }
+                if (isset($d['domainMove'])) {
+                    ensureFleet($n && $new['mode']==='live' && !$db->get('job:'.$id)
+                        && ($d['confirmed']??false)===true && is_array($d['domainMove']),'تأیید انتقال DNS لازم است.');
+                    self::checkUnique(array_replace($c['nodes'],[$id=>$new]));
+                    $context=$this->dnsContext($new,$api);
+                    $move=$this->domainMove($n,$new,$api,$context);
+                    $expected=$d['domainMove'];
+                    $expectedRecordIp=$expected['recordIp']??'';
+                    $alreadyChanged=$move['recordIp']===$move['targetIp'];
+                    ensureFleet($move===$expected
+                        || ($alreadyChanged && array_replace($move,['recordIp'=>$expectedRecordIp])===$expected),
+                        'DNS یا مقصد تغییر کرده است. انتقال را دوباره بررسی کنید.');
+                    $api->ssh($new,$context[1]);
+                    if ($new['edge']) { $api->edge($new); }
+                    if (!$alreadyChanged) {
+                        $api->patch($new,$move['recordId'],$move['targetIp']);
+                        $readback=$api->record($new);
+                        ensureFleet($readback['id']===$move['recordId'] && $readback['content']===$move['targetIp'],
+                            'نتیجهٔ تغییر DNS تأیید نشد. دوباره وضعیت رکورد را بررسی کنید.');
+                    }
+                    $new['domainPending']=['ip'=>$move['targetIp'],'at'=>time()];
+                }
                 $c['nodes'][$id]=$new; $reset[]=$id;
             } elseif ($action==='remove' && $n) {
                 ensureFleet(!$db->get('job:'.$id) && !$db->get('reboot:'.$id),'عملیات ناتمام است.');
@@ -266,14 +332,19 @@ final class FleetPanel {
             try {
                 foreach ($reset as $key) {
                     $old=$db->get('state:'.$key);
-                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at',
-                        'last_reboot','outage_recovery','outage_service_at'])));
+                    $keep=$move===null?['grace','lastChange','newIp','alarm','restart_at','last_reboot','outage_recovery','outage_service_at','domain_verified']
+                        :['restart_at','last_reboot'];
+                    $db->set('state:'.$key,array_intersect_key($old,array_flip($keep)));
+                }
+                if ($move!==null) {
+                    $db->set('dns:'.$id,['domain'=>$move['to'],'ip'=>$move['targetIp'],'at'=>time()]);
+                    $db->event($n['name'],'domain-move','رکورد '.$move['to'].' روی '.$move['targetIp'].' تنظیم شد. در انتظار نمونهٔ تازهٔ مانیتورینگ.',false);
                 }
                 $db->saveSettings($c);
                 $db->event($n['name']??'Panel','control','تنظیمات ذخیره شد • '.$action,false);
                 $db->db->commit();
             } catch (Throwable $e) { $db->db->rollBack(); throw $e; }
-            return ['message'=>'تنظیمات ذخیره شد.'];
+            return ['message'=>$move===null?'تنظیمات ذخیره شد.':'دامنه منتقل شد. عملیات خودکار پس از تأیید نمونهٔ تازه شروع می‌شود.'];
         });
     }
 }

@@ -367,7 +367,50 @@ $trace='';
 foreach (glob($dir.'/diagnostics/*.jsonl') as $file) { $trace.=file_get_contents($file); }
 checkFleet($failed && $api->restarts===2 && str_contains($trace,'"kind":"restart-error"') && str_contains($trace,'"event":"fleet.round"')
     && !str_contains($trace,'sample-secret'),'restart failure and monitor rounds logged without exposing fixture secret');
-unset($db,$engine);
+
+class DomainDemoApi extends DemoApi {
+    public string $other='1.1.1.2';
+    public function record(array $n): array {
+        return $n['dns']==='a.example.com'?['id'=>'source','content'=>'1.1.1.1']:['id'=>'destination','content'=>$this->other];
+    }
+    public function patch(array $n,string $id,string $ip): void {
+        if ($n['dns']!=='b.example.com' || $id!=='destination') { throw new RuntimeException('wrong DNS destination'); }
+        $this->patches++; $this->other=$ip;
+    }
+}
+$c=$db->settings();
+$c['nodes']['demo']=$node;
+$db->saveSettings($c);
+$c=$db->settings();
+$changeApi=new DomainDemoApi($c,$base);
+$ui=new FleetPanel($db,$changeApi);
+$draft=['id'=>'demo','node'=>array_replace($node,['dns'=>'b.example.com','hosts'=>['p1:b.example.com']]),'revision'=>$c['revision']];
+$preview=$ui->run('node',$draft)['domainMove'];
+checkFleet($preview['targetIp']==='1.1.1.1' && $preview['recordIp']==='1.1.1.2' && !$changeApi->patches
+    && $db->settings()['nodes']['demo']['dns']==='a.example.com','moving domain shows an ownership-checked preview before any write');
+$blocked=false;
+try { $ui->run('node',$draft+['domainMove'=>$preview]); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && !$changeApi->patches,'domain transfer cannot proceed without explicit confirmation');
+$changeApi->other='1.1.1.5';
+$blocked=false;
+try { $ui->run('node',$draft+['domainMove'=>$preview,'confirmed'=>true]); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && !$changeApi->patches,'destination changed since preview so DNS write is denied');
+$changeApi->other='1.1.1.2';
+$ui->run('node',$draft+['domainMove'=>$preview,'confirmed'=>true]);
+$c=$db->settings(); $new=$c['nodes']['demo'];
+checkFleet($changeApi->patches===1 && $changeApi->other==='1.1.1.1' && $new['dns']==='b.example.com'
+    && $db->get('dns:demo')['ip']==='1.1.1.1' && FleetEngine::domainAwaiting($new,[]),
+    'confirmed domain transfer updates only the new A record and holds automatic actions');
+$changeApi->cfg=$c;
+$engine=new FleetEngine($db,$changeApi);
+$at=$new['domainPending']['at'];
+$oldSample=sample($at-1); $oldSample['p1']['configs'][0]['address']='b.example.com';
+$engine->tick($oldSample,$at+3);
+checkFleet(FleetEngine::domainAwaiting($new,$db->get('state:demo')) && !$changeApi->assigns,'pre-transfer samples cannot release the hold');
+$freshSample=sample($at+5,array_fill(0,5,'ok')); $freshSample['p1']['configs'][0]['address']='b.example.com';
+$engine->tick($freshSample,$at+5);
+checkFleet(!FleetEngine::domainAwaiting($new,$db->get('state:demo')),'fresh matching monitor IP releases automatic action hold');
+unset($ui,$db,$engine);
 foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
 rmdir($dir.'/diagnostics');
 foreach(glob($dir.'/*') as $file) { unlink($file); }

@@ -66,10 +66,17 @@ $rows=$db->sql('SELECT * FROM inventory_hosts')->fetchAll();
 inventoryCheck($fixture->calls===['inspect','key','setup','sample'] && !str_contains(json_encode($rows),'example-not-stored'),
     'registration validates restricted sampling and never stores password');
 $list=$panel->run('inventory-list',[],'fixture');
-inventoryCheck($list['hosts']===[array_diff_key($rows[0],['host_key'=>true])] && count($fixture->calls)===4,
+inventoryCheck($list['hosts']===[array_diff_key($rows[0],['host_key'=>true])+['panel'=>1]] && count($fixture->calls)===4,
     'listing hosts makes no SSH calls and returns no host key');
 $panel->run('inventory-sample',['ids'=>[$id]],'fixture');
 inventoryCheck(end($fixture->calls)==='sample','on-demand sample invokes SSH');
+$other=$panel->run('inventory-enroll',array_replace($enroll,['ip'=>'192.0.2.10','confirmed'=>true]),'fixture')['host']['id'];
+$bytes=count($fixture->calls);
+$panel->run('inventory-move',['id'=>$other,'panel'=>2],'fixture');
+$ordered=$panel->run('inventory-move',['id'=>$id,'panel'=>2,'before'=>$other],'fixture')['hosts'];
+inventoryCheck(array_column($ordered,'id')===[$id,$other] && array_column($ordered,'panel')===[2,2]
+    && count($fixture->calls)===$bytes,'panel grouping and order are saved without SSH');
+$panel->run('inventory-remove',['id'=>$other],'fixture');
 $panel->run('inventory-remove',['id'=>$id],'fixture');
 inventoryCheck(end($fixture->calls)==='delete' && !$panel->run('inventory-list',[],'fixture')['hosts'],
     'removal destroys the local key and removes the host');

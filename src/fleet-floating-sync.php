@@ -66,6 +66,7 @@ trait FleetFloatingSync
                 || $this->db->get('reboot:'.$id)) { continue; }
             $data=$this->db->get('floats:'.$id);
             $state=$this->db->get('state:'.$id);
+            if (self::domainAwaiting($node,$state)) { continue; }
             $auditDue=($state['signal']??'')==='healthy' && $now-($state['at']??0)<=90
                 && $now-($data['audit_at']??0)>=self::FLOAT_AUDIT_INTERVAL && $now-($data['at']??0)>=300;
             if (($data['next']??0)>$now

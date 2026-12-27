@@ -99,7 +99,9 @@ let csrf = '',
   noticeTimer,
   seq = 0,
   detail = '',
-  editRevision;
+  editRevision,
+  domainDraft = null,
+  stockRequest = 0;
 const modal = $('#dialog');
 function toast(text, error = false) {
   const el = $('#toast');
@@ -242,7 +244,7 @@ function servers() {
       ltr(s.ip || '—'),
       sig(s) + '<small>' + esc(s.error ? 'نیاز به بررسی' : phases[s.phase] || '') + '</small>',
       ltr((s.streak || 0) + ' / ' + n.threshold),
-      tag(modes[n.mode], n.mode === 'live' ? 'good' : ''),
+      s.domain_waiting ? tag('در انتظار DNS','warn') : tag(modes[n.mode], n.mode === 'live' ? 'good' : ''),
       btn('جزئیات', 'detail', id) + ' ' + btn('تنظیمات', 'node', id) + (n.edge ? '' : ' ' + serverActions(id)),
     ];
   });
@@ -276,27 +278,65 @@ function servers() {
   );
 }
 function stock() {
-  const rows = (data.inventory.floats || []).map((f) => [
-    ltr(f.name),
-    ltr(f.ip),
-    ltr(f.zone),
-    data.pool.some((p) => p.id === f.id) ? tag('آزاد', 'good') : tag(f.server ? 'متصل' : 'کنار گذاشته'),
-    ltr(data.inventory.servers?.find((s) => s.id === f.server)?.name),
-  ]);
-  return card(
-    'شناورهای هتزنر',
-    '<p>پیشوند ' +
-      ltr(cfg.prefix) +
-      ' • ' +
-      num(data.pool.length) +
-      ' نشانی آماده • ' +
-      date(data.inventory.at) +
-      '</p>' +
-      (rows.length
-        ? table(['نام', 'IPv4', 'منطقه', 'وضعیت', 'سرور'], rows)
-        : '<div class="empty">شناور منطبق پیدا نشد. اتصال و پیشوند را بررسی کنید.</div>'),
-    btn('دریافت از هتزنر', 'inventory', '', 'primary') + btn('اتصال‌ها', 'settings'),
-  );
+  const floats=data.inventory.floats || [];
+  const eligible=new Set(data.pool.map((f)=>f.id));
+  const free=floats.filter((f)=>f.server===null && !f.blocked);
+  const restricted=floats.filter((f)=>f.server!==null ? !(f.server>0) : f.blocked);
+  const assigned=new Map();
+  for (const ip of floats.filter((f)=>f.server>0)) {
+    if (!assigned.has(ip.server)) assigned.set(ip.server,[]);
+    assigned.get(ip.server).push(ip);
+  }
+  const names=new Map((data.inventory.servers || []).map((s)=>[s.id,s]));
+  const nodes=new Map(entries().map(([id,n])=>[n.serverId,{id,node:n}]));
+  const line=(ip,status)=>`<li><span>${ltr(ip.name || '—')}<small>${ltr(ip.zone)}</small></span>
+    <strong>${ltr(ip.ip)}</strong><span>${status}</span></li>`;
+  const lines=(items,view)=>items.length?'<ul class="float-list">'+items.map(view).join('')+'</ul>'
+    :'<p class="float-empty">موردی در این بخش نیست.</p>';
+  const dnsList=data.dnsRecords || {};
+  const serverCards=[...assigned.entries()].sort(([a],[b])=>
+    (names.get(a)?.name || '').localeCompare(names.get(b)?.name || '')).map(([id,ips])=>{
+    const server=names.get(id);
+    const item=nodes.get(id);
+    const name=server?.name || item?.node.name || 'سرور '+id;
+    const dns=item ? dnsList[item.id] : null;
+    const fresh=dns?.ip && data.time-dns.at<=300;
+    let mapping='رکورد مرجع در تنظیمات این سرور ثبت نشده است.';
+    if (item) {
+      const location=ips.some((f)=>f.ip===dns?.ip) ? '' : dns?.ip===server?.ip ? ' · IP اصلی' : ' · خارج از شناورهای این سرور';
+      mapping=ltr(item.node.dns)+(fresh ? ' <span>←</span> '+ltr(dns.ip)+esc(location) :
+        ' · '+esc(dns?.error || (dns?.ip?'منتظر بازخوانی DNS':'در انتظار استعلام DNS')));
+    }
+    const sorted=[...ips].sort((a,b)=>Number(b.ip===dns?.ip)-Number(a.ip===dns?.ip) || a.ip.localeCompare(b.ip));
+    return card(ltr(name)+' '+tag(num(ips.length)+' شناور'),
+      '<p class="float-mapping">'+mapping+'</p>'+
+      lines(sorted,(ip)=>line(ip,fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
+        tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':''))));
+  }).join('');
+  return card('شناورهای هتزنر',
+    '<div class="float-overview"><span>آزاد <strong>'+num(free.length)+'</strong></span><span>آمادهٔ تعویض <strong>'+
+    num(eligible.size)+'</strong></span><span>متصل <strong>'+num([...assigned.values()].flat().length)+
+    '</strong></span><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
+    btn('بازخوانی هتزنر و DNS','inventory','','primary'))+
+    card('آی‌پی‌های آزاد',
+      lines(free,(ip)=>line(ip,eligible.has(ip.id)?tag('آمادهٔ تعویض','good'):
+        tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن'))))+
+    '<section class="float-section"><h2>اختصاص‌یافته به سرورها</h2><div class="float-grid">'+
+    (serverCards || '<p class="float-empty">شناور اختصاص‌یافته‌ای پیدا نشد.</p>')+'</div></section>'+
+    (restricted.length?card('خارج از دسترس',lines(restricted,(ip)=>line(ip,tag(ip.blocked?'مسدود':'مالک نامشخص','warn')))):'');
+}
+async function refreshStockDns(force=false) {
+  const ticket=++stockRequest;
+  const ids=entries().map(([id])=>id);
+  for (let i=0;page==='stock' && ticket===stockRequest && i<ids.length;i+=2) {
+    const results=await Promise.allSettled(ids.slice(i,i+2).map(async id=>[id,(await api('stock-dns',{id,force})).dns]));
+    if (page!=='stock' || ticket!==stockRequest) return;
+    data.dnsRecords ||= {};
+    for (const result of results) {
+      if (result.status==='fulfilled') data.dnsRecords[result.value[0]]=result.value[1];
+    }
+    if (!modal.open) $('#content').innerHTML=stock();
+  }
 }
 function bars(series, labels) {
   const max = Math.max(1, ...series.flat());
@@ -579,6 +619,32 @@ function dialog(title, body, form = '') {
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
+async function saveNode(id,node,confirmation=null) {
+  const payload={id,node,revision:editRevision};
+  if (confirmation) Object.assign(payload,{domainMove:confirmation,confirmed:true});
+  const result=await api('node',payload);
+  if (result.domainMove) {
+    const move=result.domainMove;
+    domainDraft={id,node,move};
+    dialog('تأیید تغییر ساب‌دامین',`
+      <p>رکورد جدید اکنون به IP دیگری اشاره می‌کند. پس از تأیید، مقصد DNS آن به IP فعال سرور زیر تغییر می‌کند.</p>
+      <dl class="domain-preview">
+        <div><dt>سرور</dt><dd>${ltr(move.server)}</dd></div>
+        <div><dt>ساب‌دامین قبلی</dt><dd>${ltr(move.from)}</dd></div>
+        <div><dt>ساب‌دامین جدید</dt><dd>${ltr(move.to)}</dd></div>
+        <div><dt>تغییر IP رکورد جدید</dt><dd>${ltr(move.recordIp+' → '+move.targetIp)}</dd></div>
+      </dl>
+      <p class="tip">پایش خودکار زمانی فعال می‌شود که نمونهٔ تازهٔ مانیتورینگ IP جدید را نشان دهد.</p>
+      <div class="actions">${btn('تأیید و تغییر DNS','confirm-domain','','primary')}
+        ${btn('ثبت فقط گزارش','observe-domain')}${btn('انصراف','close')}</div>`);
+    return;
+  }
+  domainDraft=null;
+  modal.close();
+  toast(result.message||'تنظیمات ذخیره شد.');
+  await load();
+}
+modal.addEventListener('close',()=>{ domainDraft=null; });
 function editor(id) {
   const n = cfg.nodes[id] || {
     mode: 'observe',
@@ -649,6 +715,7 @@ function info(id) {
     ltr(n.name),
     `<p>${ltr(n.dns)} • ${esc(modes[n.mode])} • ${date(s.at)}</p><div class="row">${sig(s)}${tag(phases[s.phase] || 'انتظار')} ${num(s.streak || 0)} از ${num(n.threshold)} دور</div>
  ${s.error ? '<p class="alert">' + esc(s.error) + '</p>' : ''}
+ ${s.domain_waiting ? '<p class="tip">تغییر دامنه ثبت شد. در انتظار نمونهٔ تازه با IP ثبت‌شده هستیم.</p>' : ''}
  ${s.edge_error ? '<p class="alert">پنل HAProxy • ' + esc(s.edge_error) + '</p>' : ''}
  ${s.pasarguard?.phase ? '<p class="tip">بازیابی نود پاسارگارد در جریان است.</p>' : ''}
  ${s.pasarguard?.last ? '<p>آخرین بازیابی نود • ' + date(s.pasarguard.last.at) + ' • ' +
@@ -730,11 +797,18 @@ document.addEventListener('click', (e) => {
       }
       if (page==='hosts') { ++seq; await openInventory(); }
       else await load(true);
+      if (page==='stock') refreshStockDns();
       window.scrollTo(0, 0);
       return;
     }
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     switch (op) {
+      case 'confirm-domain':
+        if (domainDraft) await saveNode(domainDraft.id,domainDraft.node,domainDraft.move);
+        break;
+      case 'observe-domain':
+        if (domainDraft) await saveNode(domainDraft.id,{...domainDraft.node,mode:'observe'});
+        break;
       case 'server-actions':
         dialog('عملیات ' + ltr(cfg.nodes[id].name),
           '<p>با ری‌بوت، کل سرور راه‌اندازی می‌شود و ربات شناورها را دوباره بررسی می‌کند.</p><div class="actions">' +
@@ -776,6 +850,7 @@ document.addEventListener('click', (e) => {
       case 'refresh':
         if (page==='hosts') refreshHosts();
         else await load();
+        if (page==='stock') refreshStockDns();
         break;
       case 'copy':
         await navigator.clipboard.writeText(id);
@@ -831,6 +906,7 @@ document.addEventListener('click', (e) => {
         break;
       case 'inventory':
         await act('refresh');
+        refreshStockDns(true);
         break;
       case 'discover': {
         const r = await api('discover', { hetzner: $('#connections').elements.hetzner.value });
@@ -930,7 +1006,7 @@ document.addEventListener('submit', (e) => {
           !confirm('آزمون اتصال انجام می‌شود. در صورت موفقیت عملیات خودکار برای این سرور فعال شود؟')
         )
           return;
-        await act('node', { id: d.id, node: { ...d, hosts: d.hosts.trim().split(/\r?\n/) } });
+        await saveNode(d.id,{...d,hosts:d.hosts.trim().split(/\r?\n/)});
         break;
       case 'connections':
         if (!confirm('اتصال‌ها ذخیره و سرورهای خودکار به حالت فقط گزارش برگردند؟')) return;

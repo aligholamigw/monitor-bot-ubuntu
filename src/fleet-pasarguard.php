@@ -35,6 +35,7 @@ trait FleetPasarGuard
         $host=$this->api->cfg['nodes'][$id]??[];
         ensureFleet($host && $host['mode']==='live' && !$this->db->get('reboot:'.$id) && !$this->db->get('job:'.$id),
             'سرور مقصد نود باید در حالت خودکار و بدون عملیات هم‌زمان باشد.');
+        ensureFleet(!self::domainAwaiting($host,$this->db->get('state:'.$id)),'در انتظار تأیید دامنهٔ جدید نود هستیم.');
         $inventory=$this->api->inventory();
         $server=$this->api->server($host,$inventory);
         $addresses=array_column(array_filter($inventory['floats'],fn($f)=>$f['server']===$server['id']),'ip');
@@ -60,7 +61,8 @@ trait FleetPasarGuard
     private function runPasarGuard(string $id,array $n,array $state,int $now): void
     {
         $job=$state['job'];
-        if ($n['mode']!=='live' || empty($n['pgToken']) || $job['mapping']!==self::pgMapping($n)) {
+        if ($n['mode']!=='live' || empty($n['pgToken']) || $job['mapping']!==self::pgMapping($n)
+            || self::domainAwaiting($n,$this->db->get('state:'.$id))) {
             $this->finishPasarGuard($id,$n,$state,'cancelled',$now);
             return;
         }
@@ -130,7 +132,7 @@ trait FleetPasarGuard
         $hour=(int)$clock->format('G');
         foreach ($nodes as $id=>$n) {
             if ($n['mode']!=='live' || empty($n['pgToken']) || $this->db->get('reboot:'.$id)
-                || $this->db->get('job:'.$id)) { continue; }
+                || $this->db->get('job:'.$id) || self::domainAwaiting($n,$this->db->get('state:'.$id))) { continue; }
             $state=$this->db->get('pg:'.$id);
             if (!empty($state['job'])) { continue; }
             $night=$n['pgNight']??null;
