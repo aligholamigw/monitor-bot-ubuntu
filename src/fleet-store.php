@@ -66,7 +66,7 @@ final class FleetStore {
             $c[$k]=$c[$k]!=='';
         }
         foreach ($c['nodes'] as &$n) {
-            foreach (['edgeToken','password'] as $k) { $n[$k]=!empty($n[$k]); }
+            foreach (['edgeToken','password','pgToken'] as $k) { $n[$k]=!empty($n[$k]); }
         }
         unset($n);
         foreach ($c['zones'] as &$z) { $z['token']=!empty($z['token']); }

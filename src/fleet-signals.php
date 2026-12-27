@@ -63,7 +63,7 @@ trait FleetSignals
 
         $votes = [];
         foreach (self::WORKERS as $worker) {
-            $red = $positive = $degraded = [];
+            $red = $positive = $degraded = $weak = [];
             foreach ($votesByIp[$ip][$worker] ?? [] as $statuses) {
                 if (isset($statuses['ok']) || isset($statuses['weak'])) {
                     $positive[] = max($statuses['ok'] ?? 0, $statuses['weak'] ?? 0);
@@ -73,10 +73,12 @@ trait FleetSignals
                 if (!isset($statuses['ok']) && (isset($statuses['red']) || isset($statuses['weak']))) {
                     $degraded[]=max($statuses['red']??0,$statuses['weak']??0);
                 }
+                if (!isset($statuses['ok']) && isset($statuses['weak'])) { $weak[]=$statuses['weak']; }
             }
             $votes[$worker] = ['state'=>$positive ? 'up' : (count($red)>=$majority ? 'red' : 'missing'),
                 'ts'=>$positive ? max($positive) : ($red ? max($red) : 0), 'red_hosts'=>count($red),
-                'up_hosts'=>count($positive),'degraded_hosts'=>count($degraded),'degraded_at'=>$degraded?min($degraded):0];
+                'up_hosts'=>count($positive),'degraded_hosts'=>count($degraded),'degraded_at'=>$degraded?min($degraded):0,
+                'weak_hosts'=>count($weak),'weak_at'=>$weak?max($weak):0];
         }
         $primary = array_slice($votes, 0, 3, true);
         $mtn = array_slice($votes, 3, 2, true);

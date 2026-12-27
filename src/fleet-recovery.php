@@ -36,9 +36,15 @@ trait FleetRecovery
         if ($firstSample<=($n['floor']??0)) { return; }
         $attempt=$st['outage_recovery']??[];
         if (($attempt['ip']??'')!==$st['ip']) { $attempt=['ip'=>$st['ip']]; }
-        if ($now<($attempt['next']??0) || !empty($attempt['reboot_attempted'])) { return; }
+        $early=$st['early_haproxy']??[];
+        if (!isset($attempt['service_at']) && !empty($early['confirmed']) && $now-($early['at']??0)<120) {
+            $attempt['service_at']=$early['at'];
+            $attempt['baseline']=$early['baseline'];
+            $attempt['next']=$early['at']+15;
+        }
+        if (($now<($attempt['next']??0) && isset($attempt['checked_sample'])) || !empty($attempt['reboot_attempted'])) { return; }
         $recheck=isset($attempt['service_at']);
-        if ($recheck && empty($n['rebootOnOutage'])) { return; }
+        if ($recheck && empty($n['rebootOnOutage']) && isset($attempt['addresses_checked_at'])) { return; }
         if (isset($attempt['addresses_at']) && $firstSample<=$attempt['addresses_at']) { return; }
         if ($firstSample===($attempt['checked_sample']??0) && $st['signal']===($attempt['checked_signal']??null)
             && empty($st['repairError']) && !$recheck) { return; }
@@ -57,7 +63,8 @@ trait FleetRecovery
                 Diagnostics::write($this->db->base,'fleet.outage_dns_error',['node'=>$n['name']]+Diagnostics::error($e));
             }
             $ips=self::assignedIps($inventory,$server,$current);
-            $added=$ips && !$recheck && $this->api->restoreFloating($n,$server,$ips);
+            $added=$ips && !isset($attempt['addresses_checked_at']) && $this->api->restoreFloating($n,$server,$ips);
+            $st['outage_recovery']['addresses_checked_at']=$now;
             $st['ipCheck']=['at'=>$now,'ip'=>$current ?: $st['ip'],'added'=>$added,'ips'=>$ips];
             unset($st['repairError']);
             Diagnostics::write($this->db->base,'fleet.outage_probe',['node'=>$n['name'],'monitor_ip'=>$st['ip'],
@@ -72,6 +79,10 @@ trait FleetRecovery
             }
 
             if (!in_array($st['signal'],['outage','degraded'],true) || !$n['edge']) {
+                return;
+            }
+            if ($recheck && $now<$attempt['service_at']+15) {
+                $st['outage_recovery']['next']=$attempt['service_at']+15;
                 return;
             }
             $confirmedTarget=$current===$st['ip'] && ($current===$server['ip'] || in_array($current,$ips,true));
@@ -117,7 +128,7 @@ trait FleetRecovery
                 && ($traffic['mbps']??INF)<=$baseline*(1-max(50,$n['drop']??50)/100);
             $freshBroad=$st['signal']==='degraded' && $firstSample>$attempt['service_at']
                 && $now-$attempt['service_at']>=35 && $lowTraffic;
-            if ($confirmedTarget && ($freshFull || $freshBroad || $badReads>=2)) {
+            if (!empty($n['rebootOnOutage']) && $confirmedTarget && ($freshFull || $freshBroad || $badReads>=2)) {
                 $this->startReboot($id,$n,$server,$st,$now);
             }
         } catch (Throwable $error) {
@@ -135,7 +146,7 @@ trait FleetRecovery
 
     public function manualReboot(string $id,array $n,int $now): void
     {
-        ensureFleet($n['edge'] && !$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
+        ensureFleet(!$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
             'این سرور در حال بازیابی یا تغییر IP است.');
         $inventory=$this->api->inventory();
         $server=$this->api->server($n,$inventory);

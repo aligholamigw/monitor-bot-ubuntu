@@ -27,6 +27,25 @@ final class FleetPanel {
         $same=($old['serverId']??-1)===$n['serverId'] && ($old['hostKey']??'')===$n['hostKey'] && ($old['name']??'')===$n['name'];
         $n['password']=$n['auth']==='password'?self::secret($d,'password',$same?$old['password']:''):'';
         $n['edgeToken']=self::secret($d,'edgeToken',($old['edgeUrl']??'')===$n['edgeUrl']?($old['edgeToken']??''):'');
+        if ($n['edge']) {
+            $n['pgUrl']=self::url($d['pgUrl']??'',true);
+            if ($n['pgUrl']!=='') {
+                $n['pgToken']=self::secret($d,'pgToken',($old['pgUrl']??'')===$n['pgUrl']?($old['pgToken']??''):'');
+                $n['pgNodeId']=(int)($d['pgNodeId']??0);
+                $n['pgNodeName']=trim((string)($d['pgNodeName']??''));
+                $n['pgHost']=trim((string)($d['pgHost']??''));
+                $n['pgTarget']=trim((string)($d['pgTarget']??''));
+                $n['pgSwap']=in_array($d['pgSwap']??false,[true,1,'1'],true);
+                $n['pgAfternoon']=in_array($d['pgAfternoon']??false,[true,1,'1'],true);
+                $night=(string)($d['pgNight']??'');
+                ensureFleet($night==='' || (ctype_digit($night) && (int)$night<=50),'دقیقهٔ زمان‌بندی باید بین صفر تا ۵۰ باشد.');
+                $n['pgNight']=$night===''?null:(int)$night;
+                ensureFleet($n['pgToken'] && $n['pgNodeId']>0 && $n['pgNodeName']!=='' && strlen($n['pgNodeName'])<=128,
+                    'توکن، شناسه و نام دقیق نود پاسارگارد را وارد کنید.');
+                ensureFleet((!$n['pgTarget'] && !$n['pgSwap']) || $n['pgHost']!=='','برای ری‌استارت سرویس یا Swap، سرور نود را انتخاب کنید.');
+                if ($n['pgTarget']!=='') { PasarGuardMaintenance::restartScript($n['pgTarget']); }
+            }
+        }
         ensureFleet(preg_match('/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$/D',$n['name']) && $n['hosts'] && count($n['hosts'])<=25,'نام سرور یا فهرست دامنه‌ها نادرست است.');
         foreach($n['hosts'] as $host) { ensureFleet(preg_match('/^p[12]:[a-z0-9.-]+\.[a-z]+$/D',$host)===1,'هر دامنه با p1: یا p2: شروع می‌شود.'); }
         ensureFleet(filter_var($n['dns'],FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME) && str_ends_with($n['dns'],'.'.$n['zone'])
@@ -45,10 +64,16 @@ final class FleetPanel {
             $keys=array_filter(array_column($nodes,$k));
             ensureFleet(count($keys)===count(array_unique($keys)),'تخصیص تکراری سرور یا رکورد DNS مجاز نیست.');
         }
-        $hosts=[];
+        $hosts=[]; $pgNodes=[];
         foreach($nodes as $n) {
             ensureFleet(!array_intersect($hosts,$n['hosts']),'دامنهٔ مانیتورینگ تکراری است.');
             array_push($hosts,...$n['hosts']);
+            if (!empty($n['pgToken'])) {
+                $mapping=strtolower($n['pgUrl']).'/'.$n['pgNodeId'];
+                ensureFleet(!isset($pgNodes[$mapping]),'این نود پاسارگارد قبلاً به سرور دیگری متصل شده است.');
+                $pgNodes[$mapping]=true;
+                ensureFleet(empty($n['pgHost']) || isset($nodes[$n['pgHost']]),'سرور مقصد نود پاسارگارد در فهرست سرورها نیست.');
+            }
         }
     }
     public function probe(array $n,FleetApi $api): string {
@@ -72,6 +97,8 @@ final class FleetPanel {
         $db=$this->db; $states=[]; $jobs=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
         foreach($c['nodes'] as $id=>$n) {
             $states[$id]=$db->get('state:'.$id);
+            $pg=$db->get('pg:'.$id);
+            $states[$id]['pasarguard']=['phase'=>$pg['job']['phase']??null,'last'=>$pg['last']??null,'swap'=>$pg['swap']??null];
             $states[$id]['floating_sync']=array_intersect_key($db->get('floats:'.$id),
                 array_flip(['at','assigned','missing','unmanaged','error']));
             $jobs[$id]=$db->get('job:'.$id);
@@ -113,7 +140,13 @@ final class FleetPanel {
         $n=$c['nodes'][$id]??null;
         if ($action==='probe') {
             ensureFleet((bool)$n,'ابتدا تنظیمات را ذخیره کنید.');
-            return ['message'=>$this->probe($n,new FleetApi($c,$base))];
+            $api=new FleetApi($c,$base);
+            $message=$this->probe($n,$api);
+            if (!empty($n['pgToken'])) {
+                $api->pasarGuardNode($n);
+                $message.=' شناسه و نام نود پاسارگارد هم تأیید شد.';
+            }
+            return ['message'=>$message];
         }
         if ($action==='discover') {
             $test=$c; $test['hetzner']=self::secret($d,'hetzner',$c['hetzner']);
@@ -136,7 +169,7 @@ final class FleetPanel {
                 return ['message'=>'HAProxy راه‌اندازی مجدد شد و فعال است.'];
             }
             if ($action==='reboot-server') {
-                ensureFleet($n && $n['edge'] && ($d['confirm']??'')===$n['name'],'نام سرور و تأیید ری‌بوت را بررسی کنید.');
+                ensureFleet($n && ($d['confirm']??'')===$n['name'],'نام سرور و تأیید ری‌بوت را بررسی کنید.');
                 try {
                     (new FleetEngine($db,$api))->manualReboot($id,$n,time());
                 } catch (Throwable $error) {

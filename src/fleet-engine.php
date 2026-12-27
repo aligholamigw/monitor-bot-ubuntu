@@ -4,9 +4,11 @@ require_once __DIR__.'/fleet-api.php';
 require_once __DIR__.'/fleet-signals.php';
 require_once __DIR__.'/fleet-recovery.php';
 require_once __DIR__.'/fleet-floating-sync.php';
+require_once __DIR__.'/fleet-fast-edge.php';
+require_once __DIR__.'/fleet-pasarguard.php';
 
 final class FleetEngine {
-    use FleetSignals, FleetRecovery, FleetFloatingSync;
+    use FleetSignals, FleetRecovery, FleetFloatingSync, FleetFastEdge, FleetPasarGuard;
     const WORKERS=['mci-thr','mkh-thr','rightel','mtn-mashhad','mtn-asiatech'];
     public function __construct(public FleetStore $db,public FleetApi $api) {}
     public static function error(Throwable $e): string {
@@ -20,7 +22,7 @@ final class FleetEngine {
         }
         if (($old['at']??0)<$time-45) { $st['low']=0; }
         $st['edge']=$edge+['at'=>$time];
-        $base=$st['incident']['base']??$edge['base'];
+        $base=$st['incident']['base']??$st['traffic_baseline']??$edge['base'];
         $low=$base>=10 && $edge['mbps']<=$base*(1-$n['drop']/100);
         $st['low']=$low?($st['low']??0)+1:0;
         if (!empty($st['incident']) && $edge['mbps']>=$base*0.8) {
@@ -28,11 +30,8 @@ final class FleetEngine {
             return 'recovered';
         }
         if ($st['low']<2 || $time<($st['grace']??0)) { return 'watch'; }
-        $st['incident']??=['base'=>$base,'since'=>$time,'attempts'=>0,'wait'=>0,'success'=>false];
-        $inc=$st['incident'];
-        if ($time<$inc['wait']) { return 'wait'; }
-        if ($inc['attempts']<$n['reloads']) { return 'reload'; }
-        return $inc['success']?'persistent':'failed';
+        $st['incident']??=['base'=>$base,'since'=>$time];
+        return 'persistent';
     }
     public static function pool(array $inventory,string $prefix,array $used): array {
         $list=array_filter($inventory['floats']??[],fn($f)=>$prefix!=='' && str_starts_with($f['name'],$prefix)
@@ -52,19 +51,6 @@ final class FleetEngine {
         }
         $this->db->set('stock',$state);
         return $inv;
-    }
-    private function reload(string $id,array $n,array &$st,int $now): void {
-        $st['incident']['attempts']++;
-        $st['incident']['lastReload']=$now;
-        $st['incident']['wait']=$now+180;
-        $this->db->set('state:'.$id,$st);
-        if ($n['mode']==='live') {
-            $this->api->edge($n,true);
-            $st['incident']['success']=true;
-            $this->db->event($n['name'],'reload','HAProxy ریلود شد. سه دقیقه برای بازیابی صبر می‌کنیم.');
-        } else {
-            $this->db->event($n['name'],'preview','افت پایدار ترافیک • در حالت واقعی HAProxy ریلود می‌شد.');
-        }
     }
     public function manualRestart(string $id,array $n): void {
         $db=$this->db;
@@ -105,7 +91,8 @@ final class FleetEngine {
         $fresh=$api->hc("floating_ips/$fid")['floating_ip']??[];
         ensureFleet(array_key_exists('server',$fresh) && $fresh['server']===null && ($fresh['blocked']??true)===false
             && $fresh['ip']===$new && $fresh['name']===$candidate['name'],'وضعیت IP انتخابی تغییر کرد.');
-        ensureFleet(self::filterConfirmed($st,$n,time()),'تست‌ها پیش از تخصیص منقضی شدند.');
+        ensureFleet(self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time())),
+            'تست‌ها پیش از تخصیص منقضی شدند.');
         $job=['old'=>$old,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
         $used[$new]=$used[$old]=$id;
         $db->db->beginTransaction();
@@ -136,7 +123,8 @@ final class FleetEngine {
         $a=$api->record($n);
         ensureFleet($a['id']===$job['record'] && in_array($a['content'],[$job['old'],$job['new']],true),'DNS خارج از ربات تغییر کرده است.');
         if ($a['content']===$job['old']) {
-            ensureFleet(time()-$job['at']<=900 && ($st['ip']??'')===$job['old'] && self::filterConfirmed($st,$n,time()),
+            ensureFleet(time()-$job['at']<=900 && ($st['ip']??'')===$job['old']
+                && (self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time()))),
                 'شواهد قبلی منقضی شده‌اند. رکورد تغییر نکرد.');
             $job['stage']='dns'; $db->set('job:'.$id,$job);
             $db->event($n['name'],'dns-request',$n['dns'].' • '.$job['old'].' → '.$job['new'],false);
@@ -144,7 +132,7 @@ final class FleetEngine {
             ensureFleet($api->record($n)['content']===$job['new'],'بازخوانی DNS تأیید نشد.');
         }
         $st['grace']=time()+max(600,180+(int)($a['ttl']??0)); $st['streak']=0; $st['low']=0;
-        $st['lastChange']=time(); $st['newIp']=$job['new'];
+        $st['lastChange']=time(); $st['newIp']=$job['new']; $st['last_rotated_ip']=$job['new'];
         unset($st['incident'],$st['error']);
         $db->db->beginTransaction();
         try {
@@ -189,8 +177,7 @@ final class FleetEngine {
                 self::countRound($st,$signal,max($n['floor'],$st['grace']??0));
                 // Reach the primary IP even when the edge panel went down with the floating IP.
                 $rebootPending=(bool)$db->get('reboot:'.$id);
-                if (!$rebootPending) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
-                $rebootPending=(bool)$db->get('reboot:'.$id);
+                $liveEdge=$n['edge'] && $n['mode']==='live' && !$job && !$rebootPending && $now>=($st['grace']??0);
                 if ($st['signal']==='healthy' && isset($st['newIp']) && $st['ip']===$st['newIp']
                     && min(array_column($st['votes'],'ts'))>max($st['lastChange']??0,$st['repairAt']??0)) {
                     unset($st['newIp']); $db->event($n['name'],'recover','سلامت IP جدید تأیید شد.');
@@ -201,27 +188,52 @@ final class FleetEngine {
                     $db->event($n['name'],'reboot-healthy','بعد از ری‌بوت، پایش تازه سلامت مسیرها را تأیید کرد.');
                 }
                 if ($st['signal']==='healthy') { unset($st['alarm']); }
+                if (isset($st['early_haproxy']) && (($st['early_haproxy']['ip']??'')!==$st['ip']
+                    || ($st['signal']==='healthy' && min(array_column($st['votes'],'ts'))>$st['early_haproxy']['at']
+                        && empty($st['traffic_drop_active'])))) {
+                    unset($st['early_haproxy']);
+                }
                 $phase='direct'; $edgeError=null;
-                $likely=self::filterConfirmed($st,$n,$now);
+                $pasarReason=null;
                 if ($n['edge'] && !$rebootPending) {
+                    $st['traffic_baseline']=$this->trafficBaseline($id,$now);
+                    if ($liveEdge && self::edgeWarning($st,$now,$n['floor'])!==null) {
+                        $this->earlyHaproxy($id,$n,$st,null,$now);
+                    }
                     try {
                         $edge=$this->api->edge($n);
+                        if ($liveEdge) { $this->earlyHaproxy($id,$n,$st,$edge,$now); }
+                        $reference=$st['incident']['base']??$st['traffic_baseline']??$edge['base'];
+                        if (isset($st['early_haproxy']) && !$st['early_haproxy']['baseline']) {
+                            $st['early_haproxy']['baseline']=$reference;
+                        }
+                        if ($reference>0 && $edge['mbps']>=$reference*0.8) { unset($st['traffic_drop_active']); }
+                        $pasarReason=self::pasarGuardReason($n,$st,$st['traffic_baseline'],$edge,$now);
                         $phase=self::drop($st,$edge,$n,$now);
                         if ($phase==='recovered') { $db->event($n['name'],'recover','ترافیک HAProxy بازیابی شد.',false); }
-                        if ($phase==='reload' && $n['mode']!=='paused' && !$job && !$likely && !$rebootPending
-                            && in_array($st['signal'],['healthy','mixed'],true)) {
-                            $this->reload($id,$n,$st,$now); $phase='wait';
+                        if ($phase!=='stale') {
+                            $db->sql('INSERT OR REPLACE INTO metrics VALUES(?,?,?,?)',[$now,$id,$edge['mbps'],$edge['base']]);
                         }
-                        $db->sql('INSERT OR REPLACE INTO metrics VALUES(?,?,?,?)',[$now,$id,$edge['mbps'],$edge['base']]);
                     } catch (Throwable $e) {
                         $phase='edge_unavailable';
                         $edgeError=self::error($e);
                     }
+                    $pasarReason??=self::pasarGuardReason($n,$st,$st['traffic_baseline'],null,$now);
                 }
+                if ($pasarReason!==null && !$rebootPending && !$job && $n['mode']==='live') {
+                    $this->queuePasarGuard($id,$n,$pasarReason,$now);
+                }
+                if (!$rebootPending && $pasarReason===null) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
+                $rebootPending=(bool)$db->get('reboot:'.$id);
+                $pgPending=!empty($db->get('pg:'.$id)['job']);
+                $likely=$pasarReason===null && !$pgPending && (self::filterConfirmed($st,$n,$now)
+                    || ($n['edge'] && self::targetedAfterReload($st,$now)));
                 $st['phase']=$phase;
                 $st['edge_error']=$edgeError;
                 $decision=match(true) {
                     $rebootPending=>'waiting_for_reboot_restore',
+                    $pasarReason!==null=>$pasarReason,
+                    $pgPending=>'waiting_for_pasarguard',
                     $st['signal']==='outage'=>'full_outage',
                     $st['signal']==='outage_suspect'=>'check_owned_addresses',
                     $st['signal']==='degraded'=>'check_haproxy_health',
@@ -261,6 +273,7 @@ final class FleetEngine {
                 'low_reads'=>$st['low']??0,'incident'=>$st['incident']??null,'grace_until'=>$st['grace']??null,
                 'retry_at'=>$st['retry']??null,'ip_check'=>$st['ipCheck']??null,'error'=>$st['error']??null,
                 'edge_error'=>$st['edge_error']??null,'votes'=>$st['votes']??[],'counters'=>$st['counters']??[],
+                'early_haproxy'=>$st['early_haproxy']??null,'traffic_baseline'=>$st['traffic_baseline']??null,
                 'pending'=>array_intersect_key($pending,array_flip(['old','new','stage','at']))
             ]);
         }

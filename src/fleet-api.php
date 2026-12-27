@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__.'/fleet-store.php';
 require_once __DIR__.'/fleet-boot-plan.php';
+require_once __DIR__.'/pasarguard-maintenance.php';
 
 class FleetApi {
     public function __construct(public array $cfg, public array $base) {}
@@ -133,6 +134,25 @@ class FleetApi {
         ensureFleet(is_string($value) && preg_match('/^[0-9a-f-]{36}$/D',$value)===1,'شناسهٔ راه‌اندازی سرور تأیید نشد.');
         return $value;
     }
+    public function pasarGuardNode(array $n): array {
+        $raw=$this->http($n['pgUrl'].'/api/node/'.$n['pgNodeId'],$n['pgToken']);
+        ensureFleet((int)($raw['id']??0)===$n['pgNodeId'] && ($raw['name']??'')===$n['pgNodeName'],
+            'شناسه و نام نود پاسارگارد تطبیق ندارند.');
+        $status=$raw['status']??'';
+        return ['address'=>strtolower(trim((string)($raw['address']??''))),
+            'status'=>in_array($status,['connected','connecting','error','disabled','disconnected'],true)?$status:'unknown'];
+    }
+    public function pasarGuardReconnect(array $n): void {
+        $this->http($n['pgUrl'].'/api/node/'.$n['pgNodeId'].'/reconnect',$n['pgToken'],'POST',null,12);
+    }
+    public function restartPasarGuardNode(array $host,array $server,string $target): void {
+        ensureFleet($host['user']==='root','ری‌استارت نود از SSH به کاربر root نیاز دارد.');
+        $this->runSsh($host,$server,null,false,[],false,PasarGuardMaintenance::restartScript($target),false,'pasarguard_restart');
+    }
+    public function preparePasarGuardSwap(array $host,array $server): string {
+        ensureFleet($host['user']==='root','فعال‌سازی Swap به SSH با کاربر root نیاز دارد.');
+        return $this->runSsh($host,$server,null,false,[],false,PasarGuardMaintenance::swapScript(),false,'pasarguard_swap');
+    }
     public function rebootServer(array $s): array {
         ensureFleet($this->cfg['hetzner']!=='','توکن هتزنر وارد نشده است.');
         return $this->http('https://api.hetzner.cloud/v1/servers/'.(int)$s['id'].'/actions/reboot',
@@ -164,7 +184,7 @@ class FleetApi {
         return ['removed'=>$deleted,'present'=>array_values(array_unique($present))];
     }
     private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false,
-        ?string $bootPlan=null,bool $health=false): bool|string
+        ?string $bootPlan=null,bool $health=false,string $scriptOperation='persist_floating'): bool|string
     {
         ensureFleet(App::publicIPv4($s['ip']) && ($ip===null || App::publicIPv4($ip)),'نشانی SSH معتبر نیست.');
         ensureFleet(preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$n['hostKey'])===1,'کلید عمومی میزبان SSH را ثبت کنید.');
@@ -221,7 +241,7 @@ SH;
             array_push($args,$user.'@'.$s['ip'],$cmd);
             $started=microtime(true);
             $capture=$boot || $health || $bootPlan!==null;
-            $limit=$boot?'5':($health?'8':($restart || $bootPlan!==null?'35':'18'));
+            $limit=$boot?'5':($health?'8':($scriptOperation==='pasarguard_swap'?'45':($restart || $bootPlan!==null?'35':'18')));
             $proc=proc_open(array_merge(['/usr/bin/timeout',$limit], $args),
                 [0=>$bootPlan!==null?['pipe','r']:['file','/dev/null','r'],1=>$capture?['pipe','w']:['file','/dev/null','w'],
                     2=>['file','/dev/null','w'],3=>['pipe','r']],$pipes);
@@ -237,7 +257,7 @@ SH;
             $code=proc_close($proc);
             Diagnostics::write($this->base,'ssh.result',['node'=>$n['name'],
                 'operation'=>match(true) {
-                    $boot=>'boot_id', $health=>'haproxy_health', $bootPlan!==null=>'persist_floating',
+                    $boot=>'boot_id', $health=>'haproxy_health', $bootPlan!==null=>$scriptOperation,
                     $restart=>'restart_haproxy', !empty($ips)=>'configure_ip', default=>'check'
                 },
                 'ips'=>$ips,'exit_code'=>$code,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);

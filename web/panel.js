@@ -170,7 +170,7 @@ function serverActions(id) {
   if (job.reboot) return tag('در انتظار بازگشت', 'warn');
   if (job.new) return tag('تعویض IP در جریان', 'warn');
   return '<button type="button" class="server-actions-icon" data-do="server-actions" data-id="' +
-    esc(id) + '" aria-label="ری‌استارت HAProxy یا ری‌بوت سرور" title="عملیات سرور">↻</button>';
+    esc(id) + '" aria-label="عملیات سرور" title="عملیات سرور">↻</button>';
 }
 const events = (list) =>
   list.length
@@ -239,7 +239,7 @@ function servers() {
       sig(s) + '<small>' + esc(s.error ? 'نیاز به بررسی' : phases[s.phase] || '') + '</small>',
       ltr((s.streak || 0) + ' / ' + n.threshold),
       tag(modes[n.mode], n.mode === 'live' ? 'good' : ''),
-      btn('جزئیات', 'detail', id) + ' ' + btn('تنظیمات', 'node', id),
+      btn('جزئیات', 'detail', id) + ' ' + btn('تنظیمات', 'node', id) + (n.edge ? '' : ' ' + serverActions(id)),
     ];
   });
   const graphs = edges
@@ -591,6 +591,7 @@ function editor(id) {
   const servers = Object.fromEntries(choices.map((s) => [s.id, s.name + ' • ' + s.ip]));
   const selectedId = n.serverId || choices.find((s) => s.name === n.name)?.id || 0;
   if (n.serverId && !servers[n.serverId]) servers[n.serverId] = n.name;
+  const pgHosts = Object.fromEntries(entries().map(([key, server]) => [key, server.name]));
   dialog(
     id ? 'تنظیمات ' + ltr(n.name) : 'سرور جدید',
     `<input name="id" type="hidden" value="${esc(id)}"><div class="fields">
@@ -603,6 +604,16 @@ function editor(id) {
  <label>حداکثر ریلود در هر افت${select('reloads', { 1: 'یک بار', 2: 'دو بار' }, n.reloads)}</label>
  <label>ری‌بوت خودکار در قطعی کامل${select('rebootOnOutage', { 0: 'خاموش', 1: 'روشن' }, n.rebootOnOutage ? 1 : 0)}</label>
  </div><p>ری‌بوت کامل فقط بعد از بررسی شناورها، تلاش برای بازیابی HAProxy و ثبت دور تازهٔ قطعی هر پنج شبکه انجام می‌شود.</p></div>
+ <details class="wide" id="pgFields" ${n.pgUrl ? 'open' : ''}><summary>بازیابی نود پاسارگارد</summary>
+ <div class="fields">
+ ${input('pgUrl', 'آدرس HTTPS پنل پاسارگارد', n.pgUrl)}${secret('pgToken', 'توکن API پاسارگارد', n)}
+ ${input('pgNodeId', 'شناسهٔ نود', n.pgNodeId, 'number')}${input('pgNodeName', 'نام دقیق نود', n.pgNodeName)}
+ <label>سرور میزبان نود ${select('pgHost', { '': 'انتخاب کنید', ...pgHosts }, n.pgHost || '')}</label>
+ ${input('pgTarget', 'سرویس یا کانتینر نود', n.pgTarget, 'text', 'systemd:pg-node.service')}
+ <label>Swap چهار گیگابایتی ${select('pgSwap', {0:'خاموش',1:'فعال'}, +!!n.pgSwap)}</label>
+ ${input('pgNight', 'دقیقهٔ Reconnect شبانه از ۳:۰۰ تا ۳:۵۰ تهران', n.pgNight ?? '', 'number', 'خالی برای غیرفعال')}
+ <label>Reconnect اضافی ساعت ۱۵ تهران ${select('pgAfternoon', {0:'خاموش',1:'فعال'}, +!!n.pgAfternoon)}</label>
+ </div><p>برای Reconnect، آدرس پنل، توکن، شناسه و نام نود کافی است. برای ری‌استارت سرویس، نام دقیق را به شکل <code>docker:container</code> یا <code>systemd:pg-node.service</code> وارد کنید. Swap به دسترسی SSH روی میزبان نود نیاز دارد.</p></details>
  <h3>دسترسی به سرور از IP اصلی</h3>
  ${input('iface', 'کارت شبکه', n.iface)}${input('port', 'پورت SSH', n.port, 'number')}${input('user', 'کاربر SSH', n.user)}
  <label>روش ورود${select('auth', { key: 'کلید ربات', password: 'رمز اختصاصی' }, n.auth)}</label>
@@ -614,6 +625,7 @@ function editor(id) {
   const f = $('#nodeForm');
   function fields() {
     $('#edgeFields').hidden = f.elements.edge.value !== '1';
+    $('#pgFields').hidden = f.elements.edge.value !== '1';
     $('#pwd').hidden = f.elements.auth.value !== 'password';
   }
   f.onchange = (e) => {
@@ -634,6 +646,12 @@ function info(id) {
     `<p>${ltr(n.dns)} • ${esc(modes[n.mode])} • ${date(s.at)}</p><div class="row">${sig(s)}${tag(phases[s.phase] || 'انتظار')} ${num(s.streak || 0)} از ${num(n.threshold)} دور</div>
  ${s.error ? '<p class="alert">' + esc(s.error) + '</p>' : ''}
  ${s.edge_error ? '<p class="alert">پنل HAProxy • ' + esc(s.edge_error) + '</p>' : ''}
+ ${s.pasarguard?.phase ? '<p class="tip">بازیابی نود پاسارگارد در جریان است.</p>' : ''}
+ ${s.pasarguard?.last ? '<p>آخرین بازیابی نود • ' + date(s.pasarguard.last.at) + ' • ' +
+    esc(({reconnected:'Reconnect تأیید شد', restarted:'ری‌استارت تأیید شد', failed:'ناموفق', cancelled:'لغو شد'})[s.pasarguard.last.result] || '—') + '</p>' : ''}
+ ${s.pasarguard?.swap ? '<p>Swap • ' +
+    esc(({managed_swap:'فعال', existing_swap:'از قبل فعال', failed:'ناموفق'})[s.pasarguard.swap.result] || '—') +
+    (s.pasarguard.swap.error ? ' • ' + esc(s.pasarguard.swap.error) : '') + '</p>' : ''}
  ${j.reboot ? '<p class="tip">در انتظار بازگشت سرور و ثبت دوبارهٔ شناورها</p>' : ''}
  ${s.repairError ? '<p class="alert">بازیابی • ' + esc(s.repairError) + '</p>' : ''}
  ${s.floating_sync?.at ? '<p>شناورهای ثبت‌شده برای بوت • ' + num(s.floating_sync.assigned?.length || 0) +
@@ -643,12 +661,11 @@ function info(id) {
     s.floating_sync.unmanaged.map(ltr).join(' · ') + '</p></details>' : ''}
  ${s.ipCheck ? '<p class="tip">' + date(s.ipCheck.at) + ' • ' + ltr(s.ipCheck.ip) + (s.ipCheck.added ? ' روی کارت شبکه بازیابی شد.' : ' روی کارت شبکه حاضر بود.') + '</p>' : ''}
  ${j.new ? '<div class="alert">' + ltr(j.old + ' → ' + j.new) + ' • ' + esc(j.stage) + '<div class="row">' + btn('تطبیق و ادامه', 'retry', id) + btn('بستن و توقف', 'abandon', id) + '</div></div>' : ''}
- ${s.edge ? '<p>بار پردازنده ' + num(s.edge.load) + ' • حافظه ' + num(s.edge.memory) + '٪ • ریلود ' + num(s.incident?.attempts || 0) + ' • ترافیک ' + num(s.edge.mbps) + ' مگابیت</p>' : ''}
+ ${s.edge ? '<p>بار پردازنده ' + num(s.edge.load) + ' • حافظه ' + num(s.edge.memory) + '٪ • ریلود ' + num(s.early_haproxy?.attempts || 0) + ' • ترافیک ' + num(s.edge.mbps) + ' مگابیت</p>' : ''}
  ${s.grace > data.time ? '<p>مهلت بازیابی تا ' + date(s.grace) + '</p>' : ''}
- ${s.incident?.wait > data.time ? '<p>انتظار پس از ریلود تا ' + date(s.incident.wait) + '</p>' : ''}
  ${table(['مقصد', 'آی‌پی', 'شبکه‌ها'], rows)}
  <p>از چپ به راست • همراه اول، مخابرات، رایتل، ایرانسل مشهد و آسیاتک</p>
- <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new && !j.reboot ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new && !j.reboot ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
+ <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new && !j.reboot ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new && !j.reboot ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + (!j.new && !j.reboot ? btn('Reboot Server', 'reboot-server', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
   );
 }
 function render() {
@@ -713,8 +730,9 @@ document.addEventListener('click', (e) => {
     switch (op) {
       case 'server-actions':
         dialog('عملیات ' + ltr(cfg.nodes[id].name),
-          '<p>ری‌استارت HAProxy فقط همان سرویس را راه‌اندازی می‌کند. ری‌بوت، کل سرور را راه‌اندازی می‌کند و ربات شناورها را دوباره بررسی می‌کند.</p><div class="actions">' +
-          btn('ری‌استارت HAProxy', 'restart-haproxy', id) + btn('Reboot Server', 'reboot-server', id, 'danger') + '</div>');
+          '<p>با ری‌بوت، کل سرور راه‌اندازی می‌شود و ربات شناورها را دوباره بررسی می‌کند.</p><div class="actions">' +
+          (cfg.nodes[id].edge ? btn('ری‌استارت HAProxy', 'restart-haproxy', id) : '') +
+          btn('Reboot Server', 'reboot-server', id, 'danger') + '</div>');
         break;
       case 'reboot-server':
         if (confirm('کل سرور ' + cfg.nodes[id].name + ' ری‌بوت شود؟ اتصال‌های جاری قطع می‌شوند.')) {

@@ -12,7 +12,9 @@ while (true) {
             $config=$db->settings();
             $engine=new FleetEngine($db,new FleetApi($config,FleetStore::applyCdn($base,$config)));
             $now=time();
-            if (!$engine->watchReboots($now)) { $engine->maintainFloating($now); }
+            if (!$engine->watchReboots($now) && !$engine->maintainPasarGuard($now)) {
+                $engine->maintainFloating($now);
+            }
         });
     } catch (FleetError) {
         // The regular worker or dashboard is in the middle of a server operation.

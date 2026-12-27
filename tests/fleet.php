@@ -14,6 +14,8 @@ class DemoApi extends FleetApi {
     public bool $lostRebootResponse=false;
     public array $health=['service'=>'active','mem_available_pct'=>30,'load_per_cpu'=>0.3];
     public array $persisted=[];
+    public array $pg=['address'=>'1.0.0.1','status'=>'connected'];
+    public int $pgReconnects=0, $pgRestarts=0, $pgSwaps=0;
     public function inventory(): array {
         return ['servers'=>[['name'=>'test','id'=>77,'status'=>'running','zone'=>'eu-central','ip'=>'1.0.0.1']],
             'floats'=>[
@@ -72,6 +74,10 @@ class DemoApi extends FleetApi {
         if ($this->edgeOffline) { throw new FleetError('edge offline'); }
         return ['base'=>100,'mbps'=>$this->traffic,'stamp'=>(string)++$this->tick];
     }
+    public function pasarGuardNode(array $n): array { return $this->pg; }
+    public function pasarGuardReconnect(array $n): void { $this->pgReconnects++; }
+    public function restartPasarGuardNode(array $host,array $server,string $target): void { $this->pgRestarts++; }
+    public function preparePasarGuardSwap(array $host,array $server): string { $this->pgSwaps++; return 'managed_swap'; }
 }
 function sample(int $t,array $status=['down','blocked','down','weak','ok']): array {
     $p=['sources'=>[['id'=>'s','enabled'=>true]],'configs'=>[['id'=>1,'enabled'=>true,'source_id'=>'s','entry_ip'=>'1.1.1.1','address'=>'a.example.com']]];
@@ -149,8 +155,9 @@ foreach (['normal','primary','ssh','timeout','outage','changed','observe','edge'
         $engine->tick($feed,$t);
     }
     if (in_array($case,['normal','primary','edge','edge-offline'],true)) {
-        checkFleet($api->steps===['check','assign','add','patch'] && $api->ip==='1.1.1.4',$case.' ordered, single rotation');
-        checkFleet($api->reloads===0,$case.' separate selective pattern from service reload');
+        $expected=in_array($case,['edge','edge-offline'],true)?['check','check','assign','add','patch']:['check','assign','add','patch'];
+        checkFleet($api->steps===$expected && $api->ip==='1.1.1.4',$case.' ordered, single rotation');
+        checkFleet($api->reloads===(int)$n['edge'],$case.' reload early only on HAProxy');
         checkFleet(!$db->get('job:demo') && isset($db->get('used')['1.1.1.4']),'reserve IP and finish');
     } elseif (in_array($case,['ssh','timeout'])) {
         $job=$db->get('job:demo'); $st=$db->get('state:demo');
@@ -180,16 +187,17 @@ foreach(range(0,42) as $step) {
     $t=$now-420+$step*10;
     $engine->tick(sample($t,array_fill(0,5,'ok')),$t);
 }
-checkFleet($api->reloads===2 && !$api->assigns,'two reload limit for nonselective traffic drop');
+checkFleet($api->reloads===2 && !$api->assigns,'early reload plus one configured retry for a persistent traffic drop');
 $n['threshold']=4;
 $c['nodes']['demo']=$n;
 $db->set('state:demo',[]); $db->set('used',[]);
 $api=new DemoApi($c,$base); $engine=new FleetEngine($db,$api);
+$api->traffic=100;
 foreach(range(0,24) as $step) {
     $t=$now-240+$step*10;
     $engine->tick(sample($t),$t);
 }
-checkFleet($api->reloads===0 && $api->assigns===1,'persistent selective network failures bypass service reload waits');
+checkFleet($api->reloads===1 && $api->assigns===1,'fresh selective network failures after early reload can rotate');
 foreach (['reboot','present','dns','owner','observe','paused','pending','offline','ssh','stale','partial'] as $case) {
     $n=$node;
     $n['threshold']=4;
@@ -213,7 +221,8 @@ foreach (['reboot','present','dns','owner','observe','paused','pending','offline
     $engine->tick($feed,$now+10);
     $engine->tick($feed,$now+60);
     $expected=in_array($case,['reboot','offline','present','dns'],true)?1:($case==='ssh'?2:0);
-    checkFleet(count($api->steps)===$expected && !$api->assigns && !$api->patches && !$api->reloads && !$db->get('used'),'isolation and repeat safety '.$case);
+    checkFleet(count($api->steps)===$expected && !$api->assigns && !$api->patches && $api->reloads===(int)$n['edge']
+        && !$db->get('used'),'isolation and repeat safety '.$case);
 }
 unset($ui);
 $n=$node; $n['edge']=true; $n['rebootOnOutage']=true;
@@ -259,6 +268,10 @@ $engine->maintainFloating($now);
 checkFleet($api->persisted['assigned']===['1.1.1.1','1.1.1.4'] && !$api->persisted['remove'],'persistent boot plan contains all assigned addresses');
 $api=new DemoApi($c,$base); $engine=new FleetEngine($db,$api);
 $db->set('state:demo',[]);
+$db->sql('DELETE FROM metrics');
+foreach (range(1,60) as $i) {
+    $db->sql('INSERT INTO metrics VALUES(?,?,?,?)',[$now-90-$i*8,'demo',100,100]);
+}
 $broad=['down','blocked','down','down','weak'];
 $engine->tick(sample($now-90,array_fill(0,5,'ok')),$now-90);
 $engine->tick(sample($now-80,$broad),$now-80);
@@ -267,6 +280,55 @@ $engine->tick(sample($now-60,$broad),$now-60);
 $engine->tick(sample($now-42,$broad),$now-42);
 checkFleet($api->reboots===1,'fresh broad degradation and persistent corroborating traffic drop can escalate');
 $db->set('reboot:demo',[]);
+
+$n['pgUrl']='https://panel.example.com'; $n['pgToken']='sample-pg-secret'; $n['pgNodeId']=42;
+$n['pgNodeName']='backend'; $n['pgHost']='demo'; $n['pgTarget']='systemd:pg-node.service';
+$c['nodes']['demo']=$n;
+$api=new DemoApi($c,$base); $engine=new FleetEngine($db,$api);
+$api->traffic=110;
+$db->set('state:demo',[]); $db->set('pg:demo',[]);
+$amber=['down','blocked','down','weak','weak'];
+$engine->tick(sample($now,$amber),$now);
+checkFleet($api->reloads===1 && !$api->assigns && ($db->get('pg:demo')['job']['reason']??'')==='three_red_two_amber_stable_traffic',
+    'stable ten-minute traffic plus both amber networks queues node recovery');
+$engine->maintainPasarGuard($now);
+$engine->maintainPasarGuard($now+5);
+checkFleet($api->pgReconnects===1 && !$api->pgRestarts && $db->get('pg:demo')['last']['result']==='reconnected',
+    'acknowledged reconnect and connected status complete recovery without SSH restart');
+checkFleet(!str_contains(json_encode(FleetStore::visible($c)),'sample-pg-secret'),'PasarGuard token is masked');
+
+$db->set('pg:demo',[]); $db->set('state:demo',[]);
+$api->pg['status']='disconnected';
+$engine->tick(sample($now,$amber),$now);
+$engine->maintainPasarGuard($now);
+$engine->maintainPasarGuard($now+25);
+checkFleet($api->pgRestarts===1 && !$api->reboots,'reconnect timeout restarts verified exact node service only');
+$api->pg['status']='connected';
+$engine->maintainPasarGuard($now+30);
+checkFleet(($db->get('pg:demo')['last']['result']??'')==='restarted','panel verifies node connection after fallback');
+
+$db->set('pg:demo',[]); $db->set('state:demo',[]);
+$api->pg=['address'=>'8.8.8.8','status'=>'disconnected'];
+$engine->tick(sample($now,$amber),$now);
+$engine->maintainPasarGuard($now);
+$engine->maintainPasarGuard($now+25);
+checkFleet($api->pgRestarts===1 && $db->get('pg:demo')['last']['result']==='failed','mismatching node host cannot be restarted');
+
+$n['pgSwap']=true; $c['nodes']['demo']=$n;
+$api=new DemoApi($c,$base); $engine=new FleetEngine($db,$api);
+$engine->maintainPasarGuard($now);
+$engine->maintainPasarGuard($now+5);
+checkFleet($api->pgSwaps===1 && $db->get('pg:demo')['swap']['result']==='managed_swap','successful swap check is deduplicated');
+$n['pgNight']=15; $n['pgAfternoon']=true; $c['nodes']['demo']=$n;
+$api->cfg=$c;
+$night=(new DateTimeImmutable('tomorrow 03:15:00',new DateTimeZone('Asia/Tehran')))->getTimestamp();
+$engine->maintainPasarGuard($night);
+checkFleet($db->get('pg:demo')['job']['reason']==='scheduled_night','night maintenance runs in Tehran schedule');
+$engine->maintainPasarGuard($night+5);
+$engine->maintainPasarGuard($night+10);
+$engine->maintainPasarGuard($night+11*60+100);
+checkFleet($api->pgReconnects===1 && empty($db->get('pg:demo')['job']),'night maintenance is not repeated');
+$db->set('pg:demo',[]);
 
 $original=['managed'=>['1.1.1.1','1.1.1.2','8.8.8.8','9.9.9.9'],'missing'=>[]];
 $plan=FleetEngine::floatingReconciliation(['1.1.1.1'],['1.1.1.1','9.9.9.9'],$original,['8.8.8.8'],true,$now);
@@ -277,10 +339,11 @@ $script=FleetBootPlan::script('eth0','1.0.0.1',['1.1.1.1','1.1.1.4'],['1.1.1.2']
 checkFleet(str_contains($script,'Before=haproxy.service') && str_contains($script,'for address in 1.1.1.2')
     && !str_contains($script,'flush'), 'boot service only applies explicit IPv4 additions and removals');
 $db->set('state:demo',[]);
+$n['edge']=false;
 $engine->manualReboot('demo',$n,$now);
 $blocked=false;
 try { $engine->manualReboot('demo',$n,$now+1); } catch(FleetError) { $blocked=true; }
-checkFleet($blocked && $db->get('reboot:demo')['next']===$now+5,'manual reboot persists once and schedules immediate recovery watcher');
+checkFleet($blocked && $db->get('reboot:demo')['next']===$now+5,'direct server manual reboot schedules immediate recovery watcher');
 $db->set('reboot:demo',[]);
 $n=$node;
 $n['edge']=true;
