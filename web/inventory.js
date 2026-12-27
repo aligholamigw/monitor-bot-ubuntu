@@ -142,7 +142,7 @@ function hostCards() {
 function inventoryPage() {
   return `<section class="host-overview">
     <div class="host-intro"><div><h2>آمار سرورها</h2><p>تاریخچهٔ سه‌روزهٔ پاسارگارد و دوکو · اتصال SSH برای مدیریت سرورها</p></div>
-      <div class="row">${btn('اشتراک‌ها و بازیابی IP','inventory-subs')}${btn('＋ افزودن سرور','inventory-add','','primary')}</div></div>
+      <div class="row">${btn('اتصال اشتراک‌ها','inventory-subs')}${btn('＋ افزودن سرور','inventory-add','','primary')}</div></div>
     <div id="telemetry-sources"></div>
     <h2>سرورهای ثبت‌شده با SSH</h2>
     <div class="host-toolbar"><label><span>جست‌وجوی سرور</span><input id="host-search" type="search" autocomplete="off" placeholder="نام یا آدرس IP" value="${esc(hostView.query)}"></label>
@@ -370,7 +370,13 @@ async function hostAction(op,id) {
     case 'inventory-move-panel':
       if (host) await moveHost(id,hostPanel(host)===1?2:1);
       return;
-    case 'inventory-subs': return subscriptions(await api('inventory-catalog'));
+    case 'inventory-subs':
+      stopHostReads();
+      modal.close();
+      page='settings';
+      await load(true);
+      $('#subscription-settings')?.scrollIntoView({block:'start'});
+      return;
     case 'inventory-link': return linkHost(host,await api('inventory-catalog'));
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
@@ -422,10 +428,7 @@ async function hostAction(op,id) {
 
 async function hostSubmit(form,formName,values) {
   if (formName.startsWith('inventory-sub-')) {
-    const result=await api('inventory-refresh-sub',{panel:values.panel,url:values.url});
-    subscriptions(result);
-    toast('کانفیگ‌های پنل '+num(values.panel.slice(1))+' به‌روز شدند.');
-    return;
+    return updateSubscription(values.panel,values.url);
   }
   if (formName==='inventory-bind') {
     const target=hostResult(values.id);
@@ -601,18 +604,52 @@ modal.addEventListener('close',()=>{
   modal.classList.remove('terminal-dialog');
 });
 
-function subscriptions(catalog) {
-  dialog('اشتراک‌های گوداپنل', '<p>لینک خصوصی اشتراک VLESS هر پنل را وارد کنید. برای به‌روزرسانی اشتراک ثبت‌شده، کادر همان پنل را خالی بگذارید.</p>'+
-    ['p1','p2'].map(p=>{
-      const sub=catalog.subscriptions[p];
-      return '<form class="host-form sub-form" id="inventory-sub-'+p+'"><input type="hidden" name="panel" value="'+p+'">'+
-        '<h3>پنل '+num(p[1])+' · '+num(sub.count)+' کانفیگ</h3>'+
-        secret('url','لینک خصوصی اشتراک',{url:sub.at})+
-        (sub.error?'<p class="telemetry-warning">'+esc(sub.error)+'</p>':'')+
-        '<div class="row"><button class="primary">'+(sub.at?'به‌روزرسانی':'دریافت کانفیگ‌ها')+'</button><small>'+date(sub.at)+'</small></div>'+
-        (sub.count?'<details><summary>کانفیگ‌ها و نام در پایش</summary>'+catalog.entries.filter(x=>x.panel===p).map(configDetails).join('')+'</details>':'')+'</form>';
-    }).join('')+'<p class="tip">پس از دریافت اشتراک، از ردیف هر سرور در «مخزن شناور» دکمهٔ «کانفیگ تست» را بزنید.</p>');
+function subscriptionPanel(catalog,p) {
+  const sub=catalog?.subscriptions?.[p]||{};
+  const matches=(catalog?.entries||[]).filter(x=>x.panel===p);
+  const status=sub.at ? tag(num(matches.length)+' منطبق',matches.length?'good':'warn') : tag('منتظر اتصال','warn');
+  const empty=sub.at?(sub.feedAt?'کانفیگ فعالی با نام، آدرس و پورت یکسان پیدا نشد.':'در انتظار فهرست سرورهای مانیتورینگ همین پنل.'):'';
+  return '<section class="sub-connection" id="subscription-'+p+'"><div class="sub-head"><div><h3>پنل '+num(p[1])+'</h3>'+
+    '<small>'+(sub.at?'آخرین دریافت '+date(sub.at):'لینک اشتراک خصوصی VLESS')+'</small></div>'+status+'</div>'+
+    '<form class="host-form" id="inventory-sub-'+p+'"><input type="hidden" name="panel" value="'+p+'">'+
+    secret('url','لینک اشتراک',{url:sub.at})+'<div class="actions"><button class="primary">'+
+    (sub.at?'ثبت لینک جدید':'دریافت کانفیگ‌ها')+'</button>'+
+    (sub.at?btn('به‌روزرسانی دستی','subscription-refresh',p):'')+'</div></form>'+
+    '<div class="sub-status" role="status">'+(sub.error?'<p class="telemetry-warning">'+esc(sub.error)+'</p>':'')+'</div>'+
+    (matches.length?'<details><summary>نمایش '+num(matches.length)+' کانفیگ فعال</summary>'+
+      '<label class="sub-search">جست‌وجوی کانفیگ<input type="search" data-sub-search placeholder="نام یا دامنه"></label>'+
+      '<div class="sub-list">'+matches.map(configDetails).join('')+'</div></details>':
+      (empty?'<p class="telemetry-empty">'+empty+'</p>':''))+'</section>';
 }
+
+function subscriptionSettings(catalog) {
+  return '<section class="panel" id="subscription-settings"><div class="bar"><div><h2>اشتراک‌های گوداپنل</h2>'+
+    '<p>کانفیگ‌های فعالِ منطبق با مانیتورینگ هر پنل برای تست شناورها در دسترس‌اند.</p></div>'+tag('به‌روزرسانی روزانه','good')+
+    '</div><div class="sub-connections">'+['p1','p2'].map(p=>subscriptionPanel(catalog,p)).join('')+'</div></section>';
+}
+
+async function updateSubscription(panel,url) {
+  const region=$('#subscription-'+panel);
+  const status=region?.querySelector('.sub-status');
+  if (!status) return;
+  status.textContent='در حال دریافت کانفیگ‌ها و تطبیق با مانیتورینگ…';
+  try {
+    const result=await api('inventory-refresh-sub',{panel,url});
+    data.subscriptionsView=result;
+    region.outerHTML=subscriptionPanel(result,panel);
+    toast('اشتراک پنل '+num(panel.slice(1))+' به‌روز شد.');
+  } catch (error) {
+    status.textContent=error.message;
+    status.classList.add('sub-error');
+  }
+}
+document.addEventListener('input',event=>{
+  if (!event.target.matches('[data-sub-search]')) return;
+  const query=event.target.value.trim().toLowerCase();
+  for (const row of event.target.closest('details').querySelectorAll('.sub-list .sub-detail')) {
+    row.hidden=!row.textContent.toLowerCase().includes(query);
+  }
+});
 
 function floatProfile(id,catalog) {
   const node=cfg.nodes[id];

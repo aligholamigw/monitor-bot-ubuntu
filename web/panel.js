@@ -326,7 +326,10 @@ function stock() {
         tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)+
         (item && fresh && profile?.label && profile.policy!=='off' && !ip.blocked &&
           ip.name.startsWith(cfg.prefix) && !data.reviews?.[ip.id] ?
-          btn('ثبت IP قبلی','float-mark-retired',item.id+'/'+ip.id):'')))+'</section>';
+          btn('ثبت IP قبلی','float-mark-retired',item.id+'/'+ip.id):'')+
+        (item && fresh && item.node.mode==='live' && !ip.blocked &&
+          !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
+          btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : '')))+'</section>';
   }).join('');
   return card('شناورهای هتزنر',
     '<div class="float-overview"><span>آزاد <strong>'+num(free.length)+'</strong></span><span>آمادهٔ تعویض <strong>'+
@@ -341,6 +344,11 @@ function stock() {
     (data.reviewHistory?.length?card('نتیجهٔ بازآزمایی‌های اخیر','<ul class="float-list">'+data.reviewHistory.map(r=>
       '<li><span>'+esc(r.node)+'<small>'+date(r.at)+'</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
       tag(r.action==='deleted'?'حذف از هتزنر':'بازگشت به مخزن',r.action==='deleted'?'warn':'good')+'</span></li>').join('')+'</ul>'):'')+
+    (data.filterHistory?.length?card('آخرین IPهای فیلترشده','<ul class="float-list">'+data.filterHistory.map(r=>
+      '<li><span>'+esc(r.node)+'<small>'+date(r.detected_at)+' · '+esc({manual:'ثبت مدیر',live:'نتیجهٔ تست لایو',previous:'سابقهٔ حذف'}[r.source]||'')+
+      '</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
+      (r.deleted_at?tag('حذف شد','warn')+'<small>'+date(r.deleted_at)+'</small>':tag('فیلتری ثبت شد','bad'))+
+      '</span></li>').join('')+'</ul>'):'')+
     (restricted.length?card('خارج از دسترس',lines(restricted,(ip)=>line(ip,tag(ip.blocked?'مسدود':'مالک نامشخص','warn')+reviewBadge(ip)))):'');
 }
 async function refreshStockDns(force=false) {
@@ -587,6 +595,7 @@ const secret = (k, title, c = cfg) =>
 function settings() {
   const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
   return (
+    subscriptionSettings(data.subscriptionsView) +
     card('آمار نودهای پاسارگارد','<p>اتصال مستقل پنل ۱ و پنل ۲ برای فهرست نودها و تاریخچهٔ سه‌روزه.</p>',btn('تنظیم اتصال‌ها','telemetry-open','','primary')) +
     '<form id="connections" class="stack">' +
     card(
@@ -852,6 +861,18 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'subscription-refresh':
+        await updateSubscription(id,'');
+        break;
+      case 'float-delete': {
+        const [node,fid]=id.split('/');
+        const ip=data.inventory.floats.find(f=>String(f.id)===fid)?.ip;
+        if (ip && confirm('تأیید می‌کنید '+ip+' فیلتر شده است؟ ابتدا از سرور جدا و سپس برای همیشه از هتزنر حذف می‌شود.')) {
+          await act(op,{id:node,fid:Number(fid),ip,confirm:true});
+          refreshStockDns();
+        }
+        break;
+      }
       case 'float-profile':
         floatProfile(id,await api('inventory-catalog'));
         break;
@@ -1049,6 +1070,7 @@ document.addEventListener('submit', (e) => {
     if (formName==='float-profile-form') {
       if (d.policy==='delete' && !confirm('پس از دو تست مستقل با الگوی فیلتری، شناور قدیمی از سرور جدا و در هتزنر حذف شود؟')) return;
       await act('float-profile',{...d,confirm:true});
+      refreshStockDns();
       return;
     }
     if (formName.startsWith('inventory-') || formName==='terminal-open') { await hostSubmit(form,formName,d); return; }

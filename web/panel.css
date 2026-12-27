@@ -1156,6 +1156,20 @@ nav button {
 .telemetry-rings .host-meter { gap:2px; }
 .float-profile-strip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 16px; background:#f6fafb; color:var(--sub); font-size:12px; overflow-wrap:anywhere; }
 .float-profile-strip button,.float-list [data-do=float-mark-retired] { min-height:32px; padding:3px 8px; font-size:11px; flex-shrink:0; }
+[data-do=float-delete] { min-height:32px; padding:3px 8px; font-size:11px; }
+#subscription-settings { scroll-margin-top:16px; }
+#subscription-settings .bar p { margin-top:4px; color:var(--sub); }
+.sub-connections { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr)); gap:12px; }
+.sub-connection { min-width:0; padding:14px; background:#f7fafb; border:1px solid var(--line); border-radius:14px; }
+.sub-head { display:flex; justify-content:space-between; gap:8px; align-items:flex-start; margin-bottom:10px; }
+.sub-head small,.sub-search { color:var(--sub); font-size:12px; }
+.sub-connection .actions { margin:0; }
+.sub-connection details { margin-top:8px; border-top:1px solid var(--line); padding-top:8px; }
+.sub-connection summary { cursor:pointer; color:var(--teal); font-weight:700; }
+.sub-search { margin-top:8px; }
+.sub-list { overflow:auto; max-height:350px; }
+.sub-status:not(:empty) { margin-top:10px; }
+.sub-status.sub-error { color:#97253b; }
 .telemetry-measures span,.telemetry-summary span { color:var(--accent,var(--sub)); font-size:11px; }
 .telemetry-measures strong,.telemetry-summary strong { font-size:14px; overflow-wrap:anywhere; }
 .telemetry-measures small { font-size:10px; white-space:normal; }

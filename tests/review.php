@@ -31,7 +31,7 @@ class ReviewApi extends FleetApi {
     }
 }
 
-foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missing'] as $case) {
+foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missing','manual-delete','manual-active'] as $case) {
     $tests['floating lifecycle '.$case]=function() use ($case): void {
         [$a,$live,$base,$dir]=liveContext();
         $now=time();
@@ -53,6 +53,7 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
         $body='vless://test-secret@relay.example.org:2053?type=ws&host=origin.example.org#Region';
         $entries=FleetCatalog::parse(base64_encode($body),'p1');
         $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>$now,'url'=>'private-url']));
+        $db->set('feed:p1',['data'=>$feed+['now'=>$now]]);
         $db->db->exec("CREATE TABLE inventory_hosts (id TEXT PRIMARY KEY); INSERT INTO inventory_hosts VALUES ('a')");
         $catalog=new FleetCatalog($db);
         $settings=['node'=>'x','entry'=>array_key_first($entries),'policy'=>$case==='audit'?'audit':'delete','confirm'=>true];
@@ -69,6 +70,25 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
             $flow->maintain($t);
         };
         $run($now);
+        if (str_starts_with($case,'manual-')) {
+            if ($case==='manual-active') {
+                $api->dns='1.1.1.2';
+                try { $flow->manualDelete('x',42,'1.1.1.2'); throw new RuntimeException('Active IP accepted'); }
+                catch (FleetError) { check(!$api->changes,'active IP reached provider mutation'); }
+            } else {
+                $flow->manualDelete('x',42,'1.1.1.2');
+                check($api->changes===[false],'manual action did not begin with unassign');
+                $run($now+11);
+                check($api->changes===[false,true],'manual action did not confirm unassign before delete');
+                $run($now+23);
+                $archive=$db->sql('SELECT ip,source,detected_at,deleted_at FROM float_filter_history')->fetch();
+                check($archive && $archive['ip']==='1.1.1.2' && $archive['source']==='manual' &&
+                    $archive['detected_at']>0 && $archive['deleted_at']>=$archive['detected_at'],'manual evidence not preserved');
+            }
+            foreach (glob($dir.'/diagnostics/*') as $file) { unlink($file); }
+            rmdir($dir.'/diagnostics');
+            return;
+        }
         check(!FleetReview::intent($db,$now),'early test');
         $visible=json_encode($catalog->view());
         check(str_contains($visible,'Region') && !str_contains($visible,'test-secret') && !str_contains($visible,'private-url'),'catalog leaked');
@@ -108,6 +128,9 @@ foreach (['green','red','mixed','quota','stale','inuse','audit','changed','missi
             $expected=[false,true];
             check(isset($db->get('used')['1.1.1.2']),'released address entered pool before deletion confirmation');
             $run($t+44);
+            $archive=$db->sql('SELECT * FROM float_filter_history')->fetch();
+            check($archive && $archive['ip']==='1.1.1.2' && $archive['source']==='live' &&
+                $archive['deleted_at']>=$archive['detected_at'],'live evidence and deletion missing from archive');
         }
         check($api->changes===$expected && (bool)$api->removed===(bool)$expected,'cleanup or duplicate mutation');
         check(isset($db->get('used')['1.1.1.2'])===!$expected,'incorrect quarantine');

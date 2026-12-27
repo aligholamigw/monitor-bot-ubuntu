@@ -16,7 +16,7 @@ class FleetApi {
         }
         if ($body!==null) {
             $headers[]='Content-Type: application/json';
-            curl_setopt($curl,CURLOPT_POSTFIELDS,json_encode($body,JSON_THROW_ON_ERROR));
+            curl_setopt($curl,CURLOPT_POSTFIELDS,json_encode($body===[]?(object)[]:$body,JSON_THROW_ON_ERROR));
         }
         $data='';
         curl_setopt_array($curl,[CURLOPT_CUSTOMREQUEST=>$method,CURLOPT_HTTPHEADER=>$headers,
@@ -70,7 +70,7 @@ class FleetApi {
         ensureFleet($id>0 && $this->cfg['hetzner']!=='','شناسهٔ شناور یا دسترسی هتزنر معتبر نیست.');
         $url='https://api.hetzner.cloud/v1/floating_ips/'.$id;
         if ($delete) { $this->http($url,$this->cfg['hetzner'],'DELETE'); return; }
-        $result=$this->http($url.'/actions/unassign',$this->cfg['hetzner'],'POST');
+        $result=$this->http($url.'/actions/unassign',$this->cfg['hetzner'],'POST',[],10);
         ensureFleet(in_array($result['action']['status']??'',['running','success'],true),'درخواست آزادسازی تأیید نشد.');
     }
 

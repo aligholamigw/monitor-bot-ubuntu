@@ -150,9 +150,10 @@ if ((panel)); then
     install -d -m 0755 "$app_dir/web" "$app_dir/web/vendor"
     install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,telemetry.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
     install -m 0644 "$source_dir"/web/vendor/{xterm.js,xterm.css,xterm-LICENSE} "$app_dir/web/vendor/"
-    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,pg-observer.php,inventory-terminal.py} "$app_dir/bin/"
+    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,pg-observer.php,inventory-terminal.py,refresh-subscriptions.php} "$app_dir/bin/"
     install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"
     install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,pg-observer@,terminal,web}.service /etc/systemd/system/
+    install -m 0644 "$source_dir"/deploy/monitor-bot-subscriptions.{service,timer} /etc/systemd/system/
 fi
 systemctl daemon-reload
 systemctl enable --now cron.service
@@ -170,6 +171,7 @@ if ((panel)); then
         systemctl is-active --quiet "$unit" || fail "Check journalctl -u $unit"
     done
     [[ -S /run/monitor-bot-terminal/bridge.sock ]] || fail 'The local SSH terminal socket did not start.'
+    systemctl enable --now monitor-bot-subscriptions.timer
     printf '%s\n' 'Local dashboard: http://127.0.0.1:17491 (SSH tunnel only)'
 fi
 printf '%s\n' 'Monitor Bot is installed. Send /start in Telegram.' \

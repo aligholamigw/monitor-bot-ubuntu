@@ -56,7 +56,7 @@ final class FleetReview
             if (!$entry || !in_array($panel.':'.$entry['host'],$node['hosts'],true)) { continue; }
             $feed=$this->db->get('feed:'.$panel)['data']??[];
             if (abs($now-($feed['now']??0))>90) { continue; }
-            $rows=FleetCatalog::activeRows($feed)[$entry['host'].':'.$entry['port']]??[];
+            $rows=FleetCatalog::matchEntry($entry,FleetCatalog::activeRows($feed));
             if (in_array($state['ip'],array_column($rows,'ip'),true)) { return $entry; }
         }
         return null;
@@ -69,13 +69,66 @@ final class FleetReview
         $server=$api->server($node,$inv);
         $f=array_column($inv['floats'],null,'id')[$row['fid']]??null;
         ensureFleet($f && $f['ip']===$ip && $f['server']===$server['id'] && $f['name']===$row['name'] && !$f['blocked']
-            && $server['ip']!==$ip && $api->cfg['prefix']!=='' && str_starts_with($f['name'],$api->cfg['prefix']),'تخصیص شناور تغییر کرده است.');
+            && $server['ip']!==$ip && (!empty($row['manual']) ||
+                ($api->cfg['prefix']!=='' && str_starts_with($f['name'],$api->cfg['prefix']))),'تخصیص شناور تغییر کرده است.');
         ensureFleet($ip!==$state['ip'] && $api->record($node)['content']===$state['ip'],'آدرس فعال تغییر کرده است.');
         foreach ($api->cfg['nodes'] as $id=>$other) {
             $job=$this->db->get('job:'.$id);
             ensureFleet(!in_array($ip,[$job['old']??'',$job['new']??'',$this->db->get('state:'.$id)['ip']??''],true),'شناور در حال استفاده است.');
         }
         return [$server,$inv];
+    }
+
+    public function manualDelete(string $id,int $fid,string $ip): void
+    {
+        $db=$this->db;
+        $node=$this->api->cfg['nodes'][$id]??null;
+        $state=$db->get('state:'.$id);
+        $review=$db->get('reviews')[$fid]??[];
+        ensureFleet($fid>0 && App::publicIPv4($ip) && $node && $node['mode']==='live' && !empty($state['ip'])
+            && !$db->get('job:'.$id) && !$db->get('reboot:'.$id)
+            && !in_array($review['stage']??'',['pending','hold','checking'],true),
+            'سرور یا شناور در وضعیت مناسب برای حذف دستی نیست.');
+        $float=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??null;
+        ensureFleet($float && $float['ip']===$ip && $float['server']===$node['serverId'],'فهرست شناورها را بازخوانی کنید.');
+        $row=['id'=>$id,'fid'=>$fid,'ip'=>$ip,'name'=>$float['name'],'manual'=>true,'delete'=>true,'link'=>[
+            'sid'=>$node['serverId'],'dns'=>$node['dns'],'hostPin'=>hash('sha256',$node['hostKey'])
+        ]];
+        $now=time();
+        $row['evidence']=$review['evidence']??'manual:'.bin2hex(random_bytes(12));
+        $this->beginUnassign($row,$node,$state,$now);
+        $db->event($node['name'],'float-delete-request',$ip.' • درخواست دستی حذف ثبت شد.',false);
+    }
+
+    private function beginUnassign(array &$row,array $node,array $state,int $now): void
+    {
+        $db=$this->db;
+        $fid=$row['fid']; $ip=$row['ip'];
+        [$server]=$this->unused($row,$node,$state);
+        ensureFleet($node['user']==='root','پاک‌سازی شناور به دسترسی SSH کاربر root نیاز دارد.');
+        $this->api->ssh($node,$server);
+        $this->api->checkUnused($ip);
+        $fresh=$this->api->hc('floating_ips/'.$fid)['floating_ip']??[];
+        ensureFleet(($fresh['id']??0)===$fid && ($fresh['ip']??null)===$ip && ($fresh['name']??null)===$row['name']
+            && ($fresh['server']??null)===$server['id'] && ($fresh['blocked']??true)===false
+            && (!$row['delete'] || ($fresh['protection']['delete']??true)===false),'مالکیت یا محافظت حذف تغییر کرده است.');
+        $row=array_replace($row,['stage'=>'pending','at'=>$now,'next'=>$now+10,'operation'=>'unassign']);
+        $used=$db->get('used'); $used[$ip]=$row['id'];
+        $reviews=$db->get('reviews'); $reviews[$fid]=$row;
+        $db->db->beginTransaction();
+        try {
+            if (!empty($row['manual'])) { $db->recordFilteredFloat($row['evidence'],$ip,$fid,$node['name'],'manual',$now); }
+            $db->set('used',$used);
+            $db->set('reviews',$reviews);
+            $db->db->commit();
+        } catch (Throwable $failure) {
+            $db->db->rollBack();
+            throw $failure;
+        }
+        try { $this->api->retireFloat($fid,false); }
+        catch (Throwable $failure) {
+            Diagnostics::write($db->base,'fleet.float_unassign_unknown',['ip'=>$ip]+Diagnostics::error($failure));
+        }
     }
 
     public function markRetired(string $id,int $fid,bool $confirmed): void
@@ -124,7 +177,7 @@ final class FleetReview
             ensureFleet(!in_array($ip,$result['present'],true),'پاکسازی آدرس از سرور تأیید نشد.');
         }
         if ($row['delete'] && !$deleting && !$olderDelete) {
-            ensureFleet((FleetCatalog::reviewLinks($db)[$row['host']]??[])===$row['link'],
+            ensureFleet(!empty($row['manual']) || (FleetCatalog::reviewLinks($db)[$row['host']]??[])===$row['link'],
                 'سیاست حذف تغییر کرده است. IP برای بررسی دستی نگه داشته شد.');
             $fresh=$api->hc('floating_ips/'.$row['fid'])['floating_ip']??[];
             ensureFleet(($fresh['id']??0)===$row['fid'] && ($fresh['ip']??null)===$ip && ($fresh['name']??null)===$row['name']
@@ -140,6 +193,11 @@ final class FleetReview
         $db->set('inventory',$inv);
         $db->set('retired:'.$ip,[]);
         $db->set('used',$used);
+        if ($row['delete']) {
+            $key=$row['evidence']??'legacy:'.$row['fid'].':'.$row['at'];
+            $db->recordFilteredFloat($key,$ip,$row['fid'],$node['name'],'live',$row['at']);
+            $db->recordFloatDeletion($key,$now);
+        }
         $history=$db->get('float-review-history');
         array_unshift($history,['ip'=>$ip,'node'=>$node['name'],'action'=>$row['delete']?'deleted':'released','at'=>$now]);
         $db->set('float-review-history',array_slice($history,0,12));
@@ -224,20 +282,14 @@ final class FleetReview
                         } elseif ($answer==='green' || $confirmed) {
                             $delete=$confirmed;
                             $row['stage']=$delete?'blocked':'green'; $row['next']=0;
+                            if ($delete) {
+                                $row['evidence']='live:'.$row['ticket'];
+                                $db->recordFilteredFloat($row['evidence'],$ip,$fid,$node['name'],'live',$now);
+                            }
                             $db->event($node['name'],'float-test',$ip.($delete?' • دو بار الگوی فیلتری ثبت شد.':' • هر پنج شبکه سبز بودند.'));
                             if ($link['policy']==='delete' || (!$delete && $link['policy']==='release')) {
-                                [$server]=$this->unused($row,$node,$state);
-                                ensureFleet($node['user']==='root','برای پاکسازی شناور، دسترسی root لازم است.');
-                                $this->api->ssh($node,$server);
-                                $this->api->checkUnused($ip);
-                                $fresh=$this->api->hc('floating_ips/'.$fid)['floating_ip']??[];
-                                ensureFleet(($fresh['id']??0)===$fid && $fresh['ip']===$ip && $fresh['name']===$row['name']
-                                    && $fresh['server']===$server['id'] && ($fresh['blocked']??true)===false
-                                    && (!$delete || ($fresh['protection']['delete']??true)===false),'مالکیت یا محافظت حذف تغییر کرد.');
-                                $row['stage']='pending'; $row['at']=$now; $row['next']=$now+10; $row['delete']=$delete; $row['operation']='unassign';
-                                $used=$db->get('used'); $used[$ip]=$id; $db->set('used',$used);
-                                $reviews[$fid]=$row; $db->set('reviews',$reviews);
-                                $this->api->retireFloat($fid,false);
+                                $row['delete']=$delete;
+                                $this->beginUnassign($row,$node,$state,$now);
                             }
                         }
                     } elseif (($slot['until']??0)<$now) {

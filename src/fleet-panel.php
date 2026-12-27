@@ -150,6 +150,9 @@ final class FleetPanel {
             $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
         $reviewHistory=$db->get('float-review-history');
+        $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
+        $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
+            FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
         $floatProfiles=($input['view']??null)==='stock'?(new FleetCatalog($db))->profiles():[];
         if ($floatProfiles) {
             foreach ($inventory['floats'] as $float) {
@@ -162,7 +165,7 @@ final class FleetPanel {
                 $reviews[$float['id']]=['stage'=>$due>time()?'wait':'recorded','next'=>$due>time()?$due:0];
             }
         }
-        return compact('reviews','reviewHistory','floatProfiles','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        return compact('reviews','reviewHistory','filterHistory','floatProfiles','subscriptionsView','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -178,6 +181,14 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-delete') {
+            ensureFleet(($d['confirm']??false)===true && is_string($d['ip']??null),'تأیید IP برای حذف لازم است.');
+            $db->locked(function() use ($db,$api,$c,$id,$d) {
+                ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است. صفحه را تازه کنید.');
+                (new FleetReview($db,$api))->manualDelete($id,(int)($d['fid']??0),$d['ip']);
+            });
+            return ['message'=>'درخواست ثبت شد. حذف بعد از تأیید لغو تخصیص و پاک‌سازی انجام می‌شود.'];
+        }
         if ($action==='float-mark-retired') {
             $db->locked(fn()=>(new FleetReview($db,$api))->markRetired($id,(int)($d['fid']??0),($d['confirm']??false)===true));
             return ['message'=>'IP قبلی برای بازآزمایی ثبت شد.'];

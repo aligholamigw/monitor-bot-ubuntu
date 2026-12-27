@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every fifteen minutes for due subscription refreshes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

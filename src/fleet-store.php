@@ -22,7 +22,13 @@ final class FleetStore {
             CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at INTEGER,node TEXT,kind TEXT,msg TEXT,sent INTEGER);
             CREATE INDEX IF NOT EXISTS event_time ON events(at);
-            CREATE TABLE IF NOT EXISTS metrics(at INTEGER,node TEXT,mbps REAL,base REAL,PRIMARY KEY(at,node));");
+            CREATE TABLE IF NOT EXISTS metrics(at INTEGER,node TEXT,mbps REAL,base REAL,PRIMARY KEY(at,node));
+            CREATE TABLE IF NOT EXISTS float_filter_history(
+                evidence_id TEXT PRIMARY KEY, ip TEXT NOT NULL, fid INTEGER, node TEXT NOT NULL,
+                source TEXT NOT NULL, detected_at INTEGER NOT NULL, deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS float_filter_history_date ON float_filter_history(detected_at DESC);
+            CREATE INDEX IF NOT EXISTS float_filter_history_ip ON float_filter_history(ip);");
     }
     public function sql(string $sql, array $values=[]): PDOStatement {
         $q=$this->db->prepare($sql); $q->execute($values); return $q;
@@ -33,6 +39,28 @@ final class FleetStore {
     }
     public function set(string $name, mixed $value): void {
         $this->sql('INSERT OR REPLACE INTO kv VALUES(?,?)',[$name,json_encode($value,JSON_THROW_ON_ERROR)]);
+    }
+    public function recordFilteredFloat(string $key,string $ip,?int $fid,string $node,string $source,int $at): void {
+        $this->sql('INSERT OR IGNORE INTO float_filter_history(evidence_id,ip,fid,node,source,detected_at) VALUES(?,?,?,?,?,?)',
+            [$key,$ip,$fid,$node,$source,$at]);
+    }
+    public function recordFloatDeletion(string $key,int $at): void {
+        $this->sql('UPDATE float_filter_history SET deleted_at=? WHERE evidence_id=? AND deleted_at IS NULL',[$at,$key]);
+    }
+    public function seedFilteredFloatHistory(): void {
+        if ($this->get('float-filter-history-seeded',false)) { return; }
+        $rows=$this->sql("SELECT id,at,node,msg FROM events WHERE kind='float-reviewed' AND msg LIKE '%حذف در هتزنر تأیید شد.'");
+        foreach ($rows->fetchAll() as $row) {
+            $ip=explode(' • ',$row['msg'],2)[0];
+            if (!App::publicIPv4($ip)) { continue; }
+            $at=(int)$row['at'];
+            if ($this->sql('SELECT 1 FROM float_filter_history WHERE ip=? AND deleted_at BETWEEN ? AND ?',
+                [$ip,$at-60,$at+60])->fetchColumn()) { continue; }
+            $key='previous:'.$row['id'];
+            $this->recordFilteredFloat($key,$ip,null,$row['node'],'previous',$at);
+            $this->recordFloatDeletion($key,$at);
+        }
+        $this->set('float-filter-history-seeded',true);
     }
     public function event(string $node,string $kind,string $msg,bool $notify=true): void {
         $this->sql('INSERT INTO events(at,node,kind,msg,sent) VALUES(?,?,?,?,?)',[time(),$node,$kind,$msg,(int)!$notify]);

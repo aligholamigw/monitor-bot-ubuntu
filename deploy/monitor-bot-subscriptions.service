@@ -1,0 +1,20 @@
+[Unit]
+Description=Refresh Monitor Bot subscriptions when due
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=monitorbot
+Group=monitorbot
+Environment=MONITOR_BOT_CONFIG=/etc/monitor-bot/config.php
+ExecStart=/usr/bin/php /opt/monitor-bot/bin/refresh-subscriptions.php
+WorkingDirectory=/opt/monitor-bot
+TimeoutStartSec=75
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/monitor-bot
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

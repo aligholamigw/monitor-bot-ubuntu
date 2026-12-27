@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 final class FleetCatalog
 {
-    public function __construct(private FleetStore $db) {}
+    public function __construct(private FleetStore $db,private ?Closure $fetch=null) {}
 
     public static function parse(string $body,string $panel): array
     {
@@ -19,6 +19,7 @@ final class FleetCatalog
             if (!$port || $port>65535 || !filter_var($host,FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME)) { continue; }
             $name=trim(preg_replace('/[\x00-\x1f\x7f]/',' ',rawurldecode($m[4]??'')));
             if (strlen($name)>300 || !preg_match('//u',$name)) { $name=''; }
+            $matchName=$name;
             $source=explode('#',$line,2)[0];
             if (!str_contains($source,'?')) { $source.='?'; }
             $id=substr(hash('sha256',"$panel\n$host\n$port\n$name"),0,24);
@@ -26,7 +27,7 @@ final class FleetCatalog
                 $id=substr(hash('sha256',$id.$source),0,24);
                 $name.=' · '.substr($id,0,4);
             }
-            $entries[$id]=compact('id','panel','host','port','name','source');
+            $entries[$id]=compact('id','panel','host','port','name','source','matchName');
             ensureFleet(count($entries)<=500,'تعداد کانفیگ‌ها بیشتر از ۵۰۰ است.');
         }
         ensureFleet((bool)$entries,'کانفیگ VLESS معتبری دریافت نشد. داده‌های قبلی حفظ شدند.');
@@ -48,10 +49,40 @@ final class FleetCatalog
         }
     }
 
-    public function refresh(string $panel,string $url): void
+    public function refresh(string $panel,string $url,?int $dueAt=null): void
     {
         ensureFleet(in_array($panel,['p1','p2'],true),'پنل معتبر نیست.');
-        $url=trim($url)?:($this->read($panel)['url']??'');
+        $lock=fopen($this->db->base['data_dir'].'/subscription-'.$panel.'.lock','c');
+        ensureFleet(is_resource($lock),'فایل قفل اشتراک در دسترس نیست.');
+        try {
+            ensureFleet(flock($lock,LOCK_EX|LOCK_NB),'دریافت اشتراک همین پنل در جریان است.');
+            $stored=$this->read($panel);
+            if ($dueAt!==null && ($stored['at']??0)+86400>$dueAt) { return; }
+            $url=trim($url)?:($stored['url']??'');
+            $body=$this->fetch!==null?($this->fetch)($url):self::download($url);
+            $entries=self::parse($body,$panel);
+            $sealed=$this->db->seal(['url'=>$url,'entries'=>$entries,'at'=>time()]);
+            $this->db->set('subscription:'.$panel,$sealed);
+            $this->db->set('subscription-status:'.$panel,[]);
+        } finally { fclose($lock); }
+    }
+
+    public function refreshDue(int $now): void
+    {
+        foreach (['p1','p2'] as $panel) {
+            $sub=$this->read($panel);
+            $status=$this->db->get('subscription-status:'.$panel);
+            if (empty($sub['url']) || ($sub['at']??0)+86400>$now || ($status['attempt']??0)+3600>$now) { continue; }
+            try { $this->refresh($panel,'',$now); }
+            catch (Throwable $error) {
+                $this->db->set('subscription-status:'.$panel,['attempt'=>$now,'error'=>FleetEngine::error($error)]);
+                Diagnostics::write($this->db->base,'subscription.daily_error',['panel'=>$panel]+Diagnostics::error($error));
+            }
+        }
+    }
+
+    private static function download(string $url): string
+    {
         $uri=parse_url($url);
         ensureFleet(strlen($url)<=4096 && ($uri['scheme']??'')==='https' && ($uri['port']??443)>0
             && !isset($uri['user']) && !isset($uri['fragment']) && filter_var($url,FILTER_VALIDATE_URL)
@@ -72,8 +103,7 @@ final class FleetCatalog
         $http=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);
         if ($success===false) { throw new FleetError('اتصال HTTPS اشتراک برقرار نشد (cURL '.curl_errno($ch).').'); }
         ensureFleet($http===200,'سرویس اشتراک پاسخ HTTP '.$http.' داد. لینک و اعتبار حساب را بررسی کنید.');
-        $entries=self::parse($body,$panel);
-        $this->db->locked(fn()=>$this->db->set('subscription:'.$panel,$this->db->seal(compact('url','entries')+['at'=>time()])));
+        return $body;
     }
 
     public function view(): array
@@ -81,18 +111,39 @@ final class FleetCatalog
         $subscriptions=$entries=[];
         foreach (['p1','p2'] as $p) {
             $sub=$this->read($p);
-            $subscriptions[$p]=['at'=>$sub['at'],'count'=>count($sub['entries']),'error'=>$sub['error']??''];
             $feed=$this->db->get('feed:'.$p)['data']??[];
             $active=self::activeRows(is_array($feed)?$feed:[]);
+            $status=$this->db->get('subscription-status:'.$p);
+            $subscriptions[$p]=['at'=>$sub['at'],'count'=>count($sub['entries']),'matched'=>0,
+                'feedAt'=>(int)($feed['now']??0),'error'=>$sub['error']??$status['error']??''];
             foreach ($sub['entries'] as $item) {
                 if (!is_array($item) || !is_string($item['id']??null) || !is_string($item['host']??null)
                     || !is_int($item['port']??null)) { continue; }
+                $monitor=self::matchEntry($item,$active);
+                if (!$monitor) { continue; }
+                $subscriptions[$p]['matched']++;
                 $entries[]=['id'=>$item['id'],'panel'=>$p,'host'=>$item['host'],'port'=>$item['port'],
                     'name'=>is_string($item['name']??null)?$item['name']:'',
-                    'monitor'=>$active[$item['host'].':'.$item['port']]??[]];
+                    'monitor'=>$monitor];
             }
         }
         return compact('subscriptions','entries');
+    }
+
+    private static function nameKey(string $name): string
+    {
+        if (class_exists(Normalizer::class)) { $name=Normalizer::normalize($name,Normalizer::FORM_KC) ?: $name; }
+        $name=preg_replace('/[\x{200E}\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{FE0F}]/u','',$name)??$name;
+        return strtolower(trim(preg_replace('/\s+/u',' ',$name)??$name));
+    }
+
+    public static function matchEntry(array $item,array $active): array
+    {
+        $name=$item['matchName']??$item['name']??'';
+        if (!is_string($name) || self::nameKey($name)==='') { return []; }
+        $rows=$active[$item['host'].':'.$item['port']]??[];
+        $key=self::nameKey($name);
+        return array_values(array_filter($rows,static fn($r)=>self::nameKey($r['name'])===$key));
     }
 
     public static function activeRows(array $feed): array
