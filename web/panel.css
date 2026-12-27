@@ -400,10 +400,48 @@ td button {
 tbody tr:hover {
   background: #f9fbfc;
 }
-.traffic {
-  color: var(--teal);
-  font-size: 24px;
-  font-weight: 700;
+.traffic-readings {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 14px 0 2px;
+}
+.traffic-reading {
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #eff4f7;
+  color: #163c63;
+}
+.traffic-reading.upload {
+  color: #166258;
+  background: #e8f6f1;
+}
+.traffic-reading.total {
+  color: #fff;
+  background: #224a50;
+}
+.reading-label {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+}
+.reading-label i {
+  font-style: normal;
+  font-weight: 800;
+}
+.traffic-reading strong {
+  display: block;
+  margin-top: 4px;
+  font-size: clamp(18px, 2vw, 25px);
+  line-height: 1.2;
+}
+.traffic-reading small {
+  color: inherit;
+  opacity: .85;
+}
+.traffic-legend {
+  margin: 4px 0 8px;
 }
 .plot {
   display: block;

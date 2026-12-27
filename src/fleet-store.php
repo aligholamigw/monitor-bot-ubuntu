@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__.'/diagnostics.php';
 
 final class FleetError extends RuntimeException {}
 function ensureFleet(bool $ok, string $message): void {
@@ -35,6 +36,7 @@ final class FleetStore {
     }
     public function event(string $node,string $kind,string $msg,bool $notify=true): void {
         $this->sql('INSERT INTO events(at,node,kind,msg,sent) VALUES(?,?,?,?,?)',[time(),$node,$kind,$msg,(int)!$notify]);
+        Diagnostics::write($this->base,'fleet.event',['node'=>$node,'kind'=>$kind,'message'=>$msg,'notify'=>$notify]);
     }
     public function locked(callable $fn): mixed {
         $f=fopen($this->base['data_dir'].'/fleet.lock','c');

@@ -125,6 +125,11 @@ final class FleetPanel {
                 (new FleetEngine($db,$api))->refreshPool();
                 return ['message'=>'مخزن از هتزنر دریافت شد.'];
             }
+            if ($action==='restart-haproxy') {
+                ensureFleet($n && $n['edge'] && ($d['confirm']??false)===true,'درخواست ری‌استارت معتبر نیست.');
+                (new FleetEngine($db,$api))->manualRestart($id,$n);
+                return ['message'=>'HAProxy راه‌اندازی مجدد شد و فعال است.'];
+            }
             if ($action==='repair' && $n) {
                 $st=$db->get('state:'.$id);
                 $added=(new FleetEngine($db,$api))->repair($id,$n,$d['ip']??'',time(),$st);
@@ -211,7 +216,7 @@ final class FleetPanel {
             try {
                 foreach ($reset as $key) {
                     $old=$db->get('state:'.$key);
-                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm'])));
+                    $db->set('state:'.$key,array_intersect_key($old,array_flip(['grace','lastChange','newIp','alarm','restart_at'])));
                 }
                 $db->saveSettings($c);
                 $db->event($n['name']??'Panel','control','تنظیمات ذخیره شد • '.$action,false);

@@ -62,6 +62,14 @@ try {
     ensureFleet(hash_equals($_SESSION['csrf'],$_SERVER['HTTP_X_CSRF']??''),'نشست معتبر نیست.');
     if ($action==='logout') { session_destroy(); respond(['ok'=>true]); }
     session_write_close();
+    if ($action==='diagnostics-download') {
+        $nodes=[];
+        foreach ($db->settings()['nodes'] as $node) {
+            $nodes[]=array_intersect_key($node,array_flip(['name','hosts','dns','mode','edge','iface','threshold','reloads','drop']));
+        }
+        Diagnostics::download($config,['fleet_nodes'=>$nodes,'fleet_last_beat'=>$db->get('beat',0),
+            'cdn_domains'=>$config['domains'],'cdn_monitor_max_age'=>$config['max_sample_age']??null]);
+    }
     respond((new FleetPanel($db))->run($action,$d));
 } catch(Throwable $e) {
     respond(['error'=>$e->getMessage()==='BUSY'?'ربات مشغول است. چند ثانیه دیگر تلاش کنید.':FleetEngine::error($e)],400);

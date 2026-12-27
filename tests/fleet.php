@@ -3,7 +3,7 @@ declare(strict_types=1);
 require dirname(__DIR__).'/src/app.php';
 
 class DemoApi extends FleetApi {
-    public int $owner=0, $reloads=0, $patches=0, $assigns=0, $tick=0;
+    public int $owner=0, $reloads=0, $patches=0, $assigns=0, $tick=0, $restarts=0;
     public float $traffic=10;
     public string $ip='1.1.1.1';
     public bool $breakSSH=false, $ambiguous=false, $missing=false, $edgeOffline=false, $wrongOwner=false;
@@ -37,6 +37,10 @@ class DemoApi extends FleetApi {
         return $ip!==null;
     }
     public function record(array $n): array { return ['id'=>'abc','content'=>$this->ip]; }
+    public function restartHaproxy(array $n,array $s): void {
+        $this->restarts++;
+        if ($this->breakSSH) { throw new FleetError('mock restart error'); }
+    }
     public function patch(array $n,string $id,string $ip): void {
         $this->patches++; $this->ip=$ip; $this->steps[]='patch';
         if ($this->ambiguous) { throw new FleetError('mock timeout'); }
@@ -171,6 +175,30 @@ foreach (['reboot','present','dns','owner','observe','paused','pending','offline
     checkFleet(count($api->steps)===$expected && !$api->assigns && !$api->patches && !$api->reloads && !$db->get('used'),'isolation and repeat safety '.$case);
 }
 unset($ui);
+$n=$node;
+$n['edge']=true;
+$api=new DemoApi($c,$base);
+$engine=new FleetEngine($db,$api);
+$db->set('state:demo',['streak'=>4]);
+$engine->manualRestart('demo',$n);
+$blocked=false;
+try { $engine->manualRestart('demo',$n); } catch(FleetError) { $blocked=true; }
+$state=$db->get('state:demo');
+checkFleet($blocked && $api->restarts===1 && $api->reloads===0 && $state['streak']===0 && $state['grace']>=time()+179,
+    'manual restart is separate from reload and resets evidence with cooldown');
+$db->set('job:demo',['stage'=>'ssh']); $db->set('state:demo',[]);
+$blocked=false;
+try { $engine->manualRestart('demo',$n); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && $api->restarts===1,'manual restart blocked during IP operation');
+$db->set('job:demo',[]); $api->breakSSH=true;
+$failed=false;
+try { $engine->manualRestart('demo',$n); } catch(FleetError) { $failed=true; }
+$trace='';
+foreach (glob($dir.'/diagnostics/*.jsonl') as $file) { $trace.=file_get_contents($file); }
+checkFleet($failed && $api->restarts===2 && str_contains($trace,'"kind":"restart-error"') && str_contains($trace,'"event":"fleet.round"')
+    && !str_contains($trace,'sample-secret'),'restart failure and monitor rounds logged without exposing fixture secret');
 unset($db,$engine);
+foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
+rmdir($dir.'/diagnostics');
 foreach(glob($dir.'/*') as $file) { unlink($file); }
 rmdir($dir);

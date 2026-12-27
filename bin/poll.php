@@ -49,6 +49,7 @@ while (true) {
         if ($error->getMessage() === 'BUSY') { usleep(500000); continue; }
         $reason = $error instanceof HttpFailure ? $error->getMessage() : get_class($error);
         if ($reason !== $lastError) {
+            Diagnostics::write($config,'telegram.poll_error',Diagnostics::error($error));
             error_log('Telegram polling failed: ' . $reason . ($error instanceof HttpFailure && $error->status === 409
                 ? ' (check for an active webhook or another poller)' : ''));
             $lastError = $reason;

@@ -72,11 +72,26 @@ final class Network implements Gateway
         if ($body !== null) {
             curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($body, JSON_THROW_ON_ERROR));
         }
+        $started = microtime(true);
         $raw = curl_exec($curl);
         $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         $curlCode = curl_errno($curl);
         $failed = $raw === false;
         curl_close($curl);
+        $path = (string)parse_url($url, PHP_URL_PATH);
+        $provider = $monitor ? 'monitor' : match (parse_url($url, PHP_URL_HOST)) {
+            'api.cloudflare.com'=>'cloudflare', 'api.telegram.org'=>'telegram', default=>'other'
+        };
+        $operation = match ($provider) {
+            'monitor'=>str_ends_with($path, '/status')?'status':(str_ends_with($path, '/live')?'live':'live_poll'),
+            'telegram'=>preg_match('~/(getUpdates|getFile|answerCallbackQuery|sendMessage|sendRichMessage|editMessageText)$~D', $path, $match)?$match[1]:'other',
+            'cloudflare'=>'dns',
+            default=>'request'
+        };
+        if ($operation!=='getUpdates' || $failed || $status!==200) {
+            Diagnostics::write($this->config,'api.http',['provider'=>$provider,'operation'=>$operation,'method'=>$method,
+                'http'=>$status,'curl'=>$curlCode,'retry_after'=>$retryAfter,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);
+        }
         // Do not log URLs, headers or response bodies: they can contain credentials.
         if ($failed || $status < 200 || $status >= 300) {
             $notModified = $status === 400 && is_string($raw)
@@ -233,6 +248,7 @@ final class App
         $now = time();
         if ($key !== null && isset($this->state['alerts'][$key]) && $now - $this->state['alerts'][$key] < $repeat) { return; }
         if ($key !== null) { $this->state['alerts'][$key] = $now; }
+        if ($key !== null) { Diagnostics::write($this->config,'cdn.alert',['code'=>$key,'message'=>$text]); }
         // Bound backlog if Telegram is unavailable for a long time.
         if (count($this->state['outbox']) >= 150) { array_shift($this->state['outbox']); }
         $this->state['outbox'][] = $text;
@@ -398,11 +414,14 @@ final class App
             return;
         }
         $t['pending']['attempts']++; $this->save();
+        Diagnostics::write($this->config,'cdn.dns_request',['domain'=>$domain,'old'=>$p['old'],'new'=>$p['new'],
+            'attempt'=>$t['pending']['attempts']]);
         try {
             $this->api->patch($p['record_id'], $p['new']);
             $verify = $this->dns($domain);
             if ($verify['content'] === $p['new']) { $this->finish($domain, $verify, $now); }
         } catch (Throwable $e) {
+            Diagnostics::write($this->config,'cdn.dns_error',['domain'=>$domain,'ip'=>$p['new']]+Diagnostics::error($e));
             $this->alert('patch-' . $domain, "⚠️ پاسخ تغییر DNS برای {$domain} قطعی نیست؛ اجرای بعدی ابتدا وضعیت Cloudflare را تطبیق می‌دهد.");
         }
     }
@@ -428,7 +447,10 @@ final class App
                     $this->observeManualDnsChange($domain, $dns[$domain], $now);
                 }
                 $this->state['targets'][$domain]['current_ip'] = $dns[$domain]['content'];
-            } catch (Throwable $e) { $this->alert('dns-' . $domain, "⛔ خواندن رکورد DNS ممکن نشد یا رکورد مبهم است: {$domain}. تعویض متوقف می‌ماند."); }
+            } catch (Throwable $e) {
+                Diagnostics::write($this->config,'cdn.dns_read_error',['domain'=>$domain]+Diagnostics::error($e));
+                $this->alert('dns-' . $domain, "⛔ خواندن رکورد DNS ممکن نشد یا رکورد مبهم است: {$domain}. تعویض متوقف می‌ماند.");
+            }
         }
         // Never reuse any IP found on either managed domain, even if manually added to pool.
         foreach ($dns as $domain => $r) {
@@ -476,6 +498,8 @@ final class App
             $c = $matches[0]; $key = $c['source_id'] . ':' . $c['id'];
             if (($t['config_key'] ?? '') !== $key) { $t['samples'] = []; $t['config_key'] = $key; }
             $dnsMatches = isset($dns[$domain]) && (!empty($dns[$domain]['proxied']) || ($c['entry_ip'] ?? '') === $dns[$domain]['content']);
+            Diagnostics::write($this->config,'cdn.match',['domain'=>$domain,'dns_ip'=>$dns[$domain]['content']??null,
+                'monitor_ip'=>filter_var($c['entry_ip']??'',FILTER_VALIDATE_IP)?:null,'matches'=>$dnsMatches,'proxied'=>$dns[$domain]['proxied']??null]);
             $sampleAfter = max($this->state['sample_floor'] ?? 0, $t['manual_sample_after'] ?? $t['not_before'] ?? 0);
             $trigger = []; $healthy = 0; $responding = 0; $failures = []; $orange = 0;
             $freshReplies = 0;

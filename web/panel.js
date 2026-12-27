@@ -120,7 +120,10 @@ async function api(action, params = {}) {
     body: JSON.stringify({ ...params, action }),
   });
   const d = await r.json();
-  if (r.status === 401) gate();
+  if (r.status === 401) {
+    gate();
+    if (action === 'session') return null;
+  }
   if (!r.ok) throw Error(d.error || 'اتصال برقرار نشد');
   return d;
 }
@@ -143,6 +146,20 @@ function plot(id) {
  <path d="${path('v')} L100 100 L0 100Z" fill="url(#g${id})"/>
  <path d="${path('b')}" fill="none" stroke="#517bca" stroke-width="1.5" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
  <path d="${path('v')}" fill="none" stroke="#00997d" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><div class="axis"><span>${date(values[0].t, false)}</span><span>${date(values.at(-1).t, false)}</span></div></div>`;
+}
+function trafficReadings(edge, fresh) {
+  const rate = (value) => fresh && typeof value === 'number' && Number.isFinite(value) ? num(value) : '—';
+  const total = edge.total_mbs ?? (typeof edge.mbps === 'number' ? edge.mbps / 8 : null);
+  const readings = [
+    ['download', '↓', 'دانلود سرور', edge.download_mbs],
+    ['upload', '↑', 'آپلود سرور', edge.upload_mbs],
+    ['total', '∑', 'جمع', total],
+  ];
+  return '<div class="traffic-readings" aria-label="نرخ ترافیک از دید سرور">' +
+    readings.map(([kind, symbol, label, value]) =>
+      '<div class="traffic-reading ' + kind + '"><span class="reading-label"><i aria-hidden="true">' + symbol +
+      '</i>' + label + '</span><strong>' + ltr(rate(value)) + '</strong><small dir="ltr">MB/s</small></div>',
+    ).join('') + '</div>';
 }
 const events = (list) =>
   list.length
@@ -184,11 +201,11 @@ function servers() {
       'ترافیک کل',
       num(
         edges.reduce(
-          (v, [id]) => v + (data.time - data.states[id].edge?.at < 45 ? data.states[id].edge.mbps : 0),
+          (v, [id]) => v + (data.time - data.states[id].edge?.at < 45 ? data.states[id].edge.mbps / 8 : 0),
           0,
         ),
       ),
-      'مگابیت بر ثانیه • HAProxy',
+      'مگابایت بر ثانیه • HAProxy',
       'signal',
     ) +
     stat(
@@ -218,11 +235,14 @@ function servers() {
     .map(([id, n]) => {
       const s = data.states[id],
         e = s.edge || {};
+      const fresh = data.time - e.at < 45;
       return card(
         ltr(n.name),
-        `<div class="pair"><span class="traffic">${ltr(e.mbps != null ? num(e.mbps) + ' Mbps' : '—')}</span><span class="legend"><i class="pip alt"></i> مبنا ${num(e.base || 0)} • ${num(e.connections || 0)} اتصال</span></div>${plot(id)}` +
+        trafficReadings(e, fresh) + plot(id) +
+          '<div class="legend traffic-legend"><i class="pip alt"></i> خط مبنا ' +
+          ltr(fresh ? num(e.base / 8) + ' MB/s' : '—') + ' • ' + (fresh ? num(e.connections) : '—') + ' اتصال</div>' +
           (s.error ? '<div class="alert">' + esc(s.error) + '</div>' : ''),
-        tag(data.time - e.at < 45 ? 'زنده' : 'بدون داده', data.time - e.at < 45 ? 'good' : ''),
+        tag(fresh ? 'زنده' : (e.at ? 'آخرین نمونه قدیمی است' : 'بدون داده'), fresh ? 'good' : ''),
       );
     })
     .join('');
@@ -286,6 +306,9 @@ function reports() {
       new Date(d + 'T12:00Z').toLocaleDateString('fa-IR', { month: 'short', day: 'numeric' }),
     );
   return (
+    card('لاگ عیب‌یابی',
+      '<p>جزئیات تصمیم‌ها، تست‌ها و عملیات ربات در ۲۴ ساعت اخیر. نام و IP سرورها در گزارش ثبت می‌شوند.</p>',
+      btn('دانلود لاگ ۲۴ ساعت اخیر', 'diagnostics-download', '', 'primary')) +
     card(
       'تحلیل رخدادها',
       '<p>ساعت تهران • ' +
@@ -604,7 +627,7 @@ function info(id) {
  ${s.incident?.wait > data.time ? '<p>انتظار پس از ریلود تا ' + date(s.incident.wait) + '</p>' : ''}
  ${table(['مقصد', 'آی‌پی', 'شبکه‌ها'], rows)}
  <p>از چپ به راست • همراه اول، مخابرات، رایتل، ایرانسل مشهد و آسیاتک</p>
- <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
+ <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
   );
 }
 function render() {
@@ -667,6 +690,29 @@ document.addEventListener('click', (e) => {
       return;
     }
     switch (op) {
+      case 'diagnostics-download': {
+        const response = await fetch('/api', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF': csrf },
+          body: JSON.stringify({ action: op }),
+        });
+        if (response.status === 401) gate();
+        if (!response.ok) throw Error((await response.json()).error || 'دانلود گزارش ناموفق بود.');
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'monitor-diagnostics.jsonl';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        break;
+      }
+      case 'restart-haproxy':
+        if (confirm('HAProxy روی ' + cfg.nodes[id].name + ' راه‌اندازی مجدد شود؟ اتصال‌های جاری ممکن است لحظه‌ای قطع شوند.')) {
+          await act(op, { id, confirm: true });
+        }
+        break;
       case 'logout':
         await api('logout');
         gate();
@@ -842,7 +888,9 @@ document.addEventListener('submit', (e) => {
   }, e.submitter);
 });
 safe(async () => {
-  csrf = (await api('session')).csrf;
+  const session = await api('session');
+  if (!session) return;
+  csrf = session.csrf;
   await load(true);
 });
 setInterval(() => {

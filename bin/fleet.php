@@ -16,14 +16,21 @@ while(true) {
     if ($cfg['nodes'] && $start-$last>=$interval) {
         $last=$start;
         foreach(['p1','p2'] as $p) {
-            try { $feeds[$p]=$api->panel($p); $health[$p]='متصل'; }
-            catch(Throwable $e) { $feeds[$p]=[]; $health[$p]=FleetEngine::error($e); }
+            $started=microtime(true);
+            try { $feeds[$p]=$api->panel($p); $health[$p]='متصل'; $error=null; }
+            catch(Throwable $e) { $feeds[$p]=[]; $health[$p]=FleetEngine::error($e); $error=Diagnostics::error($e); }
+            Diagnostics::write($base,'fleet.feed',['panel'=>$p,'generated_at'=>(int)($feeds[$p]['now']??0),
+                'configs'=>count($feeds[$p]['configs']??[]),'duration_ms'=>(int)round((microtime(true)-$started)*1000),
+                'status'=>$health[$p],'error'=>$error]);
         }
     }
     if ($cfg['hetzner'] && $start-$stock>=300) {
         $stock=$start;
         try { $engine->refreshPool(); $health['hetzner']='متصل'; }
-        catch(Throwable $e) { $health['hetzner']=FleetEngine::error($e); }
+        catch(Throwable $e) {
+            $health['hetzner']=FleetEngine::error($e);
+            Diagnostics::write($base,'fleet.pool_error',Diagnostics::error($e)+['detail'=>$health['hetzner']]);
+        }
     }
     $db->set('health',$health);
     try {
@@ -39,7 +46,11 @@ while(true) {
                     ['text'=>'سرورها','callback_data'=>'fleet:list'],['text'=>'گزارش‌ها','callback_data'=>'fleet:report']
                 ]]]]);
             $db->sql('UPDATE events SET sent=1 WHERE id=?',[$e['id']]);
-        } catch(Throwable) { break; }
+            Diagnostics::write($base,'fleet.announcement',['node'=>$e['node'],'kind'=>$e['kind'],'result'=>'sent']);
+        } catch(Throwable $error) {
+            Diagnostics::write($base,'fleet.announcement',['node'=>$e['node'],'kind'=>$e['kind'],'result'=>'queued']+Diagnostics::error($error));
+            break;
+        }
     }
     if ($start-$clean>=3600) {
         $db->sql('DELETE FROM metrics WHERE at<?',[$start-172800]);

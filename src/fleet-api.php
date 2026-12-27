@@ -48,8 +48,15 @@ class FleetApi {
         foreach(['total_mbps','baseline_mbps','connections'] as $key) {
             ensureFleet(is_numeric($t[$key]??null) && $t[$key]>=0,'ترافیک پنل نامعتبر است.');
         }
+        $mbs = static function(string $field) use ($t): ?float {
+            $value=$t[$field.'_mbps']??null;
+            return is_numeric($value) && is_finite((float)$value) && $value>=0 ? (float)$value/8 : null;
+        };
         return ['mbps'=>(float)$t['total_mbps'],'base'=>(float)$t['baseline_mbps'],'connections'=>(int)$t['connections'],
-            'stamp'=>(string)($out['updated_at']??''),'load'=>$out['system']['load1']??null,'memory'=>$out['system']['mem_pct']??null];
+            'download_mbs'=>$mbs('rx'),'upload_mbs'=>$mbs('tx'),'total_mbs'=>$mbs('total'),
+            'stamp'=>substr((string)($out['updated_at']??''),0,32),
+            'load'=>is_numeric($out['system']['load1']??null)?(float)$out['system']['load1']:null,
+            'memory'=>is_numeric($out['system']['mem_pct']??null)?(float)$out['system']['mem_pct']:null];
     }
     public function hc(string $path,?array $body=null): array {
         ensureFleet($this->cfg['hetzner']!=='','توکن هتزنر وارد نشده است.');
@@ -102,6 +109,13 @@ class FleetApi {
     public function patch(array $n,string $id,string $ip): void { $this->cf($n)->patch($id,$ip); }
     // Return true only when this invocation added and verified an address.
     public function ssh(array $n,array $s,?string $ip=null): bool {
+        return $this->runSsh($n,$s,$ip,false);
+    }
+    public function restartHaproxy(array $n,array $s): void {
+        ensureFleet($n['edge'],'این سرور برای HAProxy تعریف نشده است.');
+        $this->runSsh($n,$s,null,true);
+    }
+    private function runSsh(array $n,array $s,?string $ip,bool $restart): bool {
         ensureFleet(App::publicIPv4($s['ip']) && ($ip===null || App::publicIPv4($ip)),'نشانی SSH معتبر نیست.');
         ensureFleet(preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$n['hostKey'])===1,'کلید عمومی میزبان SSH را ثبت کنید.');
         $dev=$n['iface']; $port=$n['port']; $user=$n['user'];
@@ -124,8 +138,12 @@ class FleetApi {
                 array_push($args,'-o','BatchMode=yes','-i',dirname($this->base['fleet_key']).'/id_ed25519');
             }
             $cmd="ip -4 -o addr show dev $dev | grep -Fq ' ".$s['ip']."/' || exit 22";
+            $sudo=$user==='root'?'':'/usr/bin/sudo -n ';
+            if ($restart) {
+                $cmd.="; ".$sudo."/usr/bin/systemctl restart haproxy.service || exit 27"
+                    ."; /usr/bin/systemctl is-active --quiet haproxy.service || exit 28";
+            }
             if ($ip!==null) {
-                $sudo=$user==='root'?'':'sudo -n ';
                 ensureFleet($ip!==$s['ip'],'آدرس شناور و اصلی یکسان است.');
                 $cmd.="; ip -4 -o addr show dev $dev | grep -Fq ' $ip/' && exit 0"
                     ."; all=\$(ip -4 -o addr show) || exit 23"
@@ -134,11 +152,23 @@ class FleetApi {
                     ."; ip -4 -o addr show dev $dev | grep -Fq ' $ip/32 ' || exit 26; exit 42";
             }
             array_push($args,$user.'@'.$s['ip'],$cmd);
-            $proc=proc_open(array_merge(['/usr/bin/timeout','18'], $args),
+            $started=microtime(true);
+            $proc=proc_open(array_merge(['/usr/bin/timeout',$restart?'40':'18'], $args),
                 [0=>['file','/dev/null','r'],1=>['file','/dev/null','w'],2=>['file','/dev/null','w'],3=>['pipe','r']],$pipes);
             ensureFleet(is_resource($proc),'SSH اجرا نشد.');
             if ($password) { fwrite($pipes[3],$n['password']."\n"); }
             fclose($pipes[3]); $code=proc_close($proc);
+            Diagnostics::write($this->base,'ssh.result',['node'=>$n['name'],'operation'=>$restart?'restart_haproxy':($ip===null?'check':'configure_ip'),
+                'ip'=>$ip,'exit_code'=>$code,'duration_ms'=>(int)round((microtime(true)-$started)*1000)]);
+            if ($restart) {
+                $message=match($code) {
+                    27=>'systemctl نتوانست HAProxy را ری‌استارت کند.',
+                    28=>'بعد از ری‌استارت، فعال بودن HAProxy تأیید نشد.',
+                    124,255=>'پاسخ نهایی ری‌استارت تأیید نشد. وضعیت HAProxy را بررسی کنید.',
+                    default=>'دسترسی SSH یا تطبیق کارت شبکه ناموفق بود • کد '.$code
+                };
+                ensureFleet($code===0,$message);
+            }
             if ($ip!==null && $code===42) { return true; }
             ensureFleet($code===0,'خطای SSH یا عدم تطبیق کارت شبکه • کد '.$code);
             return false;

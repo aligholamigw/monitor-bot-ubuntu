@@ -20,15 +20,16 @@ final class FleetEngine {
             if (!$list) { $types[]='missing'; $rows[]=['host'=>$host,'values'=>[]]; continue; }
             foreach($list as $c) {
                 $ip=$c['entry_ip']??''; $ips[]=$ip;
-                $key=$c['source_id'].':'.$c['id']; $values=[];
+                $key=$c['source_id'].':'.$c['id']; $values=[]; $sampleTimes=[];
                 foreach(self::WORKERS as $i=>$id) {
                     $w=$workers[$id]??[]; $s=$d['latest'][$key][$id]??[]; $ts=(int)($s['ts']??0);
                     $valid=($w['online']??false)===true && abs($now-($w['last_seen']??0))<=300 && $ts<=$now+30 && $ts>=$now-300;
                     $state=$valid ? ($s['status']??'') : '';
                     $values[]=match($state){'ok'=>'ok','weak'=>'weak','blocked','down'=>'red',default=>'missing'};
                     $times[$host.':'.$key.':'.$id]=$ts;
+                    $sampleTimes[$id]=$ts;
                 }
-                $rows[]=['host'=>$host,'ip'=>$ip,'values'=>$values];
+                $rows[]=['host'=>$host,'ip'=>is_string($ip)&&App::publicIPv4($ip)?$ip:null,'values'=>$values,'sample_times'=>$sampleTimes];
                 $red=count(array_keys($values,'red',true));
                 $types[]=match(true) {
                     in_array('missing',$values,true)=>'missing',
@@ -94,6 +95,8 @@ final class FleetEngine {
         $inv=$this->api->inventory();
         $this->db->set('inventory',$inv);
         $pool=self::pool($inv,$this->api->cfg['prefix'],$this->db->get('used'));
+        Diagnostics::write($this->db->base,'fleet.pool',['servers'=>count($inv['servers']),
+            'floating_total'=>count($inv['floats']),'available'=>count($pool),'available_by_zone'=>array_count_values(array_column($pool,'zone'))]);
         $state=count($pool)===0?'empty':(count($pool)<=2?'low':'ok');
         if ($state!=='ok' && $state!==$this->db->get('stock','')) {
             $this->db->event('Hetzner','stock','موجودی کم است • '.count($pool).' آی‌پی شناور آزاد');
@@ -113,6 +116,27 @@ final class FleetEngine {
         } else {
             $this->db->event($n['name'],'preview','افت پایدار ترافیک • در حالت واقعی HAProxy ریلود می‌شد.');
         }
+    }
+    public function manualRestart(string $id,array $n): void {
+        $db=$this->db;
+        ensureFleet($n['edge'] && !$db->get('job:'.$id),'ری‌استارت در عملیات ناتمام یا روی سرور مستقیم مجاز نیست.');
+        $state=$db->get('state:'.$id);
+        ensureFleet(time()>=($state['restart_at']??0)+90,'کمی صبر کنید و وضعیت درخواست قبلی را بررسی کنید.');
+        $server=$this->api->server($n,$this->api->inventory());
+        $now=time();
+        $state['restart_at']=$now;
+        $state['grace']=max($now+180,$state['grace']??0);
+        $state['streak']=$state['low']=0;
+        unset($state['incident']);
+        $db->set('state:'.$id,$state);
+        $db->event($n['name'],'restart-request','درخواست دستی راه‌اندازی مجدد HAProxy ثبت شد.',false);
+        try {
+            $this->api->restartHaproxy($n,$server);
+        } catch (Throwable $e) {
+            $db->event($n['name'],'restart-error',self::error($e));
+            throw $e;
+        }
+        $db->event($n['name'],'restart','HAProxy دستی راه‌اندازی مجدد شد و وضعیت فعال تأیید شد.');
     }
     private function rotate(string $id,array $n,array &$st): void {
         $api=$this->api; $db=$this->db;
@@ -143,10 +167,12 @@ final class FleetEngine {
         $action=$api->hc("floating_ips/$fid/actions/assign",['server'=>$server['id']])['action']??[];
         ensureFleet(!empty($action['id']) && ($action['status']??'')!=='error','تخصیص هتزنر تأیید نشد.');
         $job['action']=(int)$action['id']; $job['stage']='wait'; $db->set('job:'.$id,$job);
+        $db->event($n['name'],'assign-request','درخواست تخصیص شناور '.$new.' در هتزنر ثبت شد.',false);
         for ($i=0;$i<6 && ($action['status']??'')==='running';$i++) {
             sleep(1); $action=$api->hc('floating_ips/actions/'.$job['action'])['action']??[];
         }
         ensureFleet(($action['status']??'')==='success','تخصیص هنوز تأیید نشده است. وضعیت هتزنر را بررسی کنید.');
+        $db->event($n['name'],'assign-confirmed','تخصیص شناور '.$new.' در API هتزنر تأیید شد.',false);
         $this->complete($id,$n,$st,$job);
     }
     public function complete(string $id,array $n,array &$st,array $job): void {
@@ -168,6 +194,7 @@ final class FleetEngine {
                 ensureFleet($t['mbps']<=($st['incident']['base']??0)*(1-$n['drop']/100),'ترافیک برگشته است. DNS متوقف شد.');
             }
             $job['stage']='dns'; $db->set('job:'.$id,$job);
+            $db->event($n['name'],'dns-request',$n['dns'].' • '.$job['old'].' → '.$job['new'],false);
             $api->patch($n,$a['id'],$job['new']);
             ensureFleet($api->record($n)['content']===$job['new'],'بازخوانی DNS تأیید نشد.');
         }
@@ -233,6 +260,9 @@ final class FleetEngine {
         foreach($this->api->cfg['nodes'] as $id=>$n) {
             $st=$db->get('state:'.$id); $previous=$st['error']??'';
             $job=$db->get('job:'.$id);
+            $before=$st['streak']??0;
+            $previousRows=$st['rows']??null;
+            $decision='monitor';
             try {
                 $signal=self::signal($n,$feeds,$now);
                 self::countRound($st,$signal,max($n['floor'],$st['grace']??0));
@@ -254,6 +284,16 @@ final class FleetEngine {
                 $pattern=$st['signal']==='pattern' && $st['streak']>=$n['threshold'];
                 $afterReload=$pattern && $phase==='persistent' && min($st['times'])>($st['incident']['lastReload']??0);
                 $likely=$pattern && (!$n['edge'] || $afterReload || ($n['mode']==='observe' && $st['low']>=2));
+                $decision=match(true) {
+                    $st['signal']==='outage'=>'full_outage',
+                    $st['signal']!=='pattern'=>'no_filter_pattern',
+                    !$pattern=>'await_independent_rounds',
+                    !$likely=>'await_traffic_or_reload_evidence',
+                    $n['mode']!=='live'=>'automatic_rotation_off',
+                    $now<($st['grace']??0)=>'recovery_grace',
+                    $now<($st['retry']??0)=>'rotation_retry_delay',
+                    default=>'rotation_eligible'
+                };
                 if ($likely && ($st['alarm']??'')!==$st['ip']) {
                     $st['alarm']=$st['ip'];
                     $db->event($n['name'],'filter','الگوی احتمالی فیلترینگ • '.$st['ip'].' • '.$n['threshold'].' دور • '.['live'=>'واقعی','observe'=>'فقط گزارش','paused'=>'متوقف'][$n['mode']]);
@@ -262,15 +302,30 @@ final class FleetEngine {
                 if ($phase==='failed' && $n['mode']==='live') { throw new FleetError('ریلود تأیید نشد. تعویض مسدود است.'); }
                 if ($phase==='stale') { throw new FleetError('خوانش تازهٔ ترافیک دریافت نشد.'); }
                 if ($likely && $n['mode']==='live' && $now>=($st['grace']??0) && $now>=($st['retry']??0)) {
+                    $decision='rotate';
                     $st['retry']=$now+180; $db->set('state:'.$id,$st);
                     $this->rotate($id,$n,$st);
                 }
                 if ($now>=($st['retry']??0) || !$likely || !empty($st['newIp'])) { unset($st['error']); }
             } catch (Throwable $e) {
+                $decision='error';
                 $st['error']=self::error($e);
                 if ($previous!==$st['error']) { $db->event($n['name'],'error',$st['error']); }
             }
             $db->set('state:'.$id,$st);
+            $pending=$db->get('job:'.$id);
+            $traffic=array_intersect_key($st['edge']??[],array_flip(['at','mbps','base','connections',
+                'download_mbs','upload_mbs','total_mbs','load','memory']));
+            Diagnostics::write($db->base,'fleet.round',[
+                'node'=>$n['name'],'mode'=>$n['mode'],'decision'=>$decision,'signal'=>$st['signal']??null,
+                'ip'=>App::publicIPv4($st['ip']??'')?$st['ip']:null,'workers'=>self::WORKERS,
+                'rows'=>($st['rows']??[])!==$previousRows?($st['rows']??[]):null,
+                'streak_before'=>$before,'streak'=>$st['streak']??0,'threshold'=>$n['threshold'],
+                'phase'=>$st['phase']??null,'traffic'=>$traffic,'drop_percent'=>$n['drop']??null,
+                'low_reads'=>$st['low']??0,'incident'=>$st['incident']??null,'grace_until'=>$st['grace']??null,
+                'retry_at'=>$st['retry']??null,'ip_check'=>$st['ipCheck']??null,'error'=>$st['error']??null,
+                'pending'=>array_intersect_key($pending,array_flip(['old','new','stage','at']))
+            ]);
         }
     }
 }

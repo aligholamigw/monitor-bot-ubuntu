@@ -19,7 +19,19 @@ try {
             if ($now - ($app->state['last_monitor_poll'] ?? 0) >= 60 || $app->state['live']['needs_monitor']) {
                 $app->state['last_monitor_poll'] = $now;
                 $app->state['live']['needs_monitor'] = false;
-                $app->tick($now);
+                try { $app->tick($now); }
+                finally {
+                    $state=$app->state;
+                    $targets=[];
+                    foreach ($state['targets'] as $domain=>$target) {
+                        $targets[$domain]=array_intersect_key($target,array_flip(['samples','rotation_note','current_ip','not_before','changed_at','awaiting_health']));
+                        $targets[$domain]['pending']=array_intersect_key($target['pending']??[],array_flip(['old','new','attempts','eligible_until','live_retry_after']));
+                    }
+                    Diagnostics::write($config,'cdn.round',['mode'=>$state['dry_run']?'dry_run':'live','paused'=>$state['paused'],
+                        'threshold'=>$state['threshold'],'operator_policy'=>$config['operator_policy'],'targets'=>$targets,
+                        'connections'=>$state['connection']??[], 'pool'=>array_count_values(array_column($state['pool'],'status')),
+                        'scan_paused'=>$state['scan']['paused'],'manual_paused'=>$state['manual']['paused']]);
+                }
             }
             $app->liveStep(time());
             $app->flush();
@@ -32,6 +44,7 @@ try {
     } while (microtime(true) < $until);
 } catch (Throwable $e) {
     if ($e->getMessage() === 'BUSY') { exit(0); }
+    Diagnostics::write($config??[],'cdn.runner_error',Diagnostics::error($e));
     fwrite(STDERR, date('c') . ' Cron failed (' . get_class($e) . "). Check configuration, data directory and APIs.\n");
     exit(1);
 }
