@@ -612,7 +612,8 @@ trait LiveOperations
             if (!$intent) { $this->state['manual']['paused'] = true; $this->save(); }
         }
         if (!$intent && isset($this->config['fleet_key']) && ($this->state['live']['review_after']??0)<=$now) {
-            $review=FleetReview::intent(new FleetStore($this->config),$now);
+            $fleetStore=new FleetStore($this->config);
+            $review=FleetReview::intent($fleetStore,$now)??FleetFloatScan::intent($fleetStore,$now);
             if ($review) { [$intent,$privateTemplate]=$review; }
         }
         if (!$intent && !$this->state['scan']['paused']) {

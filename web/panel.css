@@ -1170,6 +1170,13 @@ nav button {
 .sub-list { overflow:auto; max-height:350px; }
 .sub-status:not(:empty) { margin-top:10px; }
 .sub-status.sub-error { color:#97253b; }
+.scan-float-status { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; border-radius:12px; background:#f4f8f9; padding:10px 12px; margin-block:8px; }
+.scan-float-status small { display:block; color:var(--sub); }
+.scan-float-status progress,.scan-float-status .telemetry-warning { grid-column:1/-1; width:100%; }
+.scan-float-status progress { accent-color:var(--teal); height:8px; }
+.scan-float-nav { margin-top:8px; color:var(--sub); }
+#float-scan-target { display:grid; gap:8px; }
+#float-scan-form select { width:100%; }
 .telemetry-measures span,.telemetry-summary span { color:var(--accent,var(--sub)); font-size:11px; }
 .telemetry-measures strong,.telemetry-summary strong { font-size:14px; overflow-wrap:anywhere; }
 .telemetry-measures small { font-size:10px; white-space:normal; }

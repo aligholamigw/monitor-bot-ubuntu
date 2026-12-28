@@ -28,7 +28,9 @@ final class FleetStore {
                 source TEXT NOT NULL, detected_at INTEGER NOT NULL, deleted_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS float_filter_history_date ON float_filter_history(detected_at DESC);
-            CREATE INDEX IF NOT EXISTS float_filter_history_ip ON float_filter_history(ip);");
+            CREATE INDEX IF NOT EXISTS float_filter_history_ip ON float_filter_history(ip);
+            CREATE TABLE IF NOT EXISTS float_scan_results(fid INTEGER PRIMARY KEY, at INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS float_scan_results_date ON float_scan_results(at DESC);");
     }
     public function sql(string $sql, array $values=[]): PDOStatement {
         $q=$this->db->prepare($sql); $q->execute($values); return $q;

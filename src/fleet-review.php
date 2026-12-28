@@ -45,7 +45,7 @@ final class FleetReview
         return [['purpose'=>'floating','ip'=>$row['ip'],'domain'=>null,'fid'=>$row['fid'],'ticket'=>$row['ticket']],$entry['source']];
     }
 
-    private function matched(array $link,array $node,array $state,int $now): ?array
+    public function matched(array $link,array $node,array $state,int $now): ?array
     {
         if ($node['mode']!=='live' || $link['sid']!==$node['serverId'] || $node['dns']!==$link['dns']
             || $link['hostPin']!==hash('sha256',$node['hostKey']) || FleetEngine::domainAwaiting($node,$state)
@@ -91,6 +91,7 @@ final class FleetReview
             'سرور یا شناور در وضعیت مناسب برای حذف دستی نیست.');
         $float=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??null;
         ensureFleet($float && $float['ip']===$ip && $float['server']===$node['serverId'],'فهرست شناورها را بازخوانی کنید.');
+        ensureFleet(!FleetFloatScan::isTemporary($float['name']),'این IP در گردش اسکن شناور است.');
         $row=['id'=>$id,'fid'=>$fid,'ip'=>$ip,'name'=>$float['name'],'manual'=>true,'delete'=>true,'link'=>[
             'sid'=>$node['serverId'],'dns'=>$node['dns'],'hostPin'=>hash('sha256',$node['hostKey'])
         ]];
@@ -142,6 +143,7 @@ final class FleetReview
             'وضعیت سرور یا شناور برای ثبت IP قبلی مناسب نیست.');
         $f=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??null;
         ensureFleet($f && $f['server']===$node['serverId'],'شناور اختصاص‌یافته را در مخزن بازخوانی کنید.');
+        ensureFleet(!FleetFloatScan::isTemporary($f['name']),'این IP در گردش اسکن شناور است.');
         $ip=$f['ip'];
         $existing=$db->get('retired:'.$ip);
         ensureFleet(empty($existing['id']),'این آدرس از قبل به‌عنوان IP قبلی ثبت شده است.');

@@ -120,6 +120,7 @@ function step(App $app,FakeAPI $api,int $now): void { $api->liveNow=$now; $app->
 function check(bool $condition,string $message): void { if (!$condition) { throw new RuntimeException($message); } }
 $tests=[];
 require __DIR__.'/review.php';
+require __DIR__.'/float-scan.php';
 foreach ($tests as $name=>$test) {
     $test();
     echo "PASS $name\n";

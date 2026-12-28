@@ -17,6 +17,10 @@ while (true) {
                 if (time()-$now<2) {
                     try { (new FleetReview($db,$engine->api))->maintain(time()); }
                     catch (Throwable $e) { Diagnostics::write($base,'fleet.review_worker',Diagnostics::error($e)); }
+                    if (time()-$now<2) {
+                        try { (new FleetFloatScan($db,$engine->api))->advance(time()); }
+                        catch (Throwable $e) { Diagnostics::write($base,'fleet.scan_worker',Diagnostics::error($e)); }
+                    }
                 }
             }
         });

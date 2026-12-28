@@ -74,6 +74,15 @@ class FleetApi {
         ensureFleet(in_array($result['action']['status']??'',['running','success'],true),'درخواست آزادسازی تأیید نشد.');
     }
 
+    public function floatingLocations(): array {
+        return array_map(static fn($location)=>array_intersect_key($location,array_flip(['name','city','country','network_zone'])),
+            $this->listing('locations'));
+    }
+
+    public function renameFloating(int $id,string $name): void {
+        $this->http('https://api.hetzner.cloud/v1/floating_ips/'.$id,$this->cfg['hetzner'],'PUT',['name'=>$name],10);
+    }
+
     public function checkUnused(string $ip): void {
         $zones=$this->cfg['zones'];
         if (!empty($this->base['cloudflare_zone_id']) && !in_array($this->base['cloudflare_zone_id'],array_column($zones,'id'),true)) {

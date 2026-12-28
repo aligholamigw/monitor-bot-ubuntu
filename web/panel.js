@@ -285,6 +285,66 @@ function reviewBadge(ip) {
   const tone=review.stage==='green'?'good':review.stage==='hold'||review.stage==='blocked'?'bad':'warn';
   return tag(label[review.stage]||'بازآزمایی',tone)+(review.next?'<small>'+date(review.next)+'</small>':'');
 }
+let floatScanOffset=0;
+function floatScanCard() {
+  const scan=data.floatScan||{};
+  const run=scan.run||{};
+  const active=Boolean(run.stage && run.stage!=='done');
+  const stage={ready:'آمادهٔ شروع',creating:'در انتظار ساخت', 'unassigned-new':'آمادهٔ تخصیص',
+    assigning:'تخصیص به سرور',live:'تست لایو در مانیتورینگ',detaching:'لغو تخصیص و پاک‌سازی',
+    publishing:'انتقال به مخزن',hold:'نیازمند بررسی',done:'پایان'};
+  const status=run.stage?'<div class="scan-float-status"><div><strong>'+esc(run.nodeName)+' · '+ltr(run.loc)+'</strong>'+
+    '<small>'+num(run.done)+' از '+num(run.total)+' بررسی شد'+(run.ip?' · '+ltr(run.ip):'')+'</small></div>'+
+    tag(stage[run.stage]||run.stage,run.stage==='hold'?'bad':active?'warn':'good')+
+    '<progress max="'+run.total+'" value="'+run.done+'" aria-label="پیشرفت اسکن شناور"></progress>'+
+    (run.error?'<small class="telemetry-warning">'+esc(run.error)+'</small>':'')+'</div>':'<p>با یک سرور تست و یک لوکیشن، IPv4های تازه را یکی‌یکی بررسی کن.</p>';
+  const results=scan.results||[];
+  const rows=results.length?'<ul class="float-list">'+results.map(r=>{
+    const kind={green:['سالم · در مخزن','good'],red:['فیلترشده · قرنطینه','bad'],retry:['تست نامشخص · قرنطینه','warn']}[r.answer];
+    const retry=!active && r.answer!=='green'?(r.retryAt<=data.time?
+      btn('بازآزمایی','float-scan-retest',r.fid):'<small>بازآزمایی بعد از '+date(r.retryAt)+'</small>'):'';
+    return '<li><span>'+esc(r.nodeName)+' · '+ltr(r.loc)+'<small>'+date(r.testedAt)+'</small></span><strong>'+
+      ltr(r.ip)+'</strong><span>'+tag(kind[0],kind[1])+retry+'</span></li>';
+  }).join('')+'</ul>':'';
+  const navigation=scan.total>20?'<div class="row scan-float-nav">'+
+    (scan.offset>0?btn('جدیدتر','float-scan-page',scan.offset-20):'')+
+    '<small>'+num(scan.offset+1)+' تا '+num(scan.offset+results.length)+' از '+num(scan.total)+'</small>'+
+    (scan.offset+results.length<scan.total?btn('قدیمی‌تر','float-scan-page',scan.offset+20):'')+'</div>':'';
+  return card('اسکن شناور',status+rows+navigation,(active?btn('توقف ساخت','float-scan-stop','','danger'):btn('اسکن جدید','float-scan-open','','primary'))+
+    (run.stage==='hold'?btn('بررسی دوبارهٔ عملیات','float-scan-resume'):''));
+}
+
+function floatScanForm(options) {
+  const configs=options.entries||[];
+  const targets=entries().filter(([,node])=>node.mode==='live' && node.user==='root' && configs.some(x=>node.hosts.includes(x.panel+':'+x.host)));
+  const servers=new Map((options.servers||[]).map(s=>[s.id,s]));
+  if (!targets.length) {
+    dialog('اسکن شناور','<p>برای اسکن، یک سرور واقعی با SSH کاربر root و کانفیگ منطبق با مانیتورینگ لازم است.</p>'+
+      btn('اشتراک‌های گوداپنل','inventory-subs'));
+    return;
+  }
+  dialog('اسکن IPv4 شناور','<form id="float-scan-form" class="host-form"><label>سرور تست'+
+    select('id',Object.fromEntries(targets.map(([id,node])=>[id,node.name])),targets[0][0])+'</label>'+
+    '<div id="float-scan-target"></div><label>تعداد شناور<input name="count" type="number" min="1" max="10" value="1" required></label>'+
+    '<p class="tip">هر IP ساخته‌شده در هتزنر هزینه دارد. IPهای قرمز یا نامشخص برای بازآزمایی آزاد و در قرنطینه نگه داشته می‌شوند و هزینه‌شان ادامه دارد.</p>'+
+    '<div class="actions"><button class="primary">بررسی و شروع</button>'+btn('انصراف','close')+'</div></form>');
+  const form=$('#float-scan-form');
+  const update=()=>{
+    const node=cfg.nodes[form.elements.id.value];
+    const available=configs.filter(x=>node.hosts.includes(x.panel+':'+x.host));
+    const locations=(options.locations||[]).filter(l=>l.network_zone===servers.get(node.serverId)?.zone);
+    const preferred=data.floatProfiles?.[form.elements.id.value]?.entry;
+    $('#float-scan-target').innerHTML='<label>کانفیگ تست'+select('entry',Object.fromEntries(available.map(x=>
+      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),preferred||available[0]?.id)+'</label>'+
+      '<label>لوکیشن IPv4'+select('loc',Object.fromEntries(locations.map(l=>
+      [l.name,[l.name,l.city,l.country].filter(Boolean).join(' · ')])),locations[0]?.name)+'</label>'+
+      (locations.length?'':'<small>مخزن هتزنر را بازخوانی کن تا منطقهٔ شبکهٔ این سرور مشخص شود.</small>');
+    form.querySelector('button.primary').disabled=!locations.length;
+  };
+  form.elements.id.onchange=update;
+  update();
+}
+
 function stock() {
   const floats=data.inventory.floats || [];
   const eligible=new Set(data.pool.map((f)=>f.id));
@@ -336,6 +396,7 @@ function stock() {
     num(eligible.size)+'</strong></span><span>متصل <strong>'+num([...assigned.values()].flat().length)+
     '</strong></span><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
     btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('اشتراک‌های گوداپنل','inventory-subs'))+
+    floatScanCard()+
     card('آی‌پی‌های آزاد',
       lines(free,(ip)=>line(ip,eligible.has(ip.id)?tag('آمادهٔ تعویض','good'):
         tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن')+reviewBadge(ip))))+
@@ -345,7 +406,7 @@ function stock() {
       '<li><span>'+esc(r.node)+'<small>'+date(r.at)+'</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
       tag(r.action==='deleted'?'حذف از هتزنر':'بازگشت به مخزن',r.action==='deleted'?'warn':'good')+'</span></li>').join('')+'</ul>'):'')+
     (data.filterHistory?.length?card('آخرین IPهای فیلترشده','<ul class="float-list">'+data.filterHistory.map(r=>
-      '<li><span>'+esc(r.node)+'<small>'+date(r.detected_at)+' · '+esc({manual:'ثبت مدیر',live:'نتیجهٔ تست لایو',previous:'سابقهٔ حذف'}[r.source]||'')+
+      '<li><span>'+esc(r.node)+'<small>'+date(r.detected_at)+' · '+esc({manual:'ثبت مدیر',live:'نتیجهٔ تست لایو',previous:'سابقهٔ حذف',scan:'اسکن شناور'}[r.source]||'')+
       '</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
       (r.deleted_at?tag('حذف شد','warn')+'<small>'+date(r.deleted_at)+'</small>':tag('فیلتری ثبت شد','bad'))+
       '</span></li>').join('')+'</ul>'):'')+
@@ -812,7 +873,7 @@ function render() {
 }
 async function load(enter = false) {
   const ticket = ++seq;
-  const result = await api('snapshot', { filter, days, view:page });
+  const result = await api('snapshot', { filter, days, view:page, scanOffset:floatScanOffset });
   if (ticket !== seq) return;
   data = result;
   cfg = data.config;
@@ -861,6 +922,20 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'float-scan-open':
+        floatScanForm(await api('float-scan-options'));
+        break;
+      case 'float-scan-page':
+        floatScanOffset=Number(id);
+        await load();
+        break;
+      case 'float-scan-stop':
+      case 'float-scan-resume':
+        await act(op);
+        break;
+      case 'float-scan-retest':
+        await act(op,{fid:Number(id),confirm:true});
+        break;
       case 'subscription-refresh':
         await updateSubscription(id,'');
         break;
@@ -1067,6 +1142,13 @@ document.addEventListener('submit', (e) => {
       return;
     }
     const formName=form.getAttribute('id')||'';
+    if (formName==='float-scan-form') {
+      if (confirm('تا '+d.count+' شناور هزینه‌دار در '+d.loc+' برای تست روی '+cfg.nodes[d.id].name+' ساخته شود؟')) {
+        floatScanOffset=0;
+        await act('float-scan-start',{...d,confirm:true});
+      }
+      return;
+    }
     if (formName==='float-profile-form') {
       if (d.policy==='delete' && !confirm('پس از دو تست مستقل با الگوی فیلتری، شناور قدیمی از سرور جدا و در هتزنر حذف شود؟')) return;
       await act('float-profile',{...d,confirm:true});
@@ -1146,6 +1228,7 @@ setInterval(() => {
     page !== 'settings' &&
     !document.activeElement.matches('select,input,textarea') &&
     Date.now() - lastDisplayPoll >= ((page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot)) ||
+      (page==='stock' && data?.floatScan?.run?.stage && !['done','hold'].includes(data.floatScan.run.stage)) ||
       (page==='cdn' && (!data?.cdn.manual?.paused || data?.cdn.manualActive)) ? 4800 : 14800)
   ) {
     lastDisplayPoll = Date.now();

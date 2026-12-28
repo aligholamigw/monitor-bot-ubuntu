@@ -150,6 +150,7 @@ final class FleetPanel {
             $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
         $reviewHistory=$db->get('float-review-history');
+        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))->view((int)($input['scanOffset']??0)):null;
         $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
         $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
             FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
@@ -165,7 +166,7 @@ final class FleetPanel {
                 $reviews[$float['id']]=['stage'=>$due>time()?'wait':'recorded','next'=>$due>time()?$due:0];
             }
         }
-        return compact('reviews','reviewHistory','filterHistory','floatProfiles','subscriptionsView','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        return compact('reviews','reviewHistory','filterHistory','floatProfiles','subscriptionsView','floatScan','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -181,6 +182,30 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-scan-options') {
+            $catalog=new FleetCatalog($db);
+            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[]];
+        }
+        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-stop','float-scan-resume'],true)) {
+            return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
+                ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
+                $scan=new FleetFloatScan($db,$api);
+                if ($action==='float-scan-stop') {
+                    $scan->stop(time());
+                    return ['message'=>'ساخت IP جدید متوقف شد. آدرس جاری تا پایان بررسی پیگیری می‌شود.'];
+                }
+                if ($action==='float-scan-resume') {
+                    $scan->resume(time());
+                    return ['message'=>'بررسی وضعیت عملیات از سر گرفته شد.'];
+                }
+                ensureFleet(($d['confirm']??false)===true,'تأیید اسکن لازم است.');
+                $retest=$action==='float-scan-retest'?(int)($d['fid']??0):0;
+                ensureFleet($action!=='float-scan-retest' || $retest>0,'شناسهٔ بازآزمایی نامعتبر است.');
+                $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
+                $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,$retest,time());
+                return ['message'=>$retest?'بازآزمایی IP موجود ثبت شد.':'اسکن شناور ثبت شد.'];
+            });
+        }
         if ($action==='float-delete') {
             ensureFleet(($d['confirm']??false)===true && is_string($d['ip']??null),'تأیید IP برای حذف لازم است.');
             $db->locked(function() use ($db,$api,$c,$id,$d) {

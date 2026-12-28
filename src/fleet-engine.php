@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__.'/fleet-api.php';
 require_once __DIR__.'/fleet-review.php';
+require_once __DIR__.'/fleet-float-scan.php';
 require_once __DIR__.'/fleet-signals.php';
 require_once __DIR__.'/fleet-recovery.php';
 require_once __DIR__.'/fleet-floating-sync.php';
@@ -52,6 +53,7 @@ final class FleetEngine {
     }
     public static function pool(array $inventory,string $prefix,array $used): array {
         $list=array_filter($inventory['floats']??[],fn($f)=>$prefix!=='' && str_starts_with($f['name'],$prefix)
+            && !FleetFloatScan::isTemporary($f['name'])
             && $f['server']===null && !$f['blocked'] && !isset($used[$f['ip']]) && $f['zone']!=='');
         usort($list,fn($a,$b)=>strnatcasecmp($a['name'],$b['name']));
         return $list;
