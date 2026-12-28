@@ -99,7 +99,7 @@ try {
     if ($action==='telemetry-history') {
         $key=$d['key']??'';
         ensureFleet(is_string($key) && preg_match('/^(?:pg:p[12]:[0-9a-f]{16}:[0-9]{1,20}|(?:ssh|edge):[a-zA-Z0-9_-]{1,64})$/D',$key),'مقصد نمودار معتبر نیست.');
-        respond((new ServerTelemetry($db))->history($key,(int)($d['from']??0),(int)($d['until']??0),time()));
+        respond((new ServerTelemetry($db))->history($key,(int)($d['from']??0),(int)($d['until']??0),time(),($d['compare']??false)===true));
     }
     if (str_starts_with($action,'inventory-') || str_starts_with($action,'terminal-')) {
         respond((new ServerInventory($db))->run($action,$d,$terminalOwner));

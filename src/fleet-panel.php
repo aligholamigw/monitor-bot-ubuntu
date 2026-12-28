@@ -112,6 +112,10 @@ final class FleetPanel {
         $db=$this->db; $states=[]; $jobs=[]; $dnsRecords=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
         foreach($c['nodes'] as $id=>$n) {
             $states[$id]=$db->get('state:'.$id);
+            if (isset($states[$id]['rotationWatch'])) {
+                $states[$id]['rotationWatch']=array_intersect_key($states[$id]['rotationWatch'],
+                    array_flip(['stage','confirmed','checkAt','healthyAt']));
+            }
             $states[$id]['domain_waiting']=FleetEngine::domainAwaiting($n,$states[$id]);
             $cachedDns=$db->get('dns:'.$id);
             if (($cachedDns['domain']??null)===$n['dns']) { $dnsRecords[$id]=$cachedDns; }
@@ -135,6 +139,14 @@ final class FleetPanel {
         }
         $cdn['pool']=array_count_values(array_column($state['pool'],'status'));
         $cdn['ready']=array_keys(array_filter($state['pool'],fn($p)=>$p['status']==='available'));
+        $cdn['readyProofs']=[];
+        foreach ($cdn['ready'] as $ip) {
+            $entry=$state['pool'][$ip];
+            if (!empty($entry['networks'])) {
+                $cdn['readyProofs'][$ip]=['networks'=>$entry['networks'],'at'=>$entry['verified_at']??null,
+                    'group'=>$entry['download_group']??null];
+            }
+        }
         foreach ($cdn['scan']['ranges']??[] as $i=>$r) {
             $cdn['scan']['ranges'][$i]['id']??=substr(hash('sha256',$r['start'].':'.$r['end']),0,16);
         }
@@ -185,6 +197,13 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-pool-test') {
+            $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+            ensureFleet(($d['confirm']??false)===true && $fid!==false && $fid>0 && is_string($d['ip']??null),
+                'تأیید و شناسهٔ شناور لازم است.');
+            (new FleetFloatScan($db,$api))->submitPoolCheck($fid,$d['ip'],time());
+            return ['message'=>'IP در صف بررسی قرار گرفت. نتیجه روی کارت آن نمایش داده می‌شود.'];
+        }
         if ($action==='float-rotate-preview') {
             ensureFleet((bool)$n,'سرور در پایش ثبت نشده است.');
             return ['ip'=>(new FleetEngine($db,$api))->manualCurrent($id,$n)];
@@ -311,17 +330,12 @@ final class FleetPanel {
                 }
                 return ['message'=>'IP جدید روی DNS تأیید شد. شناور قبلی برای تست روی سرور دیگری رزرو شد.'];
             }
-            if ($action==='float-pool-test' || $action==='float-verification-resume') {
+            if ($action==='float-verification-resume') {
                 $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
                 ensureFleet(($d['confirm']??false)===true && $fid!==false && $fid>0,'تأیید و شناسهٔ شناور لازم است.');
                 $scan=new FleetFloatScan($db,$this->providedApi??new FleetApi($c,FleetStore::applyCdn($base,$c)));
-                if ($action==='float-verification-resume') {
-                    $scan->resumeVerification($fid,time());
-                    return ['message'=>'پیگیری بازآزمایی ادامه پیدا کرد.'];
-                }
-                ensureFleet(is_string($d['ip']??null),'نشانی شناور لازم است.');
-                $scan->queuePoolCheck($fid,$d['ip'],time());
-                return ['message'=>'همین IP برای تست رزرو شد. نتیجهٔ پنج شبکه روی کارت آن می‌آید.'];
+                $scan->resumeVerification($fid,time());
+                return ['message'=>'پیگیری بازآزمایی ادامه پیدا کرد.'];
             }
             if ($action==='refresh') {
                 (new FleetEngine($db,$api))->refreshPool();

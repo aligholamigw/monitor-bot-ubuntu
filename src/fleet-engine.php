@@ -140,7 +140,8 @@ final class FleetEngine {
             ensureFleet(!in_array($review['stage']??'',['checking','pending','hold'],true),'این شناور در عملیات دیگری است.');
         }
         $used=$db->get('used');
-        $pool=self::pool($inv,$api->cfg['prefix'],$used,FleetFloatScan::quality($db,$inv));
+        $requested=array_fill_keys(array_column(FleetFloatScan::verificationInbox($db),'ip'),true);
+        $pool=self::pool($inv,$api->cfg['prefix'],$used+$requested,FleetFloatScan::quality($db,$inv));
         $candidate=null;
         foreach($pool as $f) { if ($f['zone']===$server['zone']) { $candidate=$f; break; } }
         ensureFleet($candidate!==null,'مخزن IP سازگار با منطقهٔ سرور خالی است.');
@@ -153,7 +154,10 @@ final class FleetEngine {
         ensureFleet($manualIp!==null || self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time())),
             'تست‌ها پیش از تخصیص منقضی شدند.');
         $job=['old'=>$old,'previousFid'=>$assigned[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
-        if ($manualIp!==null) { $job['manual']=true; $job['oldName']=$assigned[0]['name']; }
+        if ($assigned) { $job['oldName']=$assigned[0]['name']; }
+        if ($manualIp!==null) { $job['manual']=true; }
+        $quality=FleetFloatScan::quality($db,['floats'=>[$candidate]])[$fid]??[];
+        if (($quality['ip']??null)===$new && count(array_keys($quality['networks']??[],'green',true))===5) { $job['testedGreen']=true; }
         $used[$new]=$used[$old]=$id;
         $db->db->beginTransaction();
         try {
@@ -195,12 +199,17 @@ final class FleetEngine {
         $st['grace']=time()+max(600,180+(int)($a['ttl']??0)); $st['streak']=0; $st['low']=0;
         $st['lastChange']=time(); $st['newIp']=$job['new']; $st['last_rotated_ip']=$job['new'];
         unset($st['incident'],$st['error']);
+        $edgeWatch=!empty($n['edge']) && !empty($job['previousFid']) && isset($job['oldName']);
+        if ($edgeWatch) {
+            $st['rotationWatch']=$this->newRotationWatch($id,$job,$a,time());
+        }
         $db->db->beginTransaction();
         try {
             $db->set('state:'.$id,$st); $db->set('job:'.$id,[]);
             $db->set('retired:'.$job['new'],['active'=>true,'id'=>'']);
             $retired=['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>time(),'dns'=>$n['dns']];
-            if (!empty($job['manual'])) {
+            if ($edgeWatch) { $retired['cross']=true; }
+            elseif (!empty($job['manual'])) {
                 $retired['cross']=true;
                 $ttl=(int)($a['ttl']??0);
                 (new FleetFloatScan($db,$api))->queueRetired($id,$n,$job,time()+($ttl>1?max(60,$ttl):300));
@@ -304,10 +313,11 @@ final class FleetEngine {
                     }
                     $pasarReason??=self::pasarGuardReason($n,$st,$st['traffic_baseline'],null,$now);
                 }
-                if ($pasarReason!==null && !$rebootPending && !$job && $n['mode']==='live') {
+                $watching=!$domainWaiting && !$job && $n['mode']==='live' && $this->watchRotatedEdge($id,$n,$st,$now);
+                if (!$watching && $pasarReason!==null && !$rebootPending && !$job && $n['mode']==='live') {
                     $this->queuePasarGuard($id,$n,$pasarReason,$now);
                 }
-                if (!$domainWaiting && !$rebootPending && $pasarReason===null) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
+                if (!$watching && !$domainWaiting && !$rebootPending && $pasarReason===null) { $this->checkOutage($id,$n,$st,$now,(bool)$job); }
                 $rebootPending=(bool)$db->get('reboot:'.$id);
                 $pgPending=!empty($db->get('pg:'.$id)['job']);
                 $likely=!$domainWaiting && $pasarReason===null && !$pgPending && (self::filterConfirmed($st,$n,$now)
@@ -340,7 +350,7 @@ final class FleetEngine {
                     $job=[];
                 }
                 if ($job) { throw new FleetError('عملیات ناتمام • '.$job['stage'].' • نیاز به بررسی در پنل'); }
-                if ($likely && !$rebootPending && $n['mode']==='live' && $now>=($st['grace']??0) && $now>=($st['retry']??0)) {
+                if ($likely && !$watching && !$rebootPending && $n['mode']==='live' && $now>=($st['grace']??0) && $now>=($st['retry']??0)) {
                     $decision='rotate';
                     $st['retry']=$now+180; $db->set('state:'.$id,$st);
                     $this->rotate($id,$n,$st);

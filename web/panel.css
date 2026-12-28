@@ -1258,3 +1258,8 @@ nav button {
   .telemetry-measures > .telemetry-rings { grid-column:1/-1; grid-row:1; justify-self:center; gap:2px 18px; }
   .telemetry-plot canvas { height:132px; }
 }
+.telemetry-controls .telemetry-compare { display:flex; flex-direction:row; align-items:center; gap:7px; }
+.telemetry-compare input { width:auto; min-height:0; }
+.telemetry-comparison { margin-block:12px; padding:10px; border:1px solid var(--line); border-radius:12px; }
+.telemetry-comparison h3 { margin:0 0 4px; }
+.telemetry-legend .telemetry-previous::before { background:none; border-block-start:2px dashed currentColor; }

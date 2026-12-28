@@ -95,10 +95,11 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
     'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','free-delete',
-    'verify-ready','verify-previous','verify-no-alternate','verify-quarantine'] as $case) {
+    'verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
+    'verify-pool-double'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
-        if (in_array($case,['parallel-cdn','live-fallback','two-monitors'],true)) {
+        if (in_array($case,['parallel-cdn','live-fallback','two-monitors','verify-pool-double'],true)) {
             $app->config['backup_monitor_url']='https://backup.example.org/api/u/test/status';
         }
         $app->config['data_dir']=$dir;
@@ -129,8 +130,26 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
-            if (in_array($case,['verify-ready','verify-previous','verify-no-alternate','verify-quarantine'],true)) {
-                $cross=in_array($case,['verify-previous','verify-no-alternate'],true);
+            if ($case==='verify-pool-double') {
+                foreach ([55,56] as $fid) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                    $provider->floating[$fid]['name']='Monitor-'.$fid;
+                }
+                $db->set('inventory',$provider->inventory());
+                $db->locked(function() use ($scanner,$now) {
+                    $scanner->submitPoolCheck(55,'1.1.1.2',$now);
+                    $scanner->submitPoolCheck(56,'1.1.1.3',$now);
+                });
+                foreach ([0,5,10,15] as $delta) { $fresh($now+$delta); $scanner->advance($now+$delta); }
+                step($app,$live,$now+17);
+                check($live->createRoutes===[false,true] && count($scanner->view()['verification'])===2,
+                    'back-to-back pool requests were blocked or did not use independent routes');
+                return;
+            }
+            if (in_array($case,['verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable'],true)) {
+                $retirement=in_array($case,['verify-retired-delete','verify-retired-unstable'],true);
+                $alternate=$case==='verify-previous' || $retirement;
+                $cross=$alternate || $case==='verify-no-alternate';
                 for ($i=0;$i<($cross?3:1);$i++) {
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
                 }
@@ -139,7 +158,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 if ($cross) {
                     $provider->floating[55]['server']=7;
                     $provider->records['relay.example.org']=['id'=>'old','content'=>'1.1.1.2','ttl'=>60];
-                    if ($case==='verify-previous') {
+                    if ($alternate) {
                         $cfg['nodes']['y']=array_replace($cfg['nodes']['x'],['name'=>'other','serverId'=>8,
                             'dns'=>'other.example.org','hosts'=>['p1:other.example.org']]);
                         $db->saveSettings($cfg);
@@ -163,6 +182,11 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                         && $provider->assignments===[[57,7]] && $provider->floating[55]['server']===7,
                         'manual rotation ignored quality or moved the old IP before confirming DNS');
                     $next=$db->get('float-verification-queue')[55]['next'];
+                    if ($retirement) {
+                        $requests=$db->get('float-verification-queue');
+                        $requests[55]+=['autoRetire'=>true,'replacement'=>'1.1.1.4','stableAt'=>$next];
+                        $db->set('float-verification-queue',$requests);
+                    }
                 } else {
                     $scanner->queuePoolCheck(55,'1.1.1.2',$now);
                     check(FleetEngine::pool($provider->inventory(),'Monitor-',$db->get('used'))===[],
@@ -172,14 +196,15 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $stopped=['stage'=>'done','batch'=>'old-scan','endReason'=>'stopped','budget'=>4,'built'=>1,'green'=>0,'goal'=>1,
                     'identity'=>[7]];
                 $db->set('float-scan',$stopped);
-                $refresh=function(int $at) use ($fresh,$db,$cross,$case): void {
+                $refresh=function(int $at) use ($fresh,$db,$cross,$alternate): void {
                     $fresh($at);
                     if ($cross) {
-                        $db->set('state:x',['at'=>$at,'ip'=>'1.1.1.4','signal'=>'healthy']);
+                        $db->set('state:x',['at'=>$at,'ip'=>'1.1.1.4','signal'=>'healthy',
+                            'votes'=>array_fill_keys(LiveResult::FLOAT_NETWORKS,['ts'=>$at,'state'=>'up'])]);
                         $db->set('state:y',['at'=>$at,'ip'=>'8.8.4.4','signal'=>'healthy']);
                         $feed=$db->get('feed:p1');
                         $feed['data']['configs'][0]['entry_ip']='1.1.1.4';
-                        if ($case==='verify-previous') {
+                        if ($alternate) {
                             $feed['data']['configs'][]=['address'=>'other.example.org','port'=>2053,'name'=>'Other',
                                 'source_id'=>1,'enabled'=>true,'entry_ip'=>'8.8.4.4'];
                         }
@@ -202,7 +227,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 step($app,$live,$next+26);
                 check(str_contains($live->jobs['job-1']['_source'],$cross?'other-origin.example.org':'origin.example.org')
                     && $live->liveRequests[0]['checks']===['upload'],'wrong verification template or checks');
-                if ($case==='verify-quarantine') {
+                if ($case==='verify-quarantine' || $retirement) {
                     foreach ($live->jobs['job-1']['results'] as &$row) {
                         if (!in_array($row['worker_id'],LiveResult::PRIMARY,true)) { continue; }
                         $row['summary']='down';
@@ -214,6 +239,34 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 foreach ([40,45,50,55] as $offset) {
                     $refresh($next+$offset);
                     $scanner->advance($next+$offset);
+                }
+                if ($retirement) {
+                    check(isset($provider->floating[55]) && !in_array('delete',$provider->steps,true),'first red deleted the IP');
+                    $refresh($next+60); $scanner->advance($next+60);
+                    step($app,$live,$next+66);
+                    foreach ($live->jobs['job-2']['results'] as &$row) {
+                        if (!in_array($row['worker_id'],LiveResult::PRIMARY,true)) { continue; }
+                        $row['summary']='down';
+                        $row['checks'][0]['status']='down';
+                    }
+                    unset($row);
+                    step($app,$live,$next+78);
+                    foreach ([80,85,90,95] as $offset) {
+                        $refresh($next+$offset);
+                        if ($case==='verify-retired-unstable' && $offset>=90) {
+                            $db->set('state:x',array_replace($db->get('state:x'),['signal'=>'outage']));
+                        }
+                        $scanner->advance($next+$offset);
+                    }
+                    if ($case==='verify-retired-unstable') {
+                        check(isset($provider->floating[55]) && !in_array('delete',$provider->steps,true)
+                            && count($live->liveRequests)===2,'two red checks deleted a retired IP during a new outage');
+                        return;
+                    }
+                    check(!isset($provider->floating[55]) && count($live->liveRequests)===2
+                        && (int)$db->sql('SELECT deleted_at FROM float_filter_history')->fetchColumn()>0,
+                        'second independently red test did not delete and archive the retired IP');
+                    return;
                 }
                 $proof=FleetFloatScan::quality($db,$provider->inventory())[55];
                 if ($case==='verify-quarantine') {

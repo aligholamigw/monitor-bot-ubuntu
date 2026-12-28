@@ -153,6 +153,24 @@ final class LiveResult
         return $summary==='weak' || $connection['status']==='weak' || $upload['status']==='weak'?'yellow':'green';
     }
 
+    public static function networkIndicators(array $job,array $active,array $checks,int $now,int $timeout): array
+    {
+        $workers=$active['workers']??[];
+        if (!self::validJob($job,$active,$workers,$checks,$now,$timeout,1)) { return []; }
+        $states=[];
+        foreach ($job['results']??[] as $row) {
+            $worker=$row['worker_id']??null;
+            if (!in_array($worker,$workers,true) || isset($states[$worker]) || !self::matchesResult($job,$active,$row)) { return []; }
+            $probes=[];
+            foreach ($row['checks'] as $probe) {
+                if (is_array($probe) && is_string($probe['name']??null)) { $probes[$probe['name']]=$probe; }
+            }
+            $states[$worker]=self::floatNetworkState($row['summary']??null,$probes);
+            if (($probes['download']['status']??null)==='error' && $states[$worker]==='green') { $states[$worker]='yellow'; }
+        }
+        return $states;
+    }
+
     private static function fullVerdict(array $job,array $active,array $workers,array $checks): LiveVerdict
     {
         $results=$job['results']??[];
@@ -401,6 +419,7 @@ trait LiveOperations
             $verdict = LiveVerdict::Inconclusive;
             $reason = 'قالب کانفیگ هنگام تست تغییر کرد';
             $scan=null;
+            $job=[];
         }
         if ($purpose==='floating') {
             if (isset($this->config['fleet_key'])) {
@@ -459,17 +478,27 @@ trait LiveOperations
             }
             $this->state['live']['needs_monitor'] = true;
         } else {
+            $networks=LiveResult::networkIndicators($job,$active,$this->config['live_checks'],$now,$this->config['live_job_timeout']);
             if ($passed) {
                 // Do not overwrite a reservation or a domain assigned externally during a job.
                 $status = $this->state['pool'][$ip]['status'] ?? '';
                 if (in_array($status, ['', 'testing'], true) && !in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => $now, 'verified_at' => $now,
                         'via' => 'live-network-policy', 'download_group' => $group];
+                    if ($networks) { $this->state['pool'][$ip]['networks']=$networks; }
                     $this->queue("💎 IP به مخزن اضافه شد: {$ip}\nتأیید شبکه‌ها · {$downloadLabel}\nموجودی آمادهٔ مخزن: " . $this->readyCount());
                 } elseif ($status === 'testing' && in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip]['status'] = 'used';
                 }
-            } elseif (($this->state['pool'][$ip]['status'] ?? '') === 'testing') { unset($this->state['pool'][$ip]); }
+            } elseif (($this->state['pool'][$ip]['status'] ?? '') === 'testing') {
+                $previous=$this->state['pool'][$ip]['previous']??null;
+                if ($purpose==='manual' && $verdict===LiveVerdict::Inconclusive && $previous
+                    && !in_array($ip,array_column($this->state['targets'],'current_ip'),true)) {
+                    $this->state['pool'][$ip]=$previous;
+                } else {
+                    unset($this->state['pool'][$ip]);
+                }
+            }
             $outcome = match ($verdict) {
                 LiveVerdict::Green => 'green',
                 LiveVerdict::GreenWithDownloadError => 'fallback',
@@ -486,6 +515,8 @@ trait LiveOperations
                 $manual['stats'][$outcome] = ($manual['stats'][$outcome] ?? 0) + 1;
                 $manual['results'][$ip] = $outcome;
                 $manual['results'] = array_slice($manual['results'], -1000, null, true);
+                if ($networks) { $manual['proofs'][$ip]=['at'=>$now,'networks'=>$networks]; }
+                $manual['proofs']=array_intersect_key($manual['proofs']??[],$manual['results']);
                 if (!$this->manualIPs()) {
                     $manual['paused'] = true;
                     $this->queue("🏁 فهرست دستی تمام شد.\n" . $this->progress($manual['stats'], 0));
@@ -771,8 +802,7 @@ trait LiveOperations
         $db=new FleetStore($this->config);
         $run=$db->get('float-scan');
         $stage=$run['stage']??'';
-        $verification=$db->get('float-verification');
-        $verificationLive=($verification['stage']??null)==='live';
+        $verificationLive=array_filter(FleetFloatScan::activeVerifications($db),static fn($run)=>$run['stage']==='live');
         if (!$verificationLive && !in_array($stage,['ready','live','scanning'],true)) { return; }
         $slots=FleetFloatScan::LIVE_SLOTS;
         $excluded=[];
@@ -803,8 +833,10 @@ trait LiveOperations
             && $now-($capacity['at']??0)<15) { return; }
         $busy=$excluded;
         $awaiting=0;
-        if ($verificationLive && !in_array($verification['ticket'],$tickets,true)
-            && ($db->get('result:'.$verification['fid'])['ticket']??null)!==$verification['ticket']) { $awaiting++; }
+        foreach ($verificationLive as $verification) {
+            if (!in_array($verification['ticket'],$tickets,true)
+                && ($db->get('result:'.$verification['fid'])['ticket']??null)!==$verification['ticket']) { $awaiting++; }
+        }
         foreach ($run['lanes']??[] as $lane) {
             if ($lane['stage']==='detaching') { continue; }
             if ($lane['stage']==='live' && (in_array($lane['ticket'],$tickets,true)
@@ -840,7 +872,12 @@ trait LiveOperations
         $active = $intent + ['backup' => $backup, 'route_id' => hash('sha256',$this->config[$backup?'backup_monitor_url':'monitor_url']??''), 'workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
             'created_at' => $now, 'poll_at' => $now + 10, 'phase' => 'submitting', 'template_hash' => $this->templateHash()];
         $this->state['live'][$slot] = $active;
-        if (in_array($intent['purpose'],['manual','scan'],true)) { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
+        if (in_array($intent['purpose'],['manual','scan'],true)) {
+            $ip=$intent['ip'];
+            $previous=$this->state['pool'][$ip]['previous']??null;
+            $this->state['pool'][$ip]=['status'=>'testing','added_at'=>$now];
+            if ($previous!==null) { $this->state['pool'][$ip]['previous']=$previous; }
+        }
         $route['history'][] = $now;
         $route['submit_at']=$now+max(10,$this->config['live_interval_seconds'],(int)$meta['limits']['cooldown_s']);
         if ($slot==='active') { $this->state['live']['next_submit_at']=$route['submit_at']; }

@@ -223,6 +223,7 @@ trait Dashboard
             $this->state['manual']['stats'] = [];
             unset($this->state['manual']['last']);
             unset($this->state['manual']['results']);
+            unset($this->state['manual']['proofs']);
         }
         $this->state['manual']['paused'] = true;
         unset($this->state['manual']['results'][$ip]);

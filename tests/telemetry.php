@@ -69,6 +69,15 @@ try {
     $history=$telemetry->history($key,$now-600,$now,$now);
     verifyTelemetry(count($history['events'])===1 && $history['events'][0]['cpu']==95 && $history['summary']['peak']===1000000.0 &&
         count(array_filter($history['series'],fn($point)=>$point[5]===0))>0,'traffic drop shows resource peaks and missing buckets');
+    $telemetry->write($key,$now-86400-100,['rx'=>1400000,'tx'=>600000,'cpu'=>70,'ram'=>74],true);
+    $comparison=$telemetry->history($key,$now-37800,$now,$now,true);
+    verifyTelemetry($comparison['previous']['summary']['mean']===2000000.0
+        && count($comparison['series'])===count($comparison['previous']['series'])
+        && $comparison['series'][0][0]-$comparison['previous']['series'][0][0]===86400
+        && $comparison['previous']['summary']['ram']===74.0,'prior day aligns the same hours and shares graph bucket width');
+    $partial=$telemetry->history($key,$now-ServerTelemetry::RETENTION,$now,$now,true);
+    verifyTelemetry($partial['previous']['partial'] && count($partial['series'])===count($partial['previous']['series']),
+        'prior-day slots outside retention remain empty and aligned');
     $telemetry->write($key,$now-ServerTelemetry::RETENTION-60,['rx'=>10],true);
     $telemetry->trim($now);
     verifyTelemetry(!$db->sql('SELECT 1 FROM server_samples WHERE at<?',[$now-ServerTelemetry::RETENTION])->fetchColumn(),'three-day retention');

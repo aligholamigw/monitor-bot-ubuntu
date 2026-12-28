@@ -114,6 +114,7 @@ function showTelemetry(key,name) {
   dialog('تاریخچهٔ '+esc(name),'<form id="telemetry-history-form" class="host-form">'+
     '<div class="telemetry-controls"><label>بازه'+select('hours',{1:'۱ ساعت',6:'۶ ساعت',24:'۲۴ ساعت',48:'۴۸ ساعت',72:'۷۲ ساعت',custom:'دلخواه'},6)+'</label>'+
     '<label>نما'+select('view',{all:'همهٔ شاخص‌ها',traffic:'فقط شبکه',resources:'فقط منابع',drops:'فقط افت‌ها'},'all')+'</label>'+
+    '<label class="telemetry-compare"><input type="checkbox" name="compare"> مقایسه با همین ساعت روز قبل</label>'+
     '<button type="submit">بازخوانی</button></div>'+
     '<div class="telemetry-controls" id="telemetry-custom" hidden><label>از<input name="from" type="datetime-local"></label>'+
     '<label>تا<input name="until" type="datetime-local"></label><small>زمان محلی دستگاه</small></div>'+
@@ -134,7 +135,7 @@ function showTelemetry(key,name) {
     const from=custom?Date.parse(form.elements.from.value)/1000:now-Number(hours)*3600;
     const until=custom?Date.parse(form.elements.until.value)/1000:now;
     try {
-      const result=await api('telemetry-history',{key,from,until},token.signal);
+      const result=await api('telemetry-history',{key,from,until,compare:form.elements.compare.checked},token.signal);
       if (!token.signal.aborted && target.isConnected && modal.open) {
         reading=result;
         renderTelemetryHistory(target,reading,form.elements.view.value);
@@ -155,16 +156,32 @@ function showTelemetry(key,name) {
 
 function renderTelemetryHistory(target,history,view) {
   const {summary,events,series}=history;
+  const previous=history.previous;
   const any=summary.samples||summary.missing;
   const result=(title,value)=>'<div><span>'+title+'</span><strong>'+value+'</strong></div>';
+  const paired=previous?series.flatMap((row,index)=>{
+    const old=previous.series[index];
+    return [row[1],row[2],old?.[1],old?.[2]].every(Number.isFinite)?[[row[1]+row[2],old[1]+old[2]]]:[];
+  }):[];
+  const nowMean=paired.length?paired.reduce((sum,p)=>sum+p[0],0)/paired.length:null;
+  const previousMean=paired.length?paired.reduce((sum,p)=>sum+p[1],0)/paired.length:null;
+  const change=previousMean>0?Math.round((nowMean/previousMean-1)*100):null;
+  const comparison=previous?'<section class="telemetry-comparison"><h3>همین بازه در روز قبل</h3><small>'+
+    date(previous.from)+' تا '+date(previous.until)+'</small><div class="telemetry-summary">'+
+    result('میانگین ترافیک فعلی',ltr(hostRate(nowMean)))+
+    result('میانگین روز قبل',ltr(hostRate(previousMean)))+
+    result('تغییر میانگین',change===null?'—':(change===0?'بدون تغییر':num(Math.abs(change))+'٪ '+(change<0?'کاهش':'افزایش')))+'</div>'+
+    '<small>'+num(paired.length)+' بخش زمانی مشترک برای محاسبهٔ تغییر · '+
+    num(summary.samples)+' نمونهٔ فعلی · '+num(previous.summary.samples)+' نمونهٔ روز قبل'+
+    (previous.partial?' · بخشی از بازه خارج از سه روز نگهداری است.':'')+'</small></section>':'';
   target.innerHTML='<div class="telemetry-summary">'+
     result('بیشینهٔ ترافیک',ltr(hostRate(summary.peak)))+
     result('بیشینهٔ CPU',telemetryNumber(summary.cpu,'٪'))+
     result('بیشینهٔ رم',telemetryNumber(summary.ram,'٪'))+
-    result('افت ثبت‌شده',num(summary.drops))+'</div>'+
+    result('افت ثبت‌شده',num(summary.drops))+'</div>'+comparison+
     (!any?'<p class="telemetry-empty">در این بازه هنوز نمونه‌ای ثبت نشده است.</p>':'')+
-    (any && ['all','traffic'].includes(view)?telemetryPlotMarkup('نرخ دریافت و ارسال','دریافت','ارسال','traffic'):'')+
-    (any && ['all','resources'].includes(view)?telemetryPlotMarkup('مصرف CPU و رم','CPU','رم','resources'):'')+
+    ((any||previous?.summary.samples) && ['all','traffic'].includes(view)?telemetryPlotMarkup('نرخ دریافت و ارسال','دریافت','ارسال','traffic',previous):'')+
+    ((any||previous?.summary.samples) && ['all','resources'].includes(view)?telemetryPlotMarkup('مصرف CPU و رم','CPU','رم','resources',previous):'')+
     (any?'<div class="telemetry-availability"><p>دریافت نمونه · '+num(summary.samples)+' موفق · '+num(summary.missing)+' بی‌پاسخ یا خطای API</p><div class="telemetry-strip" aria-hidden="true">'+series.map(p=>
        '<i class="'+(p[7]?'drop':p[6]?'miss':p[5]?'seen':'gap')+'"></i>').join('')+
        '</div><small>سبز دریافت شد · نارنجی افت · قرمز بی‌پاسخ · خاکستری بدون نمونه</small></div>':'')+
@@ -176,19 +193,21 @@ function renderTelemetryHistory(target,history,view) {
   for (const canvas of target.querySelectorAll('canvas')) bindTelemetryPlot(canvas,history);
 }
 
-function telemetryPlotMarkup(title,first,second,key) {
+function telemetryPlotMarkup(title,first,second,key,previous) {
   return '<section class="telemetry-plot"><div class="telemetry-heading"><h3>'+title+'</h3>'+
-    '<div class="telemetry-legend"><span class="rx">'+first+'</span><span class="tx">'+second+'</span></div></div>'+
+    '<div class="telemetry-legend"><span class="rx">'+first+'</span><span class="tx">'+second+'</span>'+
+    (previous?'<span class="telemetry-previous">خط‌چین روز قبل</span>':'')+'</div></div>'+
     '<canvas data-metric="'+key+'" role="img" tabindex="0" aria-label="'+title+'"></canvas>'+
     '<div class="telemetry-axis"><span></span><span></span><span></span></div><output class="telemetry-cursor"></output></section>';
 }
 
 function bindTelemetryPlot(canvas,history) {
   const points=history.series;
+  const previous=history.previous?.series||[];
   const resource=canvas.dataset.metric==='resources';
   const cols=resource?[3,4]:[1,2];
   const format=value=>resource?telemetryNumber(value,'٪'):hostRate(value);
-  const maximum=resource?100:Math.max(1000,...points.flatMap(p=>cols.map(c=>p[c]??0)))*1.08;
+  const maximum=resource?100:Math.max(1000,...[...points,...previous].flatMap(p=>cols.map(c=>p[c]??0)))*1.08;
   const axis=canvas.nextElementSibling.children;
   [points[0],points[Math.floor(points.length/2)],points.at(-1)].forEach((p,i)=>{
     axis[i].textContent=date(Math.max(p[0],history.from),history.until-history.from>86400);
@@ -216,11 +235,13 @@ function bindTelemetryPlot(canvas,history) {
       const width=Math.max(2,(right-left)/points.length);
       ctx.fillRect(x(i)-width/2,top,width,bottom-top);
     });
-    cols.forEach((col,k)=>{
+    const draw=(rows,dashed)=>cols.forEach((col,k)=>{
       ctx.strokeStyle=k?'#6849bb':'#007969'; ctx.fillStyle=ctx.strokeStyle; ctx.lineWidth=2;
+      ctx.globalAlpha=dashed ? .55 : 1;
+      ctx.setLineDash(dashed?[5,4]:[]);
       ctx.beginPath();
       let joined=false;
-      points.forEach((p,i)=>{
+      rows.forEach((p,i)=>{
         if (!Number.isFinite(p[col])) { joined=false; return; }
         if (joined) ctx.lineTo(x(i),y(p[col]));
         else { ctx.moveTo(x(i),y(p[col])); ctx.fillRect(x(i)-1,y(p[col])-1,3,3); }
@@ -228,12 +249,15 @@ function bindTelemetryPlot(canvas,history) {
       });
       ctx.stroke();
     });
+    draw(previous,true);
+    draw(points,false);
     if (cursor!==null) {
       ctx.strokeStyle='#738995'; ctx.lineWidth=1;
       ctx.beginPath();ctx.moveTo(x(cursor),top);ctx.lineTo(x(cursor),bottom);ctx.stroke();
       const row=points[cursor];
-      canvas.parentElement.querySelector('output').textContent=
-        date(row[0])+' · '+format(row[cols[0]])+' / '+format(row[cols[1]]);
+      const paired=previous[cursor];
+      canvas.parentElement.querySelector('output').textContent=date(Math.max(history.from,row[0]))+' · '+
+        format(row[cols[0]])+' / '+format(row[cols[1]])+(paired?'   |   روز قبل '+format(paired[cols[0]])+' / '+format(paired[cols[1]]):'');
     }
   }
   canvas.addEventListener('pointermove',e=>{

@@ -248,7 +248,8 @@ final class FleetReview
             foreach ($inv['floats'] as $f) {
                 $fid=$f['id']; $ip=$f['ip'];
                 if ($f['server']!==$node['serverId'] || $f['blocked'] || $cfg['prefix']==='' || !str_starts_with($f['name'],$cfg['prefix'])) { continue; }
-                if (($used[$ip]??null)===FleetFloatScan::VERIFY_RESERVATION) { continue; }
+                $old=$db->get('retired:'.$ip);
+                if (!empty($old['cross']) || ($used[$ip]??null)===FleetFloatScan::VERIFY_RESERVATION) { continue; }
                 $row=$reviews[$fid]??[];
                 if (in_array($row['stage']??'',['pending','hold'],true)) { continue; }
                 if ($ip===$state['ip']) {
@@ -258,8 +259,6 @@ final class FleetReview
                     }
                     continue;
                 }
-                $old=$db->get('retired:'.$ip);
-                if (!empty($old['cross'])) { continue; }
                 if (!$old && ($used[$ip]??'')===$id) {
                     // Backfill only confirmed past rotations, never arbitrary secondary addresses.
                     $at=$db->sql("SELECT MAX(at) FROM events WHERE node=? AND kind='rotate' AND instr(msg,?)>0",
@@ -269,8 +268,21 @@ final class FleetReview
                 if (!$old || ($old['fid']??$fid)!==$fid || $old['id']!==$id || $old['sid']!==$node['serverId'] || $old['dns']!==$node['dns']) { continue; }
                 $digest=hash('sha256',$entry['source']);
                 $identity=compact('host','link','fid','ip','id','digest')+['panel'=>$entry['panel'],'name'=>$f['name'],'retired'=>$old['at'],'active'=>$state['ip']];
+                $fast=!empty($node['edge']) && $state['ip']===($state['last_rotated_ip']??null)
+                    && FleetEngine::freshRotationGreen($node,$state,max($now-300,$state['lastChange']??0,$state['repairAt']??0))!==null
+                    && $now>=max(($state['lastChange']??0)+180,$state['grace']??0);
                 if (array_intersect_key($row,$identity)!==$identity) {
-                    $row=$identity+['stage'=>'wait','next'=>$old['at']+3600,'at'=>$now];
+                    $row=$identity+['stage'=>'wait','next'=>$old['at']+($fast?180:3600),'at'=>$now];
+                }
+                if ($fast && $row['stage']==='wait') { $row['next']=min($row['next'],max($now,$old['at']+180)); }
+                if ($fast && $row['stage']==='blocked' && $row['next']<=$now && $link['policy']==='delete' && !empty($row['evidence'])) {
+                    try { $this->beginUnassign($row,$node,$state,$now); }
+                    catch (Throwable $error) {
+                        if ($row['stage']==='blocked') { $row['next']=$now+30; }
+                        Diagnostics::write($db->base,'fleet.review_error',['ip'=>$ip,'detail'=>FleetEngine::error($error)]);
+                    }
+                    $reviews[$fid]=$row;
+                    continue;
                 }
                 if ($row['next']>$now || in_array($row['stage'],['green','blocked'],true)) { $reviews[$fid]=$row; continue; }
                 try {
@@ -281,10 +293,11 @@ final class FleetReview
                         if (($slot['ticket']??null)===$row['ticket']) { $db->set('review-slot',[]); $slot=[]; }
                         $answer=($result['ticket']??null)===$row['ticket'] && abs($now-$result['at'])<120?$result['answer']:'retry';
                         if (!in_array($answer,['green','red'],true)) { $answer='retry'; }
-                        $confirmed=$answer==='red' && isset($row['firstRed']) && $now-$row['firstRed']>=180 && $now-$row['firstRed']<1800;
+                        $gap=$fast?20:180;
+                        $confirmed=$answer==='red' && isset($row['firstRed']) && $now-$row['firstRed']>=$gap && $now-$row['firstRed']<1800;
                         if ($answer==='retry' || ($answer==='red' && !$confirmed)) {
                             if ($answer==='red') { $row['firstRed']=$now; } else { unset($row['firstRed']); }
-                            $row['stage']=$answer; $row['next']=$now+($answer==='red'?180:900);
+                            $row['stage']=$answer; $row['next']=$now+($answer==='red'?$gap:900);
                         } elseif ($answer==='green' || $confirmed) {
                             $delete=$confirmed;
                             $row['stage']=$delete?'blocked':'green'; $row['next']=0;

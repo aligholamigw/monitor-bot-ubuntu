@@ -410,7 +410,42 @@ checkFleet(FleetEngine::domainAwaiting($new,$db->get('state:demo')) && !$changeA
 $freshSample=sample($at+5,array_fill(0,5,'ok')); $freshSample['p1']['configs'][0]['address']='b.example.com';
 $engine->tick($freshSample,$at+5);
 checkFleet(!FleetEngine::domainAwaiting($new,$db->get('state:demo')),'fresh matching monitor IP releases automatic action hold');
-unset($ui,$db,$engine);
+$watchApi=new DemoApi($c,$base);
+$watchApi->ip='1.1.1.4'; $watchApi->owner=77;
+$watchApi->health=['service'=>'active','mem_available_pct'=>2,'load_per_cpu'=>0.8];
+$watchNode=array_replace($node,['edge'=>true,'rebootOnOutage'=>true]);
+$watchEngine=new FleetEngine($db,$watchApi);
+$db->set('reboot:demo',[]);
+$probe=new ReflectionMethod(FleetEngine::class,'watchRotatedEdge');
+$watch=['job'=>['old'=>'1.1.1.1','oldName'=>'Monitor-1','previousFid'=>100,'new'=>'1.1.1.4','record'=>'abc','testedGreen'=>true],
+    'confirmed'=>$now,'dnsAt'=>$now+60,'checkAt'=>$now+480,'until'=>$now+2400,'stage'=>'waiting'];
+$liveState=['rotationWatch'=>$watch,'signal'=>'pattern','ip'=>'1.1.1.4'];
+$scanWatch=function(int $at,array $colors,string $ip='1.1.1.4') use ($probe,$watchEngine,$watchNode,&$liveState): void {
+    $feed=sample($at,$colors);
+    $feed['p1']['configs'][0]['entry_ip']=$ip;
+    $liveState=array_replace($liveState,FleetEngine::signal($watchNode,$feed,$at));
+    $probe->invokeArgs($watchEngine,['demo',$watchNode,&$liveState,$at]);
+};
+$red=['down','blocked','down','ok','ok'];
+$scanWatch($now+460,$red);
+$scanWatch($now+485,$red);
+$scanWatch($now+515,$red);
+checkFleet($watchApi->reboots===0,'post-rotation requires the DNS wait and independent red samples');
+$scanWatch($now+535,$red);
+$scanWatch($now+585,$red);
+checkFleet($watchApi->reboots===1 && $liveState['rotationWatch']['attempted'],'persistent red after DNS and low memory reboots the edge once');
+$watchApi->boot='cccccccc-cccc-cccc-cccc-cccccccccccc';
+$watchConfig=$c; $watchConfig['nodes']['demo']=$watchNode; $watchApi->cfg=$watchConfig;
+$watchEngine->watchReboots($now+590);
+$liveState=$db->get('state:demo');
+checkFleet($watchApi->restored===['1.1.1.1','1.1.1.4'],'post-rotation reboot restores old and new assigned floating IPs');
+$scanWatch($now+595,['ok','ok','ok','weak','ok']);
+checkFleet(empty($liveState['rotationWatch']['healthyAt']),'weak network alone does not start the stable green window');
+$scanWatch($now+600,array_fill(0,5,'ok'));
+$scanWatch($now+721,array_fill(0,5,'ok'));
+checkFleet(!isset($liveState['rotationWatch']) && !empty($db->get('float-verification-queue')[100]['autoRetire']),
+    'only a stable replacement queues cross-server verification of the previous IP');
+unset($ui,$db,$engine,$watchEngine,$scanWatch);
 foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
 rmdir($dir.'/diagnostics');
 foreach(glob($dir.'/*') as $file) { unlink($file); }

@@ -40,6 +40,15 @@ trait FleetBot {
             $this->state['manual']['paused']=$value!=='start'||!$this->manualIPs();
             return $this->state['manual']['paused']?'صف متوقف یا خالی است.':'آزمایش فهرست شروع شد.';
         }
+        if ($cmd==='manual-retest') {
+            $previous=$this->state['pool'][$value]??[];
+            ensureFleet(self::publicIPv4($value) && ($previous['status']??null)==='available' && !$this->poolIPProtected($value),
+                'این IP در حال حاضر برای بازآزمایی آزاد نیست.');
+            $this->queueManualIP($value);
+            $this->state['pool'][$value]['previous']=$previous;
+            $this->state['manual']['paused']=false;
+            return 'بازآزمایی IP در صف ثبت شد.';
+        }
         if ($cmd==='add') {
             $ips=array_unique(preg_split('/[\s,،]+/u',$value,-1,PREG_SPLIT_NO_EMPTY));
             ensureFleet($ips && count($ips)<=1000 && !array_filter($ips,fn($ip)=>!self::publicIPv4($ip)),'حداکثر ۱۰۰۰ نشانی IPv4 عمومی وارد کنید.');

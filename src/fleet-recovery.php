@@ -3,6 +3,112 @@ declare(strict_types=1);
 
 trait FleetRecovery
 {
+    public static function freshRotationGreen(array $node,array $state,int $floor): ?int
+    {
+        $votes=$state['votes']??[];
+        if (($state['signal']??null)!=='healthy' || count($votes)!==5) { return null; }
+        $majority=intdiv(count(array_unique($node['hosts'])),2)+1;
+        foreach ($votes as $vote) {
+            if (($vote['state']??null)!=='up' || ($vote['ts']??0)<=$floor
+                || ($vote['up_hosts']??$majority)-($vote['weak_hosts']??0)<$majority) { return null; }
+        }
+        return min(array_column($votes,'ts'));
+    }
+
+    private function newRotationWatch(string $id,array $job,array $record,int $now): array
+    {
+        $durations=$this->db->get('rotation-delays:'.$id);
+        sort($durations);
+        $expected=count($durations)>=3 ? $durations[(int)floor(.8*(count($durations)-1))]+60 : 480;
+        $ttl=(int)($record['ttl']??0);
+        $dnsAt=$now+($ttl>1?$ttl:300);
+        return ['job'=>$job,'confirmed'=>$now,'dnsAt'=>$dnsAt,'checkAt'=>max($dnsAt+180,$now+max(360,min(900,$expected))),
+            'stage'=>'waiting','until'=>$now+max(2400,$ttl+1800)];
+    }
+
+    private function watchRotatedEdge(string $id,array $node,array &$st,int $now): bool
+    {
+        $watch=$st['rotationWatch']??[];
+        if (!$watch || empty($node['edge'])) { return false; }
+        $expired=$now>=$watch['until'];
+        if ($expired && empty($watch['expiryReported'])) {
+            $watch['expiryReported']=true;
+            $watch['stage']='expired';
+            $st['rotationWatch']=$watch;
+            $this->db->event($node['name'],'rotation-watch-timeout','پایداری IP جدید در مهلت بررسی تأیید نشد. IP قبلی محفوظ است.');
+        }
+        if ($this->db->get('reboot:'.$id)) { return true; }
+        $job=$watch['job'];
+        $floor=max($watch['dnsAt'],$st['repairAt']??0);
+        $votes=$st['votes']??[];
+        $same=($st['ip']??null)===$job['new'];
+        $sample=$same?self::freshRotationGreen($node,$st,$floor):null;
+        if ($sample!==null) {
+            unset($watch['redSample']);
+            if (empty($watch['healthyAt'])) {
+                $watch['healthyAt']=$now;
+                $watch['healthySample']=$sample;
+                $watch['stage']='stabilizing';
+            }
+            $st['rotationWatch']=$watch;
+            if ($now-$watch['healthyAt']>=120 && $sample>=$watch['healthySample']+45) {
+                if ($now<($watch['confirmAfter']??0)) { return true; }
+                $watch['confirmAfter']=$now+20;
+                $st['rotationWatch']=$watch;
+                $record=$this->api->record($node);
+                ensureFleet($record['id']===$job['record'] && $record['content']===$job['new'],'DNS در بازخوانی سلامت مستقر نیست.');
+                $this->api->checkUnused($job['old']);
+                $db=$this->db;
+                $db->db->beginTransaction();
+                try {
+                    (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,$job+['autoRetire'=>true],$now);
+                    if (empty($watch['attempted'])) {
+                        $duration=$watch['healthyAt']-$watch['confirmed'];
+                        $db->set('rotation-delays:'.$id,array_slice([...$db->get('rotation-delays:'.$id),$duration],-20));
+                    }
+                    unset($st['rotationWatch']);
+                    $db->set('state:'.$id,$st);
+                    $db->event($node['name'],'rotation-stable','IP جدید پایدار شد. بازآزمایی شناور قبلی روی سرور دیگری در صف است.');
+                    $db->db->commit();
+                } catch (Throwable $e) {
+                    $db->db->rollBack();
+                    $st['rotationWatch']=$watch;
+                    throw $e;
+                }
+            }
+            return true;
+        }
+        unset($watch['healthyAt'],$watch['healthySample']);
+        if ($expired || $watch['stage']==='stabilizing') {
+            $watch['stage']=$expired?'expired':(empty($watch['attempted'])?'waiting':'reboot');
+        }
+        $st['rotationWatch']=$watch;
+        if ($expired) { return false; }
+        if (!$same || !empty($watch['attempted']) || empty($node['rebootOnOutage']) || $now<$watch['checkAt']
+            || $now-($st['last_reboot']??0)<1800 || !empty($this->db->get('pg:'.$id)['job'])) { return true; }
+        $primary=array_slice($votes,0,3);
+        if (count(array_filter($primary,static fn($vote)=>$vote['state']==='red' && $vote['ts']>$floor
+            && $vote['ts']>=$now-180))!==3) { unset($st['rotationWatch']['redSample']); return true; }
+        $sample=min(array_column($primary,'ts'));
+        if (!isset($watch['redSample'])) {
+            $st['rotationWatch']['redSample']=$sample;
+            return true;
+        }
+        if ($sample<$watch['redSample']+45 || $now<($watch['lastProbe']??0)+20) { return true; }
+        $st['rotationWatch']['lastProbe']=$now;
+        $inventory=$this->api->inventory();
+        $server=$this->api->server($node,$inventory);
+        $record=$this->api->record($node);
+        ensureFleet($record['id']===$job['record'] && $record['content']===$job['new']
+            && in_array($job['new'],self::assignedIps($inventory,$server),true),'هویت DNS یا شناور جدید تأیید نشد.');
+        $local=$this->api->haproxyHealth($node,$server);
+        $critical=self::serviceUnhealthy($local) || $local['mem_available_pct']<5;
+        $broad=in_array($st['signal'],['outage','degraded'],true) && $st['outage_ts']>$floor;
+        if (!$critical && !(!empty($job['testedGreen']) && $broad)) { return true; }
+        $this->startReboot($id,$node,$server,$st,$now,false,true);
+        return true;
+    }
+
     private static function assignedIps(array $inventory, array $server, string $current=''): array
     {
         $ips=[];
@@ -154,7 +260,7 @@ trait FleetRecovery
         $this->startReboot($id,$n,$server,$st,$now,true);
     }
 
-    private function startReboot(string $id, array $n, array $server, array &$st, int $now,bool $manual=false): void
+    private function startReboot(string $id, array $n, array $server, array &$st, int $now,bool $manual=false,bool $rotation=false): void
     {
         if ($now-($st['last_reboot']??0)<($manual?90:1800)) {
             if ($manual) { throw new FleetError('درخواست ری‌بوت قبلی به‌تازگی ثبت شده است.'); }
@@ -166,11 +272,16 @@ trait FleetRecovery
         $job=['server'=>$server['id'],'target'=>$server,'boot'=>$boot,'ip'=>$st['ip']??'','at'=>$now,'next'=>$now+5];
         $st['last_reboot']=$now;
         $st['outage_recovery']['reboot_attempted']=true;
+        if ($rotation) {
+            $st['rotationWatch']['attempted']=true;
+            $st['rotationWatch']['stage']='reboot';
+        }
         // Record the attempt before POST. A dropped response must never queue another reboot.
         $this->db->set('reboot:'.$id,$job);
         $this->db->set('state:'.$id,$st);
-        $this->db->event($n['name'],'reboot-request',$manual?'درخواست دستی ری‌بوت ثبت شد.'
-            :'اختلال بعد از ترمیم سرویس ادامه دارد. درخواست ری‌بوت ثبت شد.');
+        $this->db->event($n['name'],'reboot-request',$manual?'درخواست دستی ری‌بوت ثبت شد.':
+            ($rotation?'پس از تعویض شناور، قطعی ادامه داشت. درخواست یک ری‌بوت و بازیابی شناورها ثبت شد.':
+                'اختلال بعد از ترمیم سرویس ادامه دارد. درخواست ری‌بوت ثبت شد.'));
         $action=$this->api->rebootServer($server);
         if (($action['status']??null)==='error') {
             $this->db->set('reboot:'.$id,[]);

@@ -37,20 +37,31 @@ final class ServerTelemetry
         $this->db->sql('DELETE FROM server_samples WHERE at<?',[$now-self::RETENTION]);
     }
 
-    public function history(string $target,int $from,int $until,int $now): array
+    public function history(string $target,int $from,int $until,int $now,bool $compare=false): array
     {
         $until=min($now,$until ?: $now);
         $from=max($from ?: $until-3600,$now-self::RETENTION);
         ensureFleet($until-$from>=300,'بازه باید دست‌کم پنج دقیقه و در سه روز اخیر باشد.');
         $step=max(self::INTERVAL,(int)ceil(($until-$from)/(300*self::INTERVAL))*self::INTERVAL);
         $start=intdiv($from,$step)*$step;
+        $result=$this->readHistory($target,$from,$until,$step,$start,$now-self::RETENTION);
+        if ($compare) {
+            $result['previous']=$this->readHistory($target,$from-86400,$until-86400,$step,$start-86400,$now-self::RETENTION);
+        }
+        return $result;
+    }
+
+    private function readHistory(string $target,int $from,int $until,int $step,int $start,int $floor): array
+    {
         $points=[];
         $events=[];
         $recent=[];
         $incident=null;
-        $summary=['samples'=>0,'missing'=>0,'peak'=>null,'cpu'=>null,'ram'=>null,'drops'=>0];
+        $summary=['samples'=>0,'missing'=>0,'peak'=>null,'cpu'=>null,'ram'=>null,'drops'=>0,'mean'=>null];
+        $rates=0;
+        $rateTotal=0.0;
         $rows=$this->db->sql('SELECT at,rx,tx,cpu,ram,status FROM server_samples
-            WHERE target=? AND at BETWEEN ? AND ? ORDER BY at',[$target,$from,$until]);
+            WHERE target=? AND at BETWEEN ? AND ? ORDER BY at',[$target,max($from,$floor),$until]);
         foreach ($rows as $row) {
             $time=(int)$row['at'];
             $bucket=intdiv($time-$start,$step);
@@ -79,7 +90,7 @@ final class ServerTelemetry
                 if ($incident) { $events[]=$incident; $incident=null; }
                 if ($rate!==null) { $recent[]=[$time,$rate]; }
             }
-            if ($rate!==null) { $summary['peak']=max($summary['peak'],$rate); }
+            if ($rate!==null) { $summary['peak']=max($summary['peak'],$rate); $rates++; $rateTotal+=$rate; }
             foreach (['cpu','ram'] as $key) {
                 if ($row[$key]!==null) { $summary[$key]=max($summary[$key],$row[$key]); }
             }
@@ -89,6 +100,7 @@ final class ServerTelemetry
             $points[$bucket]=$point;
         }
         if ($incident) { $events[]=$incident; }
+        if ($rates>0) { $summary['mean']=$rateTotal/$rates; }
         $series=[];
         for ($time=$start,$i=0;$time<=$until;$time+=$step,$i++) {
             $point=$points[$i]??null;
@@ -97,6 +109,7 @@ final class ServerTelemetry
                 : [null,null,null,null];
             $series[]=[$time,...$values,$point['ok']??0,$point['missing']??0,$point['drop']??false];
         }
-        return compact('from','until','step','series','summary')+['events'=>array_slice(array_reverse($events),0,100)];
+        return compact('from','until','step','series','summary')+['events'=>array_slice(array_reverse($events),0,100),
+            'partial'=>$from<$floor];
     }
 }
