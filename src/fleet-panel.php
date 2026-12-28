@@ -187,7 +187,7 @@ final class FleetPanel {
             return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[],
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
-        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-stop','float-scan-resume'],true)) {
+        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
@@ -200,13 +200,20 @@ final class FleetPanel {
                     return ['message'=>'بررسی وضعیت عملیات از سر گرفته شد.'];
                 }
                 ensureFleet(($d['confirm']??false)===true,'تأیید اسکن لازم است.');
-                $retest=$action==='float-scan-retest'?(int)($d['fid']??0):0;
-                ensureFleet($action!=='float-scan-retest' || $retest>0,'شناسهٔ بازآزمایی نامعتبر است.');
+                if ($action==='float-scan-retest' || $action==='float-scan-approve') {
+                    $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+                    ensureFleet($fid!==false && $fid>0,'شناسهٔ IP نامعتبر است.');
+                    $approve=$action==='float-scan-approve';
+                    $testedAt=$approve?filter_var($d['testedAt']??null,FILTER_VALIDATE_INT):null;
+                    ensureFleet(!$approve || ($testedAt!==false && $testedAt>0),'زمان نتیجه را از کارت IP دوباره دریافت کنید.');
+                    $scan->request($fid,$approve?'approve':'retest',time(),$testedAt);
+                    return ['message'=>$approve?'تأیید شما برای انتقال به مخزن ثبت شد.':'بازآزمایی IP موجود در صف قرار گرفت.'];
+                }
                 $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
                 $budget=filter_var($d['budget']??$d['count']??0,FILTER_VALIDATE_INT);
                 $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
-                    $retest,time(),$budget===false?0:$budget);
-                return ['message'=>$retest?'بازآزمایی IP موجود ثبت شد.':'اسکن شناور ثبت شد.'];
+                    0,time(),$budget===false?0:$budget);
+                return ['message'=>'اسکن شناور ثبت شد.'];
             });
         }
         if ($action==='float-delete') {

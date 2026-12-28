@@ -51,6 +51,7 @@ final class LiveResult
 {
     public const PRIMARY = ['mci-thr', 'mkh-thr', 'rightel'];
     public const SOFT = ['mtn-mashhad', 'rightel'];
+    public const FLOAT_NETWORKS = ['mtn-mashhad', 'mci-thr', 'mkh-thr', 'mtn-asiatech', 'rightel'];
 
     public static function covered(array $workers): bool
     {
@@ -64,18 +65,93 @@ final class LiveResult
 
     public static function verdict(array $job, array $active, array $workers, array $checks, int $now, int $timeout): LiveVerdict
     {
+        if (!self::validJob($job,$active,$workers,$checks,$now,$timeout)) { return LiveVerdict::Inconclusive; }
+        return self::fullVerdict($job,$active,$workers,$checks);
+    }
+
+    private static function validJob(array $job,array $active,array $workers,array $checks,int $now,int $timeout,int $minimum=3): bool
+    {
         if (($job['status'] ?? '') !== 'done' || (string)($job['id'] ?? '') !== (string)$active['job_id']
-            || ($job['workers_done'] ?? 0) < 3 || ($job['workers_done'] ?? 0) > count($workers) || ($job['workers_total'] ?? 0) !== count($workers)
+            || ($job['workers_done'] ?? 0) < $minimum || ($job['workers_done'] ?? 0) > count($workers) || ($job['workers_total'] ?? 0) !== count($workers)
             || ($job['rounds'] ?? 0) !== 1 || (int)($job['created'] ?? 0) < $active['created_at'] - 30
-            || (int)($job['created'] ?? 0) > $now + 30 || $now - $active['created_at'] > $timeout) { return LiveVerdict::Inconclusive; }
+            || (int)($job['created'] ?? 0) > $now + 30 || $now - $active['created_at'] > $timeout) { return false; }
         $actualWorkers = $job['worker_ids'] ?? []; $expected = $workers;
-        if (!is_array($actualWorkers) || array_filter($actualWorkers, fn($id) => !is_string($id))) { return LiveVerdict::Inconclusive; }
+        if (!is_array($actualWorkers) || array_filter($actualWorkers, fn($id) => !is_string($id))) { return false; }
         sort($actualWorkers); sort($expected);
         if ($actualWorkers !== $expected || !is_array($job['checks'] ?? null)
-            || array_diff($checks, $job['checks'])) { return LiveVerdict::Inconclusive; }
+            || array_diff($checks, $job['checks'])) { return false; }
         $results = $job['results'] ?? [];
-        if (!is_array($results) || count($results) > $job['workers_done']
-            || count(array_filter($results, 'is_array')) !== count($results)) { return LiveVerdict::Inconclusive; }
+        return is_array($results) && count($results) <= $job['workers_done']
+            && count(array_filter($results,'is_array'))===count($results);
+    }
+
+    private static function matchesResult(array $job,array $active,array $r): bool
+    {
+        $worker=$r['worker_id']??null;
+        return is_string($worker) && is_array($r['checks']??null) && ($r['round']??0)===1
+            && ($r['config']['address']??'')===$active['ip'] && ($r['config']['name']??'')===$active['tag']
+            && ($r['config']['protocol']??'')==='vless' && (int)($r['config']['port']??0)===(int)$active['port']
+            && ($job['claims'][$worker]['status']??'')==='done';
+    }
+
+    public static function floatingScan(array $job,array $active,int $now,int $timeout): ?array
+    {
+        $workers=$active['workers'];
+        if (count($workers)!==count(self::FLOAT_NETWORKS) || array_diff(self::FLOAT_NETWORKS,$workers)
+            || !self::validJob($job,$active,$workers,FleetFloatScan::CHECKS,$now,$timeout,1)) { return null; }
+        $states=array_fill_keys(self::FLOAT_NETWORKS,'unknown');
+        $seen=[];
+        foreach ($job['results']??[] as $r) {
+            $worker=$r['worker_id']??null;
+            if (!is_string($worker) || !isset($states[$worker]) || isset($seen[$worker]) || !self::matchesResult($job,$active,$r)) {
+                return null;
+            }
+            $seen[$worker]=true;
+            $checks=[];
+            foreach ($r['checks'] as $check) {
+                if (!is_array($check) || !in_array($check['name']??null,['connect','upload'],true)) { continue; }
+                $name=$check['name'];
+                if (isset($checks[$name])) { return null; }
+                $checks[$name]=$check;
+            }
+            $states[$worker]=self::floatNetworkState($r['summary']??'',$checks);
+        }
+        $main=array_intersect_key($states,array_flip(self::PRIMARY));
+        $red=array_keys($states,'red',true);
+        $green=count(array_keys($states,'green',true));
+        $answer=match(true) {
+            $green===count($workers)=>'green',
+            count($red)===count(self::PRIMARY) && !array_diff(self::PRIMARY,$red) && $green===2=>'red',
+            in_array('green',$main,true)=>'review',
+            default=>'retry',
+        };
+        return ['answer'=>$answer,'networks'=>$states];
+    }
+
+    private static function floatNetworkState(mixed $summary,array $checks): string
+    {
+        $connection=$checks['connect']??[];
+        $upload=$checks['upload']??[];
+        foreach ([$connection,$upload] as $check) {
+            if (preg_match('/\b429\b|rate.limit|quota|worker.offline|limit.exceeded|job.expired/i',(string)($check['detail']??''))) {
+                return 'unknown';
+            }
+        }
+        if (in_array($summary,['down','blocked'],true) && in_array($connection['status']??'',['down','blocked'],true)) {
+            return 'red';
+        }
+        if (!in_array($summary,['ok','weak'],true)) { return 'unknown'; }
+        foreach ([$connection,$upload] as $check) {
+            if (!in_array($check['status']??'',['ok','weak'],true) || !is_numeric($check['value']??null)
+                || !is_finite((float)$check['value'])) { return 'unknown'; }
+        }
+        if ((float)$connection['value']<0 || (float)$upload['value']<=0) { return 'unknown'; }
+        return $summary==='weak' || $connection['status']==='weak' || $upload['status']==='weak'?'yellow':'green';
+    }
+
+    private static function fullVerdict(array $job,array $active,array $workers,array $checks): LiveVerdict
+    {
+        $results=$job['results']??[];
         $seen = [];
         $orange = 0;
         foreach (array_diff($workers, array_column($results, 'worker_id')) as $missing) {
@@ -90,12 +166,8 @@ final class LiveResult
         $downloadError = false;
         foreach ($results as $r) {
             $worker = $r['worker_id'] ?? '';
-            if (!is_array($r['checks'] ?? null)) { return LiveVerdict::Inconclusive; }
-            if (!is_string($worker) || !in_array($worker, $workers, true) || isset($seen[$worker])
-                || ($r['round'] ?? 0) !== 1 || ($r['config']['address'] ?? '') !== $active['ip']
-                || ($r['config']['name'] ?? '') !== $active['tag'] || ($r['config']['protocol'] ?? '') !== 'vless'
-                || (int)($r['config']['port'] ?? 0) !== (int)$active['port']
-                || ($job['claims'][$worker]['status'] ?? '') !== 'done') { return LiveVerdict::Inconclusive; }
+            if (!is_string($worker) || !in_array($worker,$workers,true) || isset($seen[$worker])
+                || !self::matchesResult($job,$active,$r)) { return LiveVerdict::Inconclusive; }
             $seen[$worker] = true;
             $byCheck = [];
             $explicitFailure = false;
@@ -317,24 +389,31 @@ trait LiveOperations
         }
     }
 
-    private function liveFinished(LiveVerdict $verdict, int $now, string $reason, array $job=[], string $slot='active'): void
+    private function liveFinished(LiveVerdict $verdict, int $now, string $reason, array $job=[], string $slot='active',?array $scan=null): void
     {
         $active = $this->state['live'][$slot]; if (!$active) { return; }
         $ip = $active['ip']; $purpose = $active['purpose']; $domain = $active['domain'] ?? null;
         if (($active['template_hash'] ?? '') !== $this->templateHash()) {
             $verdict = LiveVerdict::Inconclusive;
             $reason = 'قالب کانفیگ هنگام تست تغییر کرد';
+            $scan=null;
         }
         if ($purpose==='floating') {
             if (isset($this->config['fleet_key'])) {
-                $answer=FleetReview::verdict($verdict,$job);
-                $detail=$answer!=='retry'?null:($verdict===LiveVerdict::Inconclusive?$reason:
-                    'نتیجهٔ پنج شبکه با معیار تأیید سلامت یا فیلتری منطبق نبود.');
+                $answer=$scan['answer']??FleetReview::verdict($verdict,$job);
+                $detail=match($answer) {
+                    'review'=>'حداقل یک شبکهٔ اصلی سبز است. تأیید دستی یا بازآزمایی در دسترس است.',
+                    'retry'=>$scan?'شبکه‌های اصلی نتیجهٔ سبز تأییدشده ندارند.':($verdict===LiveVerdict::Inconclusive?$reason:
+                        'نتیجهٔ پنج شبکه با معیار تأیید سلامت یا فیلتری منطبق نبود.'),
+                    default=>null,
+                };
                 $route=empty($active['backup'])?'primary':'backup';
                 $db=new FleetStore($this->config);
-                $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,'detail'=>$detail,'route'=>$route]);
+                $networks=$scan['networks']??null;
+                $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,
+                    'detail'=>$detail,'route'=>$route,'networks'=>$networks]);
                 Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
-                    'route'=>$route,'detail'=>$detail]);
+                    'route'=>$route,'detail'=>$detail,'networks'=>$networks]);
             }
             $this->state['live'][$slot]=null;
             $this->save();
@@ -465,7 +544,7 @@ trait LiveOperations
             }
             try {
                 $meta = $this->api->liveMeta($backup);
-                $issue = $this->liveIssue($meta);
+                $issue = $this->liveIssue($meta,$intent['checks']??null);
                 if ($issue !== null) { throw new RuntimeException($issue); }
                 $this->observeMeta($meta, $now, $backup);
                 $offline = $this->offlineWorkers($meta);
@@ -588,6 +667,11 @@ trait LiveOperations
                 } else {
                     $job = $this->api->liveJob($a['job_id'], $a['backup'] ?? false);
                     if (($job['status'] ?? '') === 'done') {
+                        if (($a['purpose']??null)==='floating' && ($a['checks']??null)===FleetFloatScan::CHECKS) {
+                            $scan=LiveResult::floatingScan($job,$a,$now,$this->config['live_job_timeout']);
+                            $this->liveFinished(LiveVerdict::Inconclusive,$now,'هویت یا دادهٔ تست Live قابل تأیید نبود.',$job,$slot,$scan);
+                            return;
+                        }
                         $verdict = LiveResult::verdict($job, $a, $a['workers'] ?? $this->config['live_workers'], $this->config['live_checks'], $now, $this->config['live_job_timeout']);
                         if (isset($this->config['fleet_key'])) {
                             $checks = [];
@@ -720,7 +804,7 @@ trait LiveOperations
             $awaiting++;
         }
         $proven=0;
-        $intent=['purpose'=>'floating','ip'=>null];
+        $intent=['purpose'=>'floating','ip'=>null,'checks'=>FleetFloatScan::CHECKS];
         while ($proven<$room+$awaiting && ($selection=$this->liveRoute($intent,$now,$excluded,true))) {
             $excluded[]=$selection[0];
             $proven++;
@@ -757,7 +841,8 @@ trait LiveOperations
         Diagnostics::write($this->config,'cdn.live_submit',$intent+['tag'=>$tag,'workers'=>$online,
             'route'=>$backup?'backup':'primary','used'=>$route['observed_used']??null,'limit'=>$route['limit']??null]);
         try {
-            $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1, 'checks' => $this->config['live_checks']], $backup);
+            $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1,
+                'checks' => $active['checks']??$this->config['live_checks']], $backup);
             if (empty($created['job_id']) || !is_string($created['job_id'])) { throw new RuntimeException('Missing job ID.'); }
             $this->state['live'][$slot]['job_id'] = $created['job_id'];
             $this->state['live'][$slot]['phase'] = 'running';

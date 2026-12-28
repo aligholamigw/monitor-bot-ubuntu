@@ -78,7 +78,8 @@ final class FloatScanProvider extends FleetApi
 }
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
-    'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted'] as $case) {
+    'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
+    'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
         if (in_array($case,['parallel-cdn','live-fallback','two-monitors'],true)) {
@@ -123,7 +124,8 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 throw new RuntimeException('account capacity was ignored');
             }
             $goal=$case==='two-monitors'?2:1;
-            $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors'],true)?3:$goal;
+            $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors',
+                'mixed-approve','mixed-retest'],true)?3:$goal;
             if (in_array($case,['known-deleted','known-not-deleted'],true)) {
                 $db->recordFilteredFloat('prior','1.1.1.2',51,'test','review',$now-7200);
                 if ($case==='known-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
@@ -227,6 +229,76 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     && ($app->state['live']['active']['purpose']??null)==='preflight'
                     && ($app->state['live']['floating_active']['purpose']??null)==='floating',
                     'CDN preflight was blocked by the floating test or was sent to its busy route');
+                check($live->liveRequests[0]['checks']===['upload'] && $live->liveRequests[0]['rounds']===1
+                    && $live->liveRequests[1]['checks']===$app->config['live_checks'],
+                    'scan profile changed the emergency CDN checks');
+                return;
+            }
+            if (in_array($case,['mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result'],true)) {
+                $fresh($now+55);
+                step($app,$live,$now+55);
+                $job=&$live->jobs['job-1'];
+                check($live->liveRequests[0]['rounds']===1 && $live->liveRequests[0]['checks']===['upload'],
+                    'floating scan requested extras or additional rounds');
+                foreach ($job['results'] as &$probe) {
+                    foreach ($probe['checks'] as &$check) {
+                        if ($check['name']==='download') { $check['status']='error'; $check['detail']='HTTP 429'; }
+                    }
+                    unset($check);
+                    if ($probe['worker_id']==='mci-thr') { $probe['summary']='down'; $probe['checks'][0]['status']='down'; }
+                    if ($probe['worker_id']==='mkh-thr') { $probe['summary']='weak'; }
+                }
+                unset($probe);
+                if ($case==='partial-primary') {
+                    $job['results']=array_values(array_filter($job['results'],static fn($r)=>$r['worker_id']==='rightel'));
+                    $job['workers_done']=1;
+                }
+                if ($case==='foreign-result') { $job['results'][0]['config']['address']='9.9.9.9'; }
+                $live->liveOverrides['used_last_hour']=50;
+                $advance($now+67);
+                $advance($now+77);
+                $item=$scanner->view()['results'][0];
+                if ($case==='foreign-result') {
+                    check($item['answer']==='retry' && !$item['canApprove'] && !isset($item['networks']),
+                        'response for a mismatched address allowed approval');
+                    return;
+                }
+                check($item['answer']==='review' && $item['networks']['rightel']==='green'
+                    && $item['networks']['mkh-thr']===($case==='partial-primary'?'unknown':'yellow')
+                    && $item['networks']['mci-thr']===($case==='partial-primary'?'unknown':'red')
+                    && $item['canApprove'] && $item['canRetest'] && !$item['busy'],
+                    'mixed Live results lost verified network states or manual actions');
+                if ($case==='partial-primary') { return; }
+                if ($case==='mixed-approve-idle') { $drain($now+77); }
+                $action=$case==='mixed-retest'?'retest':'approve';
+                if ($action==='approve') {
+                    $staleRejected=false;
+                    try { $scanner->request(55,$action,$now+160,$item['testedAt']-1); }
+                    catch (FleetError) { $staleRejected=true; }
+                    check($staleRejected,'manual approval accepted evidence from a different test');
+                }
+                $scanner->request(55,$action,$now+160,$item['testedAt']);
+                $scanner->request(55,$action,$now+160);
+                check($scanner->view()['queued']===1,'duplicate action was not idempotent');
+                if ($case==='mixed-retest') {
+                    $live->liveOverrides['used_last_hour']=9;
+                    $advance($now+161);
+                    $advance($now+169);
+                    check($scanner->view()['results'][0]['busy'],'the queued retest did not join the active scan');
+                    $rescan=$now+181;
+                    $scanLive($rescan,'green',2);
+                    $drain($rescan);
+                } else {
+                    foreach ([161,169,177,185,193,201] as $delay) { $advance($now+$delay); }
+                }
+                $view=$scanner->view();
+                $item=$view['results'][0];
+                check($view['run']['stage']==='done' && $view['run']['published']===1 && $view['queued']===0
+                    && (bool)($item['manualApprovedAt']??0)===($action==='approve')
+                    && ($action!=='retest' || ($view['run']['done']===1 && $view['run']['review']===0))
+                    && $item['answer']==='green' && str_starts_with($provider->floating[55]['name'],'Monitor-')
+                    && count(array_keys($provider->steps,'create',true))===1 && !$live->patches,
+                    'the existing IP was not released and published correctly after the review action');
                 return;
             }
             $answer=match($case) {'red','target-with-red','first-hour','live-fallback'=>'red','unknown'=>'unknown',default=>'green'};

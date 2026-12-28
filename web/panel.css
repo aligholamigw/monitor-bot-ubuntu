@@ -1187,12 +1187,25 @@ nav button {
   align-items:center; gap:4px 8px; padding:7px 9px; background:var(--scan-tint); border-radius:9px; font-size:12px; }
 .scan-ip.green { --scan-tint:#eaf8f3; --scan-color:#168470; }
 .scan-ip.red { --scan-tint:#fbf0f0; --scan-color:#bd4960; }
+.scan-ip.review { --scan-tint:#fff8ea; --scan-color:#a96914; }
 .scan-ip.current { --scan-tint:#fff7e7; --scan-color:#a96914; }
 .scan-ip.testing { --scan-tint:#edf6fe; --scan-color:#2868ac; }
 .scan-ip small { display:block; font-size:11px; color:var(--sub); overflow-wrap:anywhere; }
 .scan-ip-result { display:grid; gap:2px; justify-items:end; }
 .scan-ip-result button { padding:2px 5px; min-height:29px; font-size:11px; }
 .scan-ip-time { grid-column:2/-1; }
+.scan-network-row { grid-column:2/-1; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; }
+.scan-network-dots,.scan-network-key,.scan-network-key span { display:flex; align-items:center; gap:6px; }
+.scan-network-dot { display:inline-block; flex:none; width:10px; height:10px; border-radius:50%; background:#8495a1; }
+.scan-network-dot.green { background:#168470; }
+.scan-network-dot.yellow { background:#c68820; }
+.scan-network-dot.red { background:#bd4960; }
+.scan-network-legend { display:flex; flex-wrap:wrap; gap:5px 10px; align-items:center; margin-block:8px; font-size:11px; color:var(--sub); }
+.scan-network-legend ol { display:flex; flex-wrap:wrap; align-items:center; gap:5px 14px; padding:0 20px 0 0; margin:0; list-style-position:inside; }
+.scan-network-key { flex-wrap:wrap; gap:5px 10px; }
+.scan-network-key .scan-network-dot { width:8px; height:8px; }
+.scan-ip-actions { display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+.scan-ip-actions button { padding:3px 8px; min-height:32px; font-size:11px; }
 .scan-status-dot { width:7px; height:7px; border-radius:50%; background:var(--scan-color); }
 .scan-ip.testing .scan-status-dot { animation:scan-pulse 1.1s ease-in-out infinite alternate; }
 @keyframes scan-pulse { to { opacity:.4; transform:scale(.8); } }

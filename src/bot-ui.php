@@ -594,14 +594,14 @@ trait BotUi
         return null;
     }
 
-    private function liveIssue(array $data): ?string
+    private function liveIssue(array $data,?array $checks=null): ?string
     {
         if (!is_array($data['workers'] ?? null) || !is_array($data['checks'] ?? null)
             || !is_numeric($data['limits']['per_hour'] ?? null) || (int)$data['limits']['per_hour'] < 1
             || !is_numeric($data['limits']['cooldown_s'] ?? null) || !is_numeric($data['used_last_hour'] ?? null)) {
             return 'ساختار پاسخ Live معتبر نیست.';
         }
-        if (($data['limits']['max_rounds'] ?? 0) < 1 || array_diff($this->config['live_checks'], $data['checks'])) {
+        if (($data['limits']['max_rounds'] ?? 0) < 1 || array_diff($checks??$this->config['live_checks'], $data['checks'])) {
             return 'API لایو همهٔ تست‌های موردنیاز را پشتیبانی نمی‌کند.';
         }
         return null;
