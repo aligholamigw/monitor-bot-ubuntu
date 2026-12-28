@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 final class FleetFloatScan
 {
-    public const MAX_PER_RUN=10;
+    public const ACCOUNT_LIMIT=100;
     private const RETEST_DELAY=3600;
 
     public function __construct(private FleetStore $db,private FleetApi $api) {}
@@ -19,7 +19,7 @@ final class FleetFloatScan
         $total=(int)$this->db->sql('SELECT COUNT(*) FROM float_scan_results')->fetchColumn();
         $offset=max(0,min($offset,max(0,intdiv($total-1,20)*20)));
         $results=$this->db->sql('SELECT payload FROM float_scan_results ORDER BY at DESC,fid DESC LIMIT 20 OFFSET ?',[$offset])->fetchAll();
-        return ['run'=>array_intersect_key($run,array_flip(['stage','nodeName','loc','remaining','total','done','ip','next','error','name','retest'])),
+        return ['run'=>array_intersect_key($run,array_flip(['stage','nodeName','loc','remaining','total','done','ip','next','error','name','retest','goal','green','red','budget','built','endReason','published','deleted'])),
             'results'=>array_map(static fn($row)=>json_decode($row['payload'],true,16,JSON_THROW_ON_ERROR),$results),
             'offset'=>$offset,'total'=>$total];
     }
@@ -60,7 +60,7 @@ final class FleetFloatScan
         return [['purpose'=>'floating','ip'=>$run['ip'],'domain'=>null,'fid'=>$run['fid'],'ticket'=>$run['ticket']],$entry['source']];
     }
 
-    public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now): void
+    public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now,?int $budget=null): void
     {
         $previous=$this->db->get('float-scan');
         ensureFleet(!isset($previous['stage']) || $previous['stage']==='done','ابتدا اسکن جاری را تکمیل کنید.');
@@ -68,7 +68,7 @@ final class FleetFloatScan
         if ($retest>0) {
             $raw=$this->db->sql('SELECT payload FROM float_scan_results WHERE fid=?',[$retest])->fetchColumn();
             $item=$raw!==false?json_decode($raw,true,16,JSON_THROW_ON_ERROR):null;
-            ensureFleet($item && in_array($item['answer'],['red','retry'],true) && $item['retryAt']<=$now,
+            ensureFleet($item && empty($item['deletedAt']) && in_array($item['answer'],['red','retry'],true) && $item['retryAt']<=$now,
                 'IP برای بازآزمایی آماده نیست.');
             $nodeId=$item['node'];
             $entry=$item['entry'];
@@ -77,8 +77,8 @@ final class FleetFloatScan
             $node=$this->api->cfg['nodes'][$nodeId]??null;
             ensureFleet($node && $node['serverId']===$item['sid'],'مقصد اصلی بازآزمایی تغییر کرده است.');
         }
-        ensureFleet($node && $node['mode']==='live' && $node['user']==='root' && $count>=1 && $count<=self::MAX_PER_RUN,
-            'سرور تست واقعی با SSH کاربر root و تعداد ۱ تا ۱۰ را انتخاب کنید.');
+        ensureFleet($node && $node['mode']==='live' && $node['user']==='root' && $count>=1 && $count<=self::ACCOUNT_LIMIT,
+            'سرور تست واقعی با SSH کاربر root و هدف ۱ تا ۱۰۰ IP سالم را انتخاب کنید.');
         $server=$this->api->server($node,$this->api->inventory());
         $locations=array_column($this->api->floatingLocations(),null,'name');
         ensureFleet(($locations[$location]['network_zone']??null)===$server['zone'],'لوکیشن باید در منطقهٔ شبکهٔ سرور باشد.');
@@ -91,6 +91,13 @@ final class FleetFloatScan
         if ($retest>0) {
             foreach (['fid','ip','name'] as $key) { $run[$key]=$item[$key]; }
             $this->floating($run,[],true);
+        } else {
+            $available=max(0,self::ACCOUNT_LIMIT-$this->api->floatingCount());
+            $budget??=$count;
+            ensureFleet($budget>=$count && $budget<=$available,
+                'سقف ساخت باید حداقل برابر هدف و در ظرفیت آزاد حساب باشد. ظرفیت آزاد فعلی '.$available.' است.');
+            $run=array_replace($run,['batch'=>bin2hex(random_bytes(12)),'goal'=>$count,'budget'=>$budget,'total'=>$budget,
+                'remaining'=>$budget,'built'=>0,'green'=>0,'red'=>0,'published'=>0,'deleted'=>0,'greenIds'=>[],'redIds'=>[]]);
         }
         $this->save($run);
     }
@@ -100,7 +107,8 @@ final class FleetFloatScan
         $run=$this->db->get('float-scan');
         ensureFleet($run && $run['stage']!=='done','اسکن فعالی وجود ندارد.');
         $run['remaining']=0;
-        if ($run['stage']==='ready') { $run['stage']='done'; }
+        if (isset($run['batch']) && !isset($run['endReason'])) { $run['stopRequested']=true; }
+        if ($run['stage']==='ready' && !isset($run['batch'])) { $run['stage']='done'; }
         $run['next']=$now;
         $this->save($run);
     }
@@ -149,7 +157,11 @@ final class FleetFloatScan
 
     private function ready(array &$run,array $node,int $now): void
     {
-        if ($run['remaining']===0) { $run['stage']='done'; $this->save($run); return; }
+        if ($run['remaining']===0) {
+            if (isset($run['batch'])) { $this->finishBatch($run,$now,!empty($run['stopRequested'])?'stopped':'budget'); }
+            else { $run['stage']='done'; $this->save($run); }
+            return;
+        }
         $entry=self::source($this->db,$run,$now);
         ensureFleet($entry!==null,'در انتظار کانفیگ منطبق و وضعیت سالم سرور تست هستیم.');
         $server=$this->api->server($node,$this->api->inventory());
@@ -160,8 +172,13 @@ final class FleetFloatScan
             $this->transition($run,'unassigned-new',$now);
             return;
         }
+        if (isset($run['batch']) && $this->api->floatingCount()>=self::ACCOUNT_LIMIT) {
+            $this->finishBatch($run,$now,'capacity');
+            return;
+        }
         $run['name']='mbscan-'.bin2hex(random_bytes(12));
         $run['remaining']--;
+        if (isset($run['batch'])) { $run['built']++; }
         // Persist the name before POST. An ambiguous response is recovered by name.
         $this->transition($run,'creating',$now,300);
         $this->api->hc('floating_ips',['type'=>'ipv4','home_location'=>$run['loc'],'name'=>$run['name']]);
@@ -214,7 +231,8 @@ final class FleetFloatScan
         $run['answer']=$answer;
         $run['testedAt']=$now;
         if ($answer==='red') {
-            $this->db->recordFilteredFloat('scan:'.$run['ticket'],$run['ip'],$run['fid'],$node['name'],'scan',$now);
+            $run['evidence']='scan:'.$run['ticket'];
+            $this->db->recordFilteredFloat($run['evidence'],$run['ip'],$run['fid'],$node['name'],'scan',$now);
         }
         $this->transition($run,'detaching',$now);
         $this->api->retireFloat($run['fid'],false);
@@ -230,6 +248,10 @@ final class FleetFloatScan
         $assigned=array_column(array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']),'ip');
         $result=$this->api->persistFloating($node,$server,$assigned,[$run['ip']]);
         ensureFleet(!in_array($run['ip'],$result['present'],true),'پاک‌سازی IP روی سرور تأیید نشد.');
+        if (isset($run['batch'])) {
+            $this->complete($run,$now);
+            return;
+        }
         if ($run['answer']==='green' && $run['prefix']===$this->api->cfg['prefix']) {
             $this->floating($run,[],true);
             $run['readyName']=$run['prefix'].'scan-'.substr($run['name'],7);
@@ -243,10 +265,11 @@ final class FleetFloatScan
 
     private function complete(array $run,int $now): void
     {
-        $result=array_intersect_key($run,array_flip(['fid','ip','name','loc','node','nodeName','entry','answer','testedAt']));
+        $result=array_intersect_key($run,array_flip(['fid','ip','name','loc','node','nodeName','entry','answer','testedAt','evidence','batch']));
         $result['sid']=$run['identity'][0];
         $result['retryAt']=$run['testedAt']+self::RETEST_DELAY;
-        if ($run['answer']==='green') { $result['name']=$run['readyName']; }
+        if ($run['answer']==='green' && isset($run['readyName'])) { $result['name']=$run['readyName']; }
+        if (isset($run['batch']) && $run['answer']==='green') { $result['pendingPublish']=true; }
         $db=$this->db;
         $db->db->beginTransaction();
         try {
@@ -254,9 +277,21 @@ final class FleetFloatScan
                 [$run['fid'],$now,json_encode($result,JSON_THROW_ON_ERROR)]);
             $db->set('result:'.$run['fid'],[]);
             $run['done']++;
-            if ($run['retest'] || $run['answer']==='retry') { $run['remaining']=0; }
-            if ($run['remaining']>0) {
-                foreach (['fid','ip','name','ticket','digest','answer','testedAt','readyName'] as $key) { unset($run[$key]); }
+            if (isset($run['batch'])) {
+                if ($run['answer']==='green') { $run['green']++; $run['greenIds'][]=$run['fid']; }
+                if ($run['answer']==='red') { $run['red']++; $run['redIds'][]=$run['fid']; }
+                $reason=match(true) {
+                    $run['green']>=$run['goal']=>'goal',
+                    $run['answer']==='retry'=>'inconclusive',
+                    !empty($run['stopRequested'])=>'stopped',
+                    $run['remaining']===0=>'budget',
+                    default=>null,
+                };
+                $this->clearCurrent($run);
+                if ($reason!==null) { $this->finishBatch($run,$now,$reason); }
+                else { $this->transition($run,'ready',$now); }
+            } elseif (!$run['retest'] && $run['answer']!=='retry' && $run['remaining']>0) {
+                $this->clearCurrent($run);
                 $this->transition($run,'ready',$now);
             } else {
                 $run['stage']='done';
@@ -267,7 +302,104 @@ final class FleetFloatScan
             $db->db->rollBack();
             throw $failure;
         }
-        if ($result['answer']==='green') { (new FleetEngine($db,$this->api))->refreshPool(); }
+        if ($result['answer']==='green' && empty($result['pendingPublish'])) { (new FleetEngine($db,$this->api))->refreshPool(); }
+    }
+
+    private function clearCurrent(array &$run): void
+    {
+        foreach (['fid','ip','name','ticket','digest','answer','testedAt','readyName','evidence'] as $key) { unset($run[$key]); }
+    }
+
+    private function finishBatch(array &$run,int $now,string $reason): void
+    {
+        $run['endReason']=$reason;
+        $run['remaining']=0;
+        $this->transition($run,'batch-publish',$now);
+    }
+
+    private function batchItem(array $run,int $fid,string $answer): array
+    {
+        $payload=$this->db->sql('SELECT payload FROM float_scan_results WHERE fid=?',[$fid])->fetchColumn();
+        $item=$payload!==false?json_decode($payload,true,16,JSON_THROW_ON_ERROR):[];
+        ensureFleet(($item['batch']??null)===$run['batch'] && ($item['sid']??null)===$run['identity'][0]
+            && ($item['answer']??null)===$answer && is_string($item['name']??null)
+            && self::isTemporary($item['name']) && empty($item['deletedAt']),'سابقهٔ IP با این اسکن منطبق نیست.');
+        return $item;
+    }
+
+    private function publishBatch(array &$run,int $now): void
+    {
+        if (!$run['greenIds']) { $this->transition($run,'batch-delete',$now); return; }
+        ensureFleet($this->api->cfg['prefix']===$run['prefix'],'پیشوند مخزن پس از شروع اسکن تغییر کرده است.');
+        $item=$this->batchItem($run,$run['greenIds'][0],'green');
+        $this->floating($item,[],true);
+        $this->api->checkUnused($item['ip']);
+        $name=$run['prefix'].'scan-'.bin2hex(random_bytes(12));
+        $names=$this->api->hc('floating_ips?name='.rawurlencode($name));
+        ensureFleet(($names['floating_ips']??null)===[],'نام پیشنهادی در هتزنر آزاد نیست.');
+        $run['readyName']=$name;
+        $run['fid']=$item['fid']; $run['ip']=$item['ip'];
+        $this->transition($run,'batch-publishing',$now);
+        $this->api->renameFloating($item['fid'],$name);
+    }
+
+    private function confirmBatchPublication(array &$run,int $now): void
+    {
+        $item=$this->batchItem($run,$run['greenIds'][0],'green');
+        $remote=$this->floating($item,[$item['name'],$run['readyName']],true);
+        if ($remote['name']!==$run['readyName']) { $this->wait($run,$now); return; }
+        $item['name']=$run['readyName'];
+        unset($item['pendingPublish']);
+        $run['published']++;
+        array_shift($run['greenIds']);
+        $this->clearCurrent($run);
+        $this->finishBatchItem($run,$item,'batch-publish',$now);
+    }
+
+    private function deleteBatch(array &$run,int $now): void
+    {
+        if ($run['endReason']!=='goal' || !$run['redIds']) {
+            $run['stage']='done';
+            $this->save($run);
+            (new FleetEngine($this->db,$this->api))->refreshPool();
+            return;
+        }
+        $item=$this->batchItem($run,$run['redIds'][0],'red');
+        $remote=$this->floating($item,[],true);
+        ensureFleet(($remote['protection']['delete']??true)===false && !empty($item['evidence']),
+            'محافظت هتزنر یا نبود سابقهٔ تست مانع حذف IP شد.');
+        $this->api->checkUnused($item['ip']);
+        $run['fid']=$item['fid']; $run['ip']=$item['ip'];
+        $this->transition($run,'batch-deleting',$now);
+        $this->api->retireFloat($item['fid'],true);
+    }
+
+    private function confirmBatchDeletion(array &$run,int $now): void
+    {
+        $item=$this->batchItem($run,$run['redIds'][0],'red');
+        foreach ($this->api->inventory()['floats'] as $f) {
+            if ($f['id']===$item['fid'] || $f['ip']===$item['ip']) { $this->wait($run,$now); return; }
+        }
+        $item['deletedAt']=$now;
+        $run['deleted']++;
+        array_shift($run['redIds']);
+        $this->clearCurrent($run);
+        $this->finishBatchItem($run,$item,'batch-delete',$now);
+    }
+
+    private function finishBatchItem(array &$run,array $item,string $next,int $now): void
+    {
+        $db=$this->db;
+        $db->db->beginTransaction();
+        try {
+            $db->sql('UPDATE float_scan_results SET payload=? WHERE fid=?',[json_encode($item,JSON_THROW_ON_ERROR),$item['fid']]);
+            if (!empty($item['deletedAt'])) { $db->recordFloatDeletion($item['evidence'],$item['deletedAt']); }
+            $this->transition($run,$next,$now);
+            $db->db->commit();
+        } catch (Throwable $error) {
+            $db->db->rollBack();
+            throw $error;
+        }
     }
 
     public function advance(int $now): void
@@ -292,6 +424,10 @@ final class FleetFloatScan
                     }
                     break;
                 case 'detaching': $this->cleanup($run,$node,$now); break;
+                case 'batch-publish': $this->publishBatch($run,$now); break;
+                case 'batch-publishing': $this->confirmBatchPublication($run,$now); break;
+                case 'batch-delete': $this->deleteBatch($run,$now); break;
+                case 'batch-deleting': $this->confirmBatchDeletion($run,$now); break;
                 case 'publishing':
                     $f=$this->floating($run,[$run['name'],$run['readyName']],true);
                     if ($f['name']===$run['readyName']) { $this->complete($run,$now); }

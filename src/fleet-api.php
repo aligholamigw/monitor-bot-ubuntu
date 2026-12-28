@@ -79,6 +79,13 @@ class FleetApi {
             $this->listing('locations'));
     }
 
+    public function floatingCount(): int {
+        $result=$this->hc('floating_ips?per_page=1&page=1');
+        $count=$result['meta']['pagination']['total_entries']??null;
+        ensureFleet(is_int($count) && $count>=0,'تعداد شناورهای هتزنر قابل تأیید نیست.');
+        return $count;
+    }
+
     public function renameFloating(int $id,string $name): void {
         $this->http('https://api.hetzner.cloud/v1/floating_ips/'.$id,$this->cfg['hetzner'],'PUT',['name'=>$name],10);
     }

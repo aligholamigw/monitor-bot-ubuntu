@@ -184,7 +184,8 @@ final class FleetPanel {
         $api=$this->providedApi??new FleetApi($c,$base);
         if ($action==='float-scan-options') {
             $catalog=new FleetCatalog($db);
-            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[]];
+            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[],
+                'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
         if (in_array($action,['float-scan-start','float-scan-retest','float-scan-stop','float-scan-resume'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
@@ -202,7 +203,9 @@ final class FleetPanel {
                 $retest=$action==='float-scan-retest'?(int)($d['fid']??0):0;
                 ensureFleet($action!=='float-scan-retest' || $retest>0,'شناسهٔ بازآزمایی نامعتبر است.');
                 $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
-                $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,$retest,time());
+                $budget=filter_var($d['budget']??$d['count']??0,FILTER_VALIDATE_INT);
+                $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
+                    $retest,time(),$budget===false?0:$budget);
                 return ['message'=>$retest?'بازآزمایی IP موجود ثبت شد.':'اسکن شناور ثبت شد.'];
             });
         }
