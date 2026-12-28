@@ -122,7 +122,9 @@ final class FleetPanel {
             $jobs[$id]=$db->get('job:'.$id);
             if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
         }
-        $pool=FleetEngine::pool($inventory,$c['prefix'],$used);
+        $stockView=($input['view']??null)==='stock';
+        $quality=$stockView?FleetFloatScan::quality($db,$inventory):[];
+        $pool=FleetEngine::pool($inventory,$c['prefix'],$used,$quality);
         $inventory['floats']=array_values($inventory['floats']??[]);
         $base=$db->base;
         $state=(new Store($base['data_dir']))->read($base);
@@ -151,7 +153,7 @@ final class FleetPanel {
         }
         $reviewHistory=$db->get('float-review-history');
         $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))
-            ->view((int)($input['scanOffset']??0),$state['live']??[],$inventory):null;
+            ->view((int)($input['scanOffset']??0),$state['live']??[],$inventory,$quality):null;
         $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
         $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
             FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
@@ -183,6 +185,10 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-rotate-preview') {
+            ensureFleet((bool)$n,'سرور در پایش ثبت نشده است.');
+            return ['ip'=>(new FleetEngine($db,$api))->manualCurrent($id,$n)];
+        }
         if ($action==='float-scan-options') {
             $catalog=new FleetCatalog($db);
             return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[],
@@ -293,6 +299,30 @@ final class FleetPanel {
         return $db->locked(function() use ($db,$base,$action,$d,$id,$n,$c,$api) {
             ensureFleet($db->settings()['revision']===$c['revision'] && (int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
             $move=null;
+            if ($action==='float-rotate-manual') {
+                ensureFleet($n && ($d['confirm']??false)===true && is_string($d['ip']??null),'تأیید تعویض و IP فعلی لازم است.');
+                $effective=FleetStore::applyCdn($base,$c);
+                $engine=new FleetEngine($db,$this->providedApi??new FleetApi($c,$effective));
+                try { $engine->manualRotate($id,$n,$d['ip']); }
+                catch (Throwable $failure) {
+                    if (empty($db->get('job:'.$id)['manual'])) { throw $failure; }
+                    Diagnostics::write($base,'fleet.manual_rotate_pending',Diagnostics::error($failure)+['node'=>$n['name']]);
+                    return ['message'=>'درخواست تعویض ثبت شد. تخصیص و DNS در پس‌زمینه بازخوانی می‌شوند.'];
+                }
+                return ['message'=>'IP جدید روی DNS تأیید شد. شناور قبلی برای تست روی سرور دیگری رزرو شد.'];
+            }
+            if ($action==='float-pool-test' || $action==='float-verification-resume') {
+                $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+                ensureFleet(($d['confirm']??false)===true && $fid!==false && $fid>0,'تأیید و شناسهٔ شناور لازم است.');
+                $scan=new FleetFloatScan($db,$this->providedApi??new FleetApi($c,FleetStore::applyCdn($base,$c)));
+                if ($action==='float-verification-resume') {
+                    $scan->resumeVerification($fid,time());
+                    return ['message'=>'پیگیری بازآزمایی ادامه پیدا کرد.'];
+                }
+                ensureFleet(is_string($d['ip']??null),'نشانی شناور لازم است.');
+                $scan->queuePoolCheck($fid,$d['ip'],time());
+                return ['message'=>'همین IP برای تست رزرو شد. نتیجهٔ پنج شبکه روی کارت آن می‌آید.'];
+            }
             if ($action==='refresh') {
                 (new FleetEngine($db,$api))->refreshPool();
                 return ['message'=>'مخزن از هتزنر دریافت شد.'];

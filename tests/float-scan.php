@@ -5,6 +5,10 @@ final class FloatScanProvider extends FleetApi
 {
     public array $steps=[];
     public array $floating=[];
+    public array $additionalServers=[];
+    public array $records=[];
+    public array $assignments=[];
+    public array $dnsChanges=[];
     public bool $loseCreateResponse=false;
     public bool $lostBeforeCreate=false;
     public bool $deferDelete=false;
@@ -15,11 +19,19 @@ final class FloatScanProvider extends FleetApi
     {
         $floats=array_values(array_map(static fn($f)=>array_intersect_key($f,array_flip(['id','name','ip','server','blocked']))+
             ['zone'=>'eu'],$this->floating));
-        return ['at'=>time(),'servers'=>[['id'=>7,'name'=>'test','ip'=>'1.1.1.1','zone'=>'eu','status'=>'running']],'floats'=>$floats];
+        return ['at'=>time(),'servers'=>[['id'=>7,'name'=>'test','ip'=>'1.1.1.1','zone'=>'eu','status'=>'running'],...$this->additionalServers],'floats'=>$floats];
     }
 
-    public function record(array $node): array { return ['content'=>'1.1.1.1']; }
-    public function checkUnused(string $ip): void { check(in_array($ip,array_column($this->floating,'ip'),true),'active IP can never enter the scan'); }
+    public function record(array $node): array { return $this->records[$node['dns']]??['content'=>'1.1.1.1']; }
+    public function patch(array $node,string $id,string $ip): void {
+        check($this->records[$node['dns']]['id']===$id,'wrong DNS record');
+        $this->records[$node['dns']]['content']=$ip;
+        $this->dnsChanges[]=[$node['dns'],$ip];
+    }
+    public function checkUnused(string $ip): void {
+        check(in_array($ip,array_column($this->floating,'ip'),true),'active IP can never enter the scan');
+        ensureFleet(!in_array($ip,array_column($this->records,'content'),true),'still in DNS');
+    }
     public function ssh(array $node,array $server,?string $ip=null): bool { return true; }
     public function floatingLocations(): array {
         return [['name'=>'fsn1','network_zone'=>'eu'],['name'=>'ash','network_zone'=>'us']];
@@ -44,7 +56,8 @@ final class FloatScanProvider extends FleetApi
         if (preg_match('~^floating_ips/(\d+)/actions/assign$~',$path,$m)) {
             $this->steps[]='assign';
             $this->floating[(int)$m[1]]['server']=$body['server'];
-            return ['action'=>['status'=>'success']];
+            $this->assignments[]=[(int)$m[1],$body['server']];
+            return ['action'=>['id'=>100+(int)$m[1],'status'=>'success']];
         }
         throw new RuntimeException('unexpected provider operation '.$path);
     }
@@ -81,7 +94,8 @@ final class FloatScanProvider extends FleetApi
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
     'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
-    'stop-continue','manual-finish','manual-finish-active','free-delete'] as $case) {
+    'stop-continue','manual-finish','manual-finish-active','free-delete',
+    'verify-ready','verify-previous','verify-no-alternate','verify-quarantine'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
         if (in_array($case,['parallel-cdn','live-fallback','two-monitors'],true)) {
@@ -115,6 +129,107 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if (in_array($case,['verify-ready','verify-previous','verify-no-alternate','verify-quarantine'],true)) {
+                $cross=in_array($case,['verify-previous','verify-no-alternate'],true);
+                for ($i=0;$i<($cross?3:1);$i++) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                }
+                foreach ($provider->floating as $fid=>&$f) { $f['name']='Monitor-'.$fid; }
+                unset($f);
+                if ($cross) {
+                    $provider->floating[55]['server']=7;
+                    $provider->records['relay.example.org']=['id'=>'old','content'=>'1.1.1.2','ttl'=>60];
+                    if ($case==='verify-previous') {
+                        $cfg['nodes']['y']=array_replace($cfg['nodes']['x'],['name'=>'other','serverId'=>8,
+                            'dns'=>'other.example.org','hosts'=>['p1:other.example.org']]);
+                        $db->saveSettings($cfg);
+                        $provider->cfg=$db->settings();
+                        $provider->additionalServers[]=['id'=>8,'name'=>'other','ip'=>'8.8.4.4','zone'=>'eu','status'=>'running'];
+                        $provider->records['other.example.org']=['id'=>'other','content'=>'8.8.4.4','ttl'=>60];
+                        $entries+=FleetCatalog::parse('vless://fixture2@other.example.org:2053?type=ws&host=other-origin.example.org#Other','p1');
+                        $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>$now]));
+                    }
+                    foreach ([56=>120,57=>240] as $fid=>$rate) {
+                        $q=['fid'=>$fid,'ip'=>$provider->floating[$fid]['ip'],'answer'=>'green','testedAt'=>$now,
+                            'networks'=>array_fill_keys(LiveResult::FLOAT_NETWORKS,'green'),
+                            'metrics'=>['rightel'=>['latency'=>25,'upload'=>$rate]]];
+                        $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[$fid,$now,json_encode($q,JSON_THROW_ON_ERROR)]);
+                    }
+                    $db->set('state:x',['at'=>$now,'ip'=>'1.1.1.1','signal'=>'missing']);
+                    $engine=new FleetEngine($db,$provider);
+                    check($engine->manualCurrent('x',$cfg['nodes']['x'])==='1.1.1.2','manual check incorrectly depends on the monitor');
+                    $engine->manualRotate('x',$cfg['nodes']['x'],'1.1.1.2');
+                    check($provider->dnsChanges===[['relay.example.org','1.1.1.4']]
+                        && $provider->assignments===[[57,7]] && $provider->floating[55]['server']===7,
+                        'manual rotation ignored quality or moved the old IP before confirming DNS');
+                    $next=$db->get('float-verification-queue')[55]['next'];
+                } else {
+                    $scanner->queuePoolCheck(55,'1.1.1.2',$now);
+                    check(FleetEngine::pool($provider->inventory(),'Monitor-',$db->get('used'))===[],
+                        'queued verification IP was still eligible for rotation');
+                    $next=$now;
+                }
+                $stopped=['stage'=>'done','batch'=>'old-scan','endReason'=>'stopped','budget'=>4,'built'=>1,'green'=>0,'goal'=>1,
+                    'identity'=>[7]];
+                $db->set('float-scan',$stopped);
+                $refresh=function(int $at) use ($fresh,$db,$cross,$case): void {
+                    $fresh($at);
+                    if ($cross) {
+                        $db->set('state:x',['at'=>$at,'ip'=>'1.1.1.4','signal'=>'healthy']);
+                        $db->set('state:y',['at'=>$at,'ip'=>'8.8.4.4','signal'=>'healthy']);
+                        $feed=$db->get('feed:p1');
+                        $feed['data']['configs'][0]['entry_ip']='1.1.1.4';
+                        if ($case==='verify-previous') {
+                            $feed['data']['configs'][]=['address'=>'other.example.org','port'=>2053,'name'=>'Other',
+                                'source_id'=>1,'enabled'=>true,'entry_ip'=>'8.8.4.4'];
+                        }
+                        $db->set('feed:p1',$feed);
+                    }
+                };
+                $refresh($next);
+                $scanner->advance($next);
+                if ($case==='verify-no-alternate') {
+                    check($provider->floating[55]['server']===7 && !empty($db->get('float-verification-queue')[55]['error'])
+                        && !$live->liveRequests,'cross-server queue fell back to the original host');
+                    return;
+                }
+                foreach ([5,10,15,20,25] as $offset) {
+                    $refresh($next+$offset);
+                    $scanner->advance($next+$offset);
+                }
+                $run=$db->get('float-verification');
+                check($run['stage']==='live','verification failed before Live '.json_encode($run));
+                step($app,$live,$next+26);
+                check(str_contains($live->jobs['job-1']['_source'],$cross?'other-origin.example.org':'origin.example.org')
+                    && $live->liveRequests[0]['checks']===['upload'],'wrong verification template or checks');
+                if ($case==='verify-quarantine') {
+                    foreach ($live->jobs['job-1']['results'] as &$row) {
+                        if (!in_array($row['worker_id'],LiveResult::PRIMARY,true)) { continue; }
+                        $row['summary']='down';
+                        $row['checks'][0]['status']='down';
+                    }
+                    unset($row);
+                }
+                step($app,$live,$next+38);
+                foreach ([40,45,50,55] as $offset) {
+                    $refresh($next+$offset);
+                    $scanner->advance($next+$offset);
+                }
+                $proof=FleetFloatScan::quality($db,$provider->inventory())[55];
+                if ($case==='verify-quarantine') {
+                    check($proof['answer']==='red' && $provider->floating[55]['server']===null
+                        && $db->get('used')['1.1.1.2']===FleetFloatScan::VERIFY_RESERVATION
+                        && !in_array('delete',$provider->steps,true),'unsuitable verification was released or deleted unexpectedly');
+                    $scanner->queuePoolCheck(55,'1.1.1.2',$next+56);
+                    check(!empty($db->get('float-verification-queue')[55]),'quarantined address could not be queued for another test');
+                    return;
+                }
+                check($proof['answer']==='green' && count($proof['metrics'])===5 && !isset($db->get('used')['1.1.1.2'])
+                    && $provider->floating[55]['server']===null && $db->get('float-scan')===$stopped
+                    && $provider->assignments[array_key_last($provider->assignments)]===[55,$cross?8:7],
+                    'verification did not return the same healthy IP or modified the stopped scan');
+                return;
+            }
             if ($case==='free-delete') {
                 for ($i=0;$i<4;$i++) {
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);

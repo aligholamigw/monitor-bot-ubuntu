@@ -87,6 +87,7 @@ final class FleetReview
         $review=$db->get('reviews')[$fid]??[];
         ensureFleet($fid>0 && App::publicIPv4($ip) && $node && $node['mode']==='live' && !empty($state['ip'])
             && !$db->get('job:'.$id) && !$db->get('reboot:'.$id)
+            && ($db->get('used')[$ip]??null)!==FleetFloatScan::VERIFY_RESERVATION
             && !in_array($review['stage']??'',['pending','hold','checking'],true),
             'سرور یا شناور در وضعیت مناسب برای حذف دستی نیست.');
         $float=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??null;
@@ -237,6 +238,7 @@ final class FleetReview
             }
         }
         $slot=$db->get('review-slot');
+        $used=$db->get('used');
         foreach ($links as $host=>$link) {
             $id=$link['node']; $node=$cfg['nodes'][$id]??null;
             if (!$node || $link['policy']==='off') { continue; }
@@ -246,6 +248,7 @@ final class FleetReview
             foreach ($inv['floats'] as $f) {
                 $fid=$f['id']; $ip=$f['ip'];
                 if ($f['server']!==$node['serverId'] || $f['blocked'] || $cfg['prefix']==='' || !str_starts_with($f['name'],$cfg['prefix'])) { continue; }
+                if (($used[$ip]??null)===FleetFloatScan::VERIFY_RESERVATION) { continue; }
                 $row=$reviews[$fid]??[];
                 if (in_array($row['stage']??'',['pending','hold'],true)) { continue; }
                 if ($ip===$state['ip']) {
@@ -256,7 +259,8 @@ final class FleetReview
                     continue;
                 }
                 $old=$db->get('retired:'.$ip);
-                if (!$old && ($db->get('used')[$ip]??'')===$id) {
+                if (!empty($old['cross'])) { continue; }
+                if (!$old && ($used[$ip]??'')===$id) {
                     // Backfill only confirmed past rotations, never arbitrary secondary addresses.
                     $at=$db->sql("SELECT MAX(at) FROM events WHERE node=? AND kind='rotate' AND instr(msg,?)>0",
                         [$node['name'],$node['dns']."\n".$ip.' → '])->fetchColumn();

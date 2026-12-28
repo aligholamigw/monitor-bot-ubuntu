@@ -101,6 +101,7 @@ final class LiveResult
             || !self::validJob($job,$active,$workers,FleetFloatScan::CHECKS,$now,$timeout,1)) { return null; }
         $states=array_fill_keys(self::FLOAT_NETWORKS,'unknown');
         $seen=[];
+        $metrics=[];
         foreach ($job['results']??[] as $r) {
             $worker=$r['worker_id']??null;
             if (!is_string($worker) || !isset($states[$worker]) || isset($seen[$worker]) || !self::matchesResult($job,$active,$r)) {
@@ -115,6 +116,9 @@ final class LiveResult
                 $checks[$name]=$check;
             }
             $states[$worker]=self::floatNetworkState($r['summary']??'',$checks);
+            if ($states[$worker]==='green') {
+                $metrics[$worker]=['latency'=>(float)$checks['connect']['value'],'upload'=>(float)$checks['upload']['value']];
+            }
         }
         $main=array_intersect_key($states,array_flip(self::PRIMARY));
         $red=array_keys($states,'red',true);
@@ -125,7 +129,7 @@ final class LiveResult
             in_array('green',$main,true)=>'review',
             default=>'retry',
         };
-        return ['answer'=>$answer,'networks'=>$states];
+        return ['answer'=>$answer,'networks'=>$states,'metrics'=>$metrics];
     }
 
     private static function floatNetworkState(mixed $summary,array $checks): string
@@ -411,7 +415,7 @@ trait LiveOperations
                 $db=new FleetStore($this->config);
                 $networks=$scan['networks']??null;
                 $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,
-                    'detail'=>$detail,'route'=>$route,'networks'=>$networks]);
+                    'detail'=>$detail,'route'=>$route,'networks'=>$networks,'metrics'=>$scan['metrics']??null]);
                 Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
                     'route'=>$route,'detail'=>$detail,'networks'=>$networks]);
             }
@@ -767,7 +771,9 @@ trait LiveOperations
         $db=new FleetStore($this->config);
         $run=$db->get('float-scan');
         $stage=$run['stage']??'';
-        if (!in_array($stage,['ready','live','scanning'],true)) { return; }
+        $verification=$db->get('float-verification');
+        $verificationLive=($verification['stage']??null)==='live';
+        if (!$verificationLive && !in_array($stage,['ready','live','scanning'],true)) { return; }
         $slots=FleetFloatScan::LIVE_SLOTS;
         $excluded=[];
         $tickets=[];
@@ -777,7 +783,7 @@ trait LiveOperations
             $excluded[]=(bool)$job['backup'];
             if (($job['purpose']??null)==='floating') { $tickets[]=$job['ticket']; }
         }
-        if ($stage==='live' || $stage==='scanning') {
+        if ($verificationLive || $stage==='live' || $stage==='scanning') {
             foreach ($slots as $slot) {
                 if (!empty($this->state['live'][$slot])) { continue; }
                 $review=FleetFloatScan::intent($db,$now,$tickets);
@@ -797,6 +803,8 @@ trait LiveOperations
             && $now-($capacity['at']??0)<15) { return; }
         $busy=$excluded;
         $awaiting=0;
+        if ($verificationLive && !in_array($verification['ticket'],$tickets,true)
+            && ($db->get('result:'.$verification['fid'])['ticket']??null)!==$verification['ticket']) { $awaiting++; }
         foreach ($run['lanes']??[] as $lane) {
             if ($lane['stage']==='detaching') { continue; }
             if ($lane['stage']==='live' && (in_array($lane['ticket'],$tickets,true)

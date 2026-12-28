@@ -51,11 +51,25 @@ final class FleetEngine {
         $st['incident']??=['base'=>$base,'since'=>$time];
         return 'persistent';
     }
-    public static function pool(array $inventory,string $prefix,array $used): array {
+    public static function pool(array $inventory,string $prefix,array $used,array $quality=[]): array {
         $list=array_filter($inventory['floats']??[],fn($f)=>$prefix!=='' && str_starts_with($f['name'],$prefix)
             && !FleetFloatScan::isTemporary($f['name'])
             && $f['server']===null && !$f['blocked'] && !isset($used[$f['ip']]) && $f['zone']!=='');
-        usort($list,fn($a,$b)=>strnatcasecmp($a['name'],$b['name']));
+        usort($list,static function(array $a,array $b) use ($quality): int {
+            $rank=static function(array $f) use ($quality): array {
+                $q=$quality[$f['id']]??[];
+                if (($q['ip']??null)!==$f['ip'] || ($q['answer']??null)!=='green') { return [0,0,0,0,0,0]; }
+                $greenNetworks=array_keys($q['networks']??[],'green',true);
+                $green=count($greenNetworks);
+                $samples=$q['metrics']??[];
+                $uploads=array_column($samples,'upload');
+                $latencies=array_column($samples,'latency');
+                return [$green===5?3:(!empty($q['manualApprovedAt'])?1:2),count(array_intersect($greenNetworks,LiveResult::PRIMARY)),$green,
+                    $uploads?array_sum($uploads)/count($uploads):0,
+                    $latencies?-array_sum($latencies)/count($latencies):-PHP_INT_MAX,$q['testedAt']??0];
+            };
+            return ($rank($b)<=>$rank($a)) ?: strnatcasecmp($a['name'],$b['name']);
+        });
         return $list;
     }
     public function refreshPool(): array {
@@ -93,15 +107,40 @@ final class FleetEngine {
         }
         $db->event($n['name'],'restart','HAProxy دستی راه‌اندازی مجدد شد و وضعیت فعال تأیید شد.');
     }
-    private function rotate(string $id,array $n,array &$st): void {
+    public function manualCurrent(string $id,array $n): string
+    {
+        ensureFleet($n['mode']==='live' && $n['user']==='root' && !$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
+            'تعویض دستی به حالت واقعی، اتصال root و نبود عملیات ناتمام نیاز دارد.');
+        $inv=$this->api->inventory();
+        $server=$this->api->server($n,$inv);
+        $ip=$this->api->record($n)['content'];
+        ensureFleet(count(array_filter($inv['floats'],static fn($f)=>$f['ip']===$ip && $f['server']===$server['id'] && !$f['blocked']))===1,
+            'IP روی DNS باید یک شناور متصل به همین سرور باشد.');
+        return $ip;
+    }
+
+    public function manualRotate(string $id,array $n,string $expected): void
+    {
+        ensureFleet(App::publicIPv4($expected) && $n['mode']==='live' && $n['user']==='root'
+            && !$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
+            'تعویض دستی به IP تأییدشده و نبود عملیات ناتمام نیاز دارد.');
+        $st=$this->db->get('state:'.$id);
+        $this->rotate($id,$n,$st,$expected);
+    }
+
+    private function rotate(string $id,array $n,array &$st,?string $manualIp=null): void {
         $api=$this->api; $db=$this->db;
         $inv=$this->refreshPool(); $server=$api->server($n,$inv);
         $record=$api->record($n); $old=$record['content'];
-        ensureFleet($old===$st['ip'],'IP مانیتورینگ با رکورد فعلی یکسان نیست.');
-        $assigned=array_filter($inv['floats'],fn($f)=>$f['server']===$server['id'] && $f['ip']===$old);
-        ensureFleet(count($assigned)===1 || $old===$server['ip'],'IP فعلی روی همین سرور هتزنر تأیید نشد.');
+        ensureFleet($old===($manualIp??($st['ip']??null)),'IP مورد انتظار با رکورد فعلی یکسان نیست.');
+        $assigned=array_values(array_filter($inv['floats'],fn($f)=>$f['server']===$server['id'] && $f['ip']===$old && !$f['blocked']));
+        ensureFleet(count($assigned)===1 || ($manualIp===null && $old===$server['ip']),'IP فعلی روی همین سرور هتزنر تأیید نشد.');
+        if ($manualIp!==null) {
+            $review=$db->get('reviews')[$assigned[0]['id']]??[];
+            ensureFleet(!in_array($review['stage']??'',['checking','pending','hold'],true),'این شناور در عملیات دیگری است.');
+        }
         $used=$db->get('used');
-        $pool=self::pool($inv,$api->cfg['prefix'],$used);
+        $pool=self::pool($inv,$api->cfg['prefix'],$used,FleetFloatScan::quality($db,$inv));
         $candidate=null;
         foreach($pool as $f) { if ($f['zone']===$server['zone']) { $candidate=$f; break; } }
         ensureFleet($candidate!==null,'مخزن IP سازگار با منطقهٔ سرور خالی است.');
@@ -110,9 +149,11 @@ final class FleetEngine {
         $fresh=$api->hc("floating_ips/$fid")['floating_ip']??[];
         ensureFleet(array_key_exists('server',$fresh) && $fresh['server']===null && ($fresh['blocked']??true)===false
             && $fresh['ip']===$new && $fresh['name']===$candidate['name'],'وضعیت IP انتخابی تغییر کرد.');
-        ensureFleet(self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time())),
+        if ($manualIp!==null) { $api->checkUnused($new); }
+        ensureFleet($manualIp!==null || self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time())),
             'تست‌ها پیش از تخصیص منقضی شدند.');
-        $job=['old'=>$old,'previousFid'=>array_values($assigned)[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
+        $job=['old'=>$old,'previousFid'=>$assigned[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
+        if ($manualIp!==null) { $job['manual']=true; $job['oldName']=$assigned[0]['name']; }
         $used[$new]=$used[$old]=$id;
         $db->db->beginTransaction();
         try {
@@ -142,8 +183,8 @@ final class FleetEngine {
         $a=$api->record($n);
         ensureFleet($a['id']===$job['record'] && in_array($a['content'],[$job['old'],$job['new']],true),'DNS خارج از ربات تغییر کرده است.');
         if ($a['content']===$job['old']) {
-            ensureFleet(time()-$job['at']<=900 && ($st['ip']??'')===$job['old']
-                && (self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time()))),
+            ensureFleet(time()-$job['at']<=900 && (!empty($job['manual']) || (($st['ip']??'')===$job['old']
+                && (self::filterConfirmed($st,$n,time()) || ($n['edge'] && self::targetedAfterReload($st,time()))))),
                 'شواهد قبلی منقضی شده‌اند. رکورد تغییر نکرد.');
             $job['stage']='dns'; $db->set('job:'.$id,$job);
             $db->event($n['name'],'dns-request',$n['dns'].' • '.$job['old'].' → '.$job['new'],false);
@@ -158,7 +199,13 @@ final class FleetEngine {
         try {
             $db->set('state:'.$id,$st); $db->set('job:'.$id,[]);
             $db->set('retired:'.$job['new'],['active'=>true,'id'=>'']);
-            $db->set('retired:'.$job['old'],['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>time(),'dns'=>$n['dns']]);
+            $retired=['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>time(),'dns'=>$n['dns']];
+            if (!empty($job['manual'])) {
+                $retired['cross']=true;
+                $ttl=(int)($a['ttl']??0);
+                (new FleetFloatScan($db,$api))->queueRetired($id,$n,$job,time()+($ttl>1?max(60,$ttl):300));
+            }
+            $db->set('retired:'.$job['old'],$retired);
             $db->event($n['name'],'rotate',$n['dns']."\n".$job['old'].' → '.$job['new'].' • DNS تأیید شد');
             $db->db->commit();
         } catch(Throwable $e) { $db->db->rollBack(); throw $e; }
@@ -285,6 +332,12 @@ final class FleetEngine {
                 if ($likely && ($st['alarm']??'')!==$st['ip']) {
                     $st['alarm']=$st['ip'];
                     $db->event($n['name'],'filter','الگوی احتمالی فیلترینگ • '.$st['ip'].' • '.$n['threshold'].' دور • '.['live'=>'واقعی','observe'=>'فقط گزارش','paused'=>'متوقف'][$n['mode']]);
+                }
+                if (!empty($job['manual']) && !$rebootPending && $now-$job['at']<=900 && $now>=($job['nextVerify']??0)) {
+                    $job['nextVerify']=$now+30;
+                    $db->set('job:'.$id,$job);
+                    $this->complete($id,$n,$st,$job);
+                    $job=[];
                 }
                 if ($job) { throw new FleetError('عملیات ناتمام • '.$job['stage'].' • نیاز به بررسی در پنل'); }
                 if ($likely && !$rebootPending && $n['mode']==='live' && $now>=($st['grace']??0) && $now>=($st['retry']??0)) {

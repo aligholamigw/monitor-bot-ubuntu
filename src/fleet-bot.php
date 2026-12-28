@@ -75,7 +75,7 @@ trait FleetBot {
             }
         } elseif ($page==='stock') {
             $inv=$db->get('inventory');
-            $list=FleetEngine::pool($inv,$c['prefix'],$db->get('used'));
+            $list=FleetEngine::pool($inv,$c['prefix'],$db->get('used'),FleetFloatScan::quality($db,$inv));
             $text='📦 مخزن شناور • '.count($list).' آزاد'.(!isset($inv['at'])||time()-$inv['at']>600?' • نیاز به تازه‌سازی':'');
             foreach(array_slice($list,0,25) as $f) { $text.="\n".$f['name'].' • '.$f['ip']; }
         } else {
