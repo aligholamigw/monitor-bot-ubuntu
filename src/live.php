@@ -326,14 +326,18 @@ trait LiveOperations
             $reason = 'قالب کانفیگ هنگام تست تغییر کرد';
         }
         if ($purpose==='floating') {
-            $this->state['live'][$slot]=null;
-            $this->save();
             if (isset($this->config['fleet_key'])) {
                 $answer=FleetReview::verdict($verdict,$job);
+                $detail=$answer!=='retry'?null:($verdict===LiveVerdict::Inconclusive?$reason:
+                    'نتیجهٔ پنج شبکه با معیار تأیید سلامت یا فیلتری منطبق نبود.');
+                $route=empty($active['backup'])?'primary':'backup';
                 $db=new FleetStore($this->config);
-                $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now]);
-                Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag']]);
+                $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,'detail'=>$detail,'route'=>$route]);
+                Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
+                    'route'=>$route,'detail'=>$detail]);
             }
+            $this->state['live'][$slot]=null;
+            $this->save();
             return;
         }
         $passed = in_array($verdict, [LiveVerdict::Green, LiveVerdict::GreenWithDownloadError], true);
@@ -552,11 +556,14 @@ trait LiveOperations
             $this->save(); return;
         }
         $regularBusy=!empty($this->state['live']['active']);
-        $floatingBusy=!empty($this->state['live']['floating_active']);
         if ($regularBusy) { $this->pollLive($now,'active'); }
-        if ($floatingBusy) { $this->pollLive($now,'floating_active'); }
+        if (isset($this->config['fleet_key'])) {
+            foreach (FleetFloatScan::LIVE_SLOTS as $slot) {
+                if (!empty($this->state['live'][$slot])) { $this->pollLive($now,$slot); }
+            }
+        }
         if (!$regularBusy) { $this->scheduleRegular($now); }
-        if (!$floatingBusy && isset($this->config['fleet_key'])) { $this->scheduleFloating($now); }
+        if (isset($this->config['fleet_key'])) { $this->scheduleFloating($now); }
     }
 
     private function pollLive(int $now,string $slot): void
@@ -564,7 +571,7 @@ trait LiveOperations
         $a = $this->state['live'][$slot];
         if ($a) {
             $routeUrl=$this->config[!empty($a['backup'])?'backup_monitor_url':'monitor_url']??'';
-            if (($slot==='floating_active' || !empty($a['backup'])) && ($a['route_id']??'')!==hash('sha256',$routeUrl)) {
+            if (($slot!=='active' || !empty($a['backup'])) && ($a['route_id']??'')!==hash('sha256',$routeUrl)) {
                 $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نشانی API تست تغییر کرده است.',[],$slot);
                 return;
             }
@@ -657,8 +664,13 @@ trait LiveOperations
         $hasBackup = !empty($this->config['backup_monitor_url']);
         if (!$hasBackup && $now < $this->state['live']['blocked_until']
             && !(($this->state['live']['scan_quota_wait'] ?? false) && $intent['purpose'] === 'preflight')) { return; }
-        $float=$this->state['live']['floating_active']??null;
-        $excluded=$float?[(bool)$float['backup']]:[];
+        $excluded=[];
+        if (isset($this->config['fleet_key'])) {
+            foreach (FleetFloatScan::LIVE_SLOTS as $slot) {
+                $float=$this->state['live'][$slot]??null;
+                if ($float) { $excluded[]=(bool)$float['backup']; }
+            }
+        }
         $selection=$this->liveRoute($intent,$now,$excluded,(bool)$excluded);
         if (!$selection && $excluded && $intent['purpose']==='preflight') {
             $selection=$this->liveRoute($intent,$now);
@@ -670,25 +682,53 @@ trait LiveOperations
     {
         $db=new FleetStore($this->config);
         $run=$db->get('float-scan');
-        if (!in_array($run['stage']??'',['ready','live'],true)) { return; }
-        $offlineProbe=$run['stage']==='ready';
-        $capacity=$offlineProbe?$db->get('float-scan-capacity'):[];
-        if ($offlineProbe && (!isset($run['batch']) || !empty($run['retest']) ||
-            (($capacity['batch']??null)===$run['batch'] && $now-($capacity['at']??0)<15))) { return; }
-        $regular=$this->state['live']['active']??null;
-        $excluded=$regular?[(bool)$regular['backup']]:[];
-        if (!$offlineProbe && ($regular['purpose']??null)==='floating' && ($regular['ticket']??null)===($run['ticket']??null)) { return; }
-        if ($offlineProbe) {
-            $selection=$this->liveRoute(['purpose'=>'floating','ip'=>null],$now,$excluded,true);
-            $db->set('float-scan-capacity',['at'=>$now,'batch'=>$run['batch'],'allowed'=>$selection!==null]);
-            $this->save();
-            return;
+        $stage=$run['stage']??'';
+        if (!in_array($stage,['ready','live','scanning'],true)) { return; }
+        $slots=FleetFloatScan::LIVE_SLOTS;
+        $excluded=[];
+        $tickets=[];
+        foreach (['active',...$slots] as $slot) {
+            $job=$this->state['live'][$slot]??null;
+            if (!$job) { continue; }
+            $excluded[]=(bool)$job['backup'];
+            if (($job['purpose']??null)==='floating') { $tickets[]=$job['ticket']; }
         }
-        $review=FleetFloatScan::intent($db,$now);
-        if (!$review) { return; }
-        [$intent,$source]=$review;
-        $selection=$this->liveRoute($intent,$now,$excluded,true);
-        if ($selection) { $this->submitLive($intent,$selection,$source,$now,'floating_active'); }
+        if ($stage==='live' || $stage==='scanning') {
+            foreach ($slots as $slot) {
+                if (!empty($this->state['live'][$slot])) { continue; }
+                $review=FleetFloatScan::intent($db,$now,$tickets);
+                if (!$review) { break; }
+                [$intent,$source]=$review;
+                $selection=$this->liveRoute($intent,$now,$excluded,true);
+                if (!$selection) { break; }
+                $this->submitLive($intent,$selection,$source,$now,$slot);
+                $excluded[]=$selection[0];
+                $tickets[]=$intent['ticket'];
+            }
+        }
+        $room=$stage==='ready' && isset($run['batch'])?1:FleetFloatScan::provisionRoom($run,$now);
+        if ($room===0) { return; }
+        $capacity=$db->get('float-scan-capacity');
+        if (($capacity['batch']??null)===$run['batch'] && ($capacity['busy']??null)===$excluded
+            && $now-($capacity['at']??0)<15) { return; }
+        $busy=$excluded;
+        $awaiting=0;
+        foreach ($run['lanes']??[] as $lane) {
+            if ($lane['stage']==='detaching') { continue; }
+            if ($lane['stage']==='live' && (in_array($lane['ticket'],$tickets,true)
+                || ($db->get('result:'.$lane['fid'])['ticket']??null)===$lane['ticket'])) { continue; }
+            $awaiting++;
+        }
+        $proven=0;
+        $intent=['purpose'=>'floating','ip'=>null];
+        while ($proven<$room+$awaiting && ($selection=$this->liveRoute($intent,$now,$excluded,true))) {
+            $excluded[]=$selection[0];
+            $proven++;
+        }
+        $available=max(0,$proven-$awaiting);
+        $db->set('float-scan-capacity',['at'=>$now,'batch'=>$run['batch'],'allowed'=>$available>0,'slots'=>$available,
+            'width'=>empty($this->config['backup_monitor_url'])?1:count($slots),'busy'=>$busy]);
+        $this->save();
     }
 
     private function submitLive(array $intent,array $selection,?string $privateTemplate,int $now,string $slot): void

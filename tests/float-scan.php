@@ -77,10 +77,11 @@ final class FloatScanProvider extends FleetApi
     }
 }
 
-foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity','no-live-capacity','first-hour','parallel-cdn','live-fallback'] as $case) {
+foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
+    'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
-        if (in_array($case,['parallel-cdn','live-fallback'],true)) {
+        if (in_array($case,['parallel-cdn','live-fallback','two-monitors'],true)) {
             $app->config['backup_monitor_url']='https://backup.example.org/api/u/test/status';
         }
         $app->config['data_dir']=$dir;
@@ -106,7 +107,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         $advance=function(int $t) use ($fresh,$scanner,$app,$live): void {
             $fresh($t);
-            if (($scanner->view()['run']['stage']??null)==='ready') { step($app,$live,$t); }
+            if (in_array($scanner->view()['run']['stage']??null,['ready','scanning'],true)) { step($app,$live,$t); }
             $scanner->advance($t);
         };
         try {
@@ -121,8 +122,13 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 catch (FleetError) { check(!$provider->steps,'budget above free slots caused mutation'); return; }
                 throw new RuntimeException('account capacity was ignored');
             }
-            $goal=$case==='unknown'?2:1;
-            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,in_array($case,['target-with-red','first-hour','live-fallback'],true)?3:$goal);
+            $goal=$case==='two-monitors'?2:1;
+            $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors'],true)?3:$goal;
+            if (in_array($case,['known-deleted','known-not-deleted'],true)) {
+                $db->recordFilteredFloat('prior','1.1.1.2',51,'test','review',$now-7200);
+                if ($case==='known-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
+            }
+            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,$budget);
             if ($case==='no-live-capacity') { $live->liveOverrides['used_last_hour']=50; }
             if ($case==='live-fallback') {
                 $live->liveOverrides['used_last_hour']=50;
@@ -130,7 +136,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             }
             $advance($now);
             if ($case==='no-live-capacity') {
-                check($provider->steps===[] && $scanner->view()['run']['stage']==='ready','paid provisioning ignored Live reserve');
+                check($provider->steps===[] && $scanner->view()['run']['stage']==='scanning','paid provisioning ignored Live reserve');
                 return;
             }
             $advance($now+16);
@@ -144,6 +150,47 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             }
             $advance($now+32);
             $advance($now+48);
+            if ($case==='two-monitors') {
+                check($provider->steps===['create','create','assign','assign','attach','attach'],'two candidates were not provisioned together');
+                $fresh($now+55);
+                step($app,$live,$now+55);
+                $active=$scanner->view(0,$app->state['live'])['current'];
+                check($live->createRoutes===[false,true] && array_column($active,'testRoute')===['primary','backup']
+                    && array_column($active,'ip')===['1.1.1.2','1.1.1.3'],'parallel job routing or UI binding is incorrect');
+                $live->jobs['job-1']['status']='running';
+                $live->jobs['job-2']['status']='running';
+                $domain=$app->config['domains'][0];
+                $app->state['targets'][$domain]['pending']=['new'=>'9.9.9.9','attempts'=>0,'eligible_until'=>$now+180];
+                step($app,$live,$now+66);
+                check($live->createRoutes===[false,true,false] && ($app->state['live']['active']['purpose']??null)==='preflight',
+                    'parallel scanning exhausted the CDN reserve');
+                $live->jobs['job-2']['status']='done';
+                $advance($now+78);
+                $advance($now+86);
+                $run=$scanner->view()['run'];
+                check($run['green']===1 && $run['stage']==='scanning' && $run['built']===2,'out-of-order completion created another paid IP');
+                $live->jobs['job-1']['status']='done';
+                foreach ([98,106,114,122,130,138,146,154] as $delay) { $advance($now+$delay); }
+                $run=$scanner->view()['run'];
+                check($run['stage']==='done' && $run['published']===2 && $run['built']===2
+                    && array_slice($live->pollRoutes,0,2)===[false,true],'two valid candidates were not independently published');
+                return;
+            }
+            if ($case==='known-deleted') {
+                $first=$scanner->view()['results'][0];
+                check($first['answer']==='red' && $first['priorTestedAt']===$now-7200 && !isset($first['testedAt'])
+                    && $live->createRoutes===[] && !in_array('assign',$provider->steps,true)
+                    && $provider->floating[55]['server']===null,'archived and deleted IP was sent to a new test');
+                $advance($now+56);
+                $advance($now+64);
+                $fresh($now+72); step($app,$live,$now+72);
+                check(str_contains($live->jobs['job-1']['_source'],'@1.1.1.3:2053'),'next IP did not reach Live');
+                foreach ([84,92,100,108,116,124,132,140] as $delay) { $advance($now+$delay); }
+                $run=$scanner->view()['run'];
+                check($run['stage']==='done' && $run['skipped']===1 && $run['published']===1 && $run['deleted']===1,
+                    'history match was not kept until final cleanup');
+                return;
+            }
             check($provider->steps===['create','assign','attach'],'incorrect provisioning sequence');
             $temporary=$provider->inventory();
             $temporary['floats'][0]['server']=null;
@@ -184,6 +231,19 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             }
             $answer=match($case) {'red','target-with-red','first-hour','live-fallback'=>'red','unknown'=>'unknown',default=>'green'};
             $scanLive($now+55,$answer,1);
+            if ($case==='unknown') {
+                $view=$scanner->view();
+                check($view['run']['stage']==='scanning' && $view['run']['unknown']===1 && $view['results'][0]['answer']==='retry'
+                    && !empty($view['results'][0]['detail']) && $provider->floating[55]['server']===null,
+                    'inconclusive test was not archived without ending the scan');
+                foreach ([85,93,101,109] as $delay) { $advance($now+$delay); }
+                $scanLive($now+125,'green',2,'1.1.1.3');
+                $drain($now+125);
+                $run=$scanner->view()['run'];
+                check($run['stage']==='done' && $run['published']===1 && $run['built']===2 && $run['deleted']===0,
+                    'scan did not recover after inconclusive result');
+                return;
+            }
             if ($case==='first-hour') {
                 $advance($now+3361);
                 $drain($now+3361);

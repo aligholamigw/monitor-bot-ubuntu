@@ -318,8 +318,8 @@ final class FleetPanel {
                 if (array_diff_assoc(array_intersect_key($effective,array_flip(['monitor_url','backup_monitor_url',
                     'cloudflare_zone_id','cloudflare_token','live_template'])),$base)) {
                     $store=new Store($base['data_dir']); $store->acquire(); $state=$store->read($base);
-                    ensureFleet(empty($state['live']['active']) && empty($state['live']['floating_active'])
-                        && !array_filter(array_column($state['targets'],'pending')),
+                    $activeSlots=array_intersect_key($state['live'],array_flip(['active',...FleetFloatScan::LIVE_SLOTS]));
+                    ensureFleet(!array_filter($activeSlots) && !array_filter(array_column($state['targets'],'pending')),
                         'پیش از تغییر اتصال CDN، منتظر پایان عملیات جاری بمانید.');
                 }
                 foreach($d['zones']??[] as $z) {
