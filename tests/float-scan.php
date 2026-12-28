@@ -77,9 +77,12 @@ final class FloatScanProvider extends FleetApi
     }
 }
 
-foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity'] as $case) {
+foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity','no-live-capacity','first-hour','parallel-cdn','live-fallback'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
+        if (in_array($case,['parallel-cdn','live-fallback'],true)) {
+            $app->config['backup_monitor_url']='https://backup.example.org/api/u/test/status';
+        }
         $app->config['data_dir']=$dir;
         $app->config['fleet_key']=$dir.'/fleet.key';
         file_put_contents($app->config['fleet_key'],random_bytes(32));
@@ -101,7 +104,11 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             $db->set('feed:p1',['data'=>['now'=>$t,'sources'=>[['id'=>1,'enabled'=>true]],
                 'configs'=>[['address'=>'relay.example.org','port'=>2053,'name'=>'Region','source_id'=>1,'enabled'=>true,'entry_ip'=>'1.1.1.1']]]]);
         };
-        $advance=function(int $t) use ($fresh,$scanner): void { $fresh($t); $scanner->advance($t); };
+        $advance=function(int $t) use ($fresh,$scanner,$app,$live): void {
+            $fresh($t);
+            if (($scanner->view()['run']['stage']??null)==='ready') { step($app,$live,$t); }
+            $scanner->advance($t);
+        };
         try {
             $fresh($now);
             if ($case==='wrong-location') {
@@ -115,8 +122,17 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 throw new RuntimeException('account capacity was ignored');
             }
             $goal=$case==='unknown'?2:1;
-            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,$case==='target-with-red'?3:$goal);
+            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,in_array($case,['target-with-red','first-hour','live-fallback'],true)?3:$goal);
+            if ($case==='no-live-capacity') { $live->liveOverrides['used_last_hour']=50; }
+            if ($case==='live-fallback') {
+                $live->liveOverrides['used_last_hour']=50;
+                $live->backupOverrides['used_last_hour']=29;
+            }
             $advance($now);
+            if ($case==='no-live-capacity') {
+                check($provider->steps===[] && $scanner->view()['run']['stage']==='ready','paid provisioning ignored Live reserve');
+                return;
+            }
             $advance($now+16);
             if ($case==='create-unconfirmed') {
                 $advance($now+320);
@@ -153,15 +169,46 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             $drain=function(int $t) use ($advance): void {
                 for ($i=30;$i<=80;$i+=8) { $advance($t+$i); }
             };
-            $answer=match($case) {'red','target-with-red'=>'red','unknown'=>'unknown',default=>'green'};
+            if ($case==='parallel-cdn') {
+                $fresh($now+55);
+                step($app,$live,$now+55);
+                $live->jobs['job-1']['status']='running';
+                $domain=$app->config['domains'][0];
+                $app->state['targets'][$domain]['pending']=['new'=>'9.9.9.9','attempts'=>0,'eligible_until'=>$now+180];
+                step($app,$live,$now+56);
+                check($live->createRoutes===[false,true]
+                    && ($app->state['live']['active']['purpose']??null)==='preflight'
+                    && ($app->state['live']['floating_active']['purpose']??null)==='floating',
+                    'CDN preflight was blocked by the floating test or was sent to its busy route');
+                return;
+            }
+            $answer=match($case) {'red','target-with-red','first-hour','live-fallback'=>'red','unknown'=>'unknown',default=>'green'};
             $scanLive($now+55,$answer,1);
-            if ($case==='target-with-red') {
+            if ($case==='first-hour') {
+                $advance($now+3361);
+                $drain($now+3361);
+                $run=$scanner->view()['run'];
+                check($run['stage']==='done' && $run['endReason']==='time' && $run['deleted']===1 &&
+                    !isset($provider->floating[55]) && count(array_keys($provider->steps,'create',true))===1,
+                    'first-hour deadline failed to stop buying and delete confirmed red');
+                return;
+            }
+            if (in_array($case,['target-with-red','live-fallback'],true)) {
                 check(count($provider->floating)===1 && !in_array('delete',$provider->steps,true)
                     && !in_array('rename',$provider->steps,true),'IP was deleted or published before the healthy goal');
-                foreach ([85,93,101,109] as $delay) { $advance($now+$delay); }
-                $scanLive($now+125,'green',2,'1.1.1.3');
-                check(!in_array('delete',$provider->steps,true) && !in_array('rename',$provider->steps,true),'batch finalized early');
-                $drain($now+125);
+                if ($case==='live-fallback') {
+                    check($live->createRoutes===[true],'backup capacity was not used');
+                    $live->liveOverrides['used_last_hour']=9;
+                    foreach ([125,133,141,149] as $delay) { $advance($now+$delay); }
+                    $scanLive($now+165,'green',2,'1.1.1.3');
+                    check($live->createRoutes===[true,false],'primary was not preferred after recovery');
+                    $drain($now+165);
+                } else {
+                    foreach ([85,93,101,109] as $delay) { $advance($now+$delay); }
+                    $scanLive($now+125,'green',2,'1.1.1.3');
+                    check(!in_array('delete',$provider->steps,true) && !in_array('rename',$provider->steps,true),'batch finalized early');
+                    $drain($now+125);
+                }
                 $run=$scanner->view()['run'];
                 $archive=$db->sql("SELECT deleted_at FROM float_filter_history WHERE ip='1.1.1.2'")->fetchColumn();
                 check($run['stage']==='done' && $run['green']===1 && $run['published']===1 && $run['deleted']===1

@@ -408,7 +408,8 @@ trait BotUi
     private function poolIPProtected(string $ip): bool
     {
         $entry = $this->state['pool'][$ip] ?? [];
-        if (in_array($entry['status'] ?? '', ['reserved', 'testing'], true) || ($this->state['live']['active']['ip'] ?? '') === $ip) { return true; }
+        if (in_array($entry['status'] ?? '', ['reserved', 'testing'], true) || ($this->state['live']['active']['ip'] ?? '') === $ip
+            || ($this->state['live']['floating_active']['ip'] ?? '') === $ip) { return true; }
         foreach ($this->state['targets'] as $target) {
             if (in_array($ip, [$target['current_ip'] ?? null, $target['pending']['old'] ?? null, $target['pending']['new'] ?? null], true)) { return true; }
         }

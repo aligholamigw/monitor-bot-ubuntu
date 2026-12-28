@@ -150,7 +150,7 @@ final class FleetPanel {
             $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
         $reviewHistory=$db->get('float-review-history');
-        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))->view((int)($input['scanOffset']??0)):null;
+        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))->view((int)($input['scanOffset']??0),$state['live']??[]):null;
         $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
         $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
             FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
@@ -318,7 +318,8 @@ final class FleetPanel {
                 if (array_diff_assoc(array_intersect_key($effective,array_flip(['monitor_url','backup_monitor_url',
                     'cloudflare_zone_id','cloudflare_token','live_template'])),$base)) {
                     $store=new Store($base['data_dir']); $store->acquire(); $state=$store->read($base);
-                    ensureFleet(empty($state['live']['active']) && !array_filter(array_column($state['targets'],'pending')),
+                    ensureFleet(empty($state['live']['active']) && empty($state['live']['floating_active'])
+                        && !array_filter(array_column($state['targets'],'pending')),
                         'پیش از تغییر اتصال CDN، منتظر پایان عملیات جاری بمانید.');
                 }
                 foreach($d['zones']??[] as $z) {

@@ -317,16 +317,16 @@ trait LiveOperations
         }
     }
 
-    private function liveFinished(LiveVerdict $verdict, int $now, string $reason, array $job=[]): void
+    private function liveFinished(LiveVerdict $verdict, int $now, string $reason, array $job=[], string $slot='active'): void
     {
-        $active = $this->state['live']['active']; if (!$active) { return; }
+        $active = $this->state['live'][$slot]; if (!$active) { return; }
         $ip = $active['ip']; $purpose = $active['purpose']; $domain = $active['domain'] ?? null;
         if (($active['template_hash'] ?? '') !== $this->templateHash()) {
             $verdict = LiveVerdict::Inconclusive;
             $reason = 'قالب کانفیگ هنگام تست تغییر کرد';
         }
         if ($purpose==='floating') {
-            $this->state['live']['active']=null;
+            $this->state['live'][$slot]=null;
             $this->save();
             if (isset($this->config['fleet_key'])) {
                 $answer=FleetReview::verdict($verdict,$job);
@@ -437,18 +437,23 @@ trait LiveOperations
         $route['observed_at'] = $now;
         $route['history'] = array_values(array_filter($route['history'], fn($ts) => $ts > $now - 3600));
     }
-    private function liveRoute(array $intent, int $now): ?array
+    private function liveRoute(array $intent, int $now, array $excluded=[], bool $quiet=false): ?array
     {
         $live = &$this->state['live'];
         $preflight = $intent['purpose'] === 'preflight';
+        $requireFive=$intent['purpose']==='floating';
         $hasBackup = !empty($this->config['backup_monitor_url']);
         $primaryFull = false;
         $primaryReserved = false;
         $reason = 'سهمیهٔ تست پر است.';
         $retry = 30;
+        $cooling=false;
         foreach ($hasBackup ? [false, true] : [false] as $backup) {
+            if (in_array($backup,$excluded,true)) { continue; }
             $route = &$live;
             if ($backup) { $route = &$live['backup']; }
+            if (($route['submit_at']??0)>$now) { $cooling=true; continue; }
+            if ($requireFive && ($route['floating_wait_until']??0)>$now) { continue; }
             $blocked = ($route['blocked_until'] ?? 0) > $now;
             if ($blocked && (!$preflight || empty($route['scan_quota_wait']) || ($backup && !$primaryFull))) {
                 if (!$backup) { $primaryFull = !empty($route['full']) && ($route['observed_at'] ?? 0) + 60 >= $now; }
@@ -468,6 +473,11 @@ trait LiveOperations
                     $route['scan_quota_wait'] = false;
                     continue;
                 }
+                if ($requireFive && count($online)!==5) {
+                    $reason='برای تست شناور هر پنج نود باید آماده باشند.';
+                    $route['floating_wait_until']=$now+30;
+                    continue;
+                }
             } catch (Throwable $e) {
                 $limited = $e instanceof HttpFailure && $e->status === 429;
                 $retry = $limited ? max(60, $e->retryAfter) : 30;
@@ -484,11 +494,15 @@ trait LiveOperations
             $ceiling = $backup
                 ? intdiv($route['limit'] * ($preflight && $primaryFull ? 60 : 50), 100)
                 : $route['limit'] - ($preflight ? 0 : $this->config['live_scan_reserve']);
+            if ($requireFive) {
+                $ceiling=min($ceiling,max(0,$route['limit']-max(1,$this->config['live_scan_reserve'])));
+                $route['scan_ceiling']=$ceiling;
+            }
             if ($used < $ceiling) {
                 $route['blocked_until'] = 0;
                 $route['full'] = false;
                 $route['scan_quota_wait'] = false;
-                $this->recordConnection('live', 'نودهای آماده روی API ' . ($backup ? 'پشتیبان' : 'اصلی') . ': ' . count($online), true);
+                if (!$quiet) { $this->recordConnection('live', 'نودهای آماده روی API ' . ($backup ? 'پشتیبان' : 'اصلی') . ': ' . count($online), true); }
                 return [$backup, $meta, $online];
             }
             $reason = 'سهمیهٔ مجاز تست پر است.';
@@ -500,6 +514,7 @@ trait LiveOperations
             $route['scan_quota_wait'] = $reserved;
             $route['blocked_until'] = $now + $retry;
         }
+        if ($quiet || ($preflight && $cooling)) { $this->save(); return null; }
         $live['waiting'] = $reason;
         Diagnostics::write($this->config,'cdn.live_wait',$intent+['reason'=>$reason,'retry_after'=>$retry]);
         $this->recordConnection('live', $reason, false);
@@ -512,9 +527,9 @@ trait LiveOperations
         return null;
     }
 
-    private function recoverSubmission(array $meta, int $now): void
+    private function recoverSubmission(array $meta, int $now, string $slot): void
     {
-        $a =& $this->state['live']['active'];
+        $a =& $this->state['live'][$slot];
         foreach ($meta['recent'] ?? [] as $recent) {
             if (!empty($recent['id']) && ($recent['source_kind'] ?? '') === 'link'
                 && str_ends_with((string)($recent['source_label'] ?? ''), '#' . $a['tag'])) {
@@ -522,7 +537,7 @@ trait LiveOperations
             }
         }
         if ($now - $a['created_at'] > $this->config['live_job_timeout']) {
-            $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نتیجهٔ ارسال درخواست نامشخص ماند.');
+            $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نتیجهٔ ارسال درخواست نامشخص ماند.',[],$slot);
         }
     }
     public function liveStep(?int $clock = null): void
@@ -536,22 +551,33 @@ trait LiveOperations
             if (!empty($this->state['live']['active']) || !$this->state['scan']['paused'] || !$this->state['manual']['paused']) { $this->alert('live-template', '⛔ قالب خصوصی VLESS تنظیم نشده؛ اسکن و تست نهایی متوقف است.'); }
             $this->save(); return;
         }
-        $a = $this->state['live']['active'];
+        $regularBusy=!empty($this->state['live']['active']);
+        $floatingBusy=!empty($this->state['live']['floating_active']);
+        if ($regularBusy) { $this->pollLive($now,'active'); }
+        if ($floatingBusy) { $this->pollLive($now,'floating_active'); }
+        if (!$regularBusy) { $this->scheduleRegular($now); }
+        if (!$floatingBusy && isset($this->config['fleet_key'])) { $this->scheduleFloating($now); }
+    }
+
+    private function pollLive(int $now,string $slot): void
+    {
+        $a = $this->state['live'][$slot];
         if ($a) {
-            if (!empty($a['backup']) && ($a['route_id'] ?? '') !== hash('sha256', $this->config['backup_monitor_url'] ?? '')) {
-                $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نشانی API پشتیبان تغییر کرده است.');
+            $routeUrl=$this->config[!empty($a['backup'])?'backup_monitor_url':'monitor_url']??'';
+            if (($slot==='floating_active' || !empty($a['backup'])) && ($a['route_id']??'')!==hash('sha256',$routeUrl)) {
+                $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نشانی API تست تغییر کرده است.',[],$slot);
                 return;
             }
             if ($now - $a['created_at'] > $this->config['live_job_timeout']) {
-                $this->liveFinished(LiveVerdict::Inconclusive, $now, 'مهلت تست لایو تمام شد.');
+                $this->liveFinished(LiveVerdict::Inconclusive, $now, 'مهلت تست لایو تمام شد.',[],$slot);
                 return;
             }
             if ($now < ($a['poll_at'] ?? 0)) { return; }
-            $this->state['live']['active']['poll_at'] = $now + 10;
+            $this->state['live'][$slot]['poll_at'] = $now + 10;
             try {
                 if (empty($a['job_id'])) {
                     $backup = $a['backup'] ?? false;
-                    $meta = $this->api->liveMeta($backup); $this->observeMeta($meta, $now, $backup); $this->recoverSubmission($meta, $now);
+                    $meta = $this->api->liveMeta($backup); $this->observeMeta($meta, $now, $backup); $this->recoverSubmission($meta, $now, $slot);
                 } else {
                     $job = $this->api->liveJob($a['job_id'], $a['backup'] ?? false);
                     if (($job['status'] ?? '') === 'done') {
@@ -571,7 +597,7 @@ trait LiveOperations
                                 'workers'=>$a['workers']??[],'done'=>(int)($job['workers_done']??0),'checks'=>$checks]);
                         }
                         $reason = $verdict === LiveVerdict::Unsuitable ? 'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
-                        $this->liveFinished($verdict, $now, $reason,$job);
+                        $this->liveFinished($verdict, $now, $reason,$job,$slot);
                         return;
                     }
                 }
@@ -579,13 +605,17 @@ trait LiveOperations
                 Diagnostics::write($this->config,'cdn.live_poll_error',['ip'=>$a['ip'],'tag'=>$a['tag']??null]+Diagnostics::error($e));
                 if ($e instanceof HttpFailure && $e->status === 429) {
                     $delay = max(60, $e->retryAfter);
-                    $this->state['live']['active']['poll_at'] = $now + $delay;
+                    $this->state['live'][$slot]['poll_at'] = $now + $delay;
                     // Polling stays pinned to the original API and respects its Retry-After.
                 }
                 $this->alert('live-poll', '⚠️ دریافت نتیجه تست لایو با خطا مواجه شد؛ IP تأیید نشده و DNS از روی این تست تغییر نمی‌کند.');
             }
             $this->save(); return;
         }
+    }
+
+    private function scheduleRegular(int $now): void
+    {
         if ($now < $this->state['live']['next_submit_at']) { return; }
         $intent = null;
         if (!$this->state['paused'] && !$this->state['dry_run']) {
@@ -597,6 +627,8 @@ trait LiveOperations
                 }
             }
         }
+        if (!$intent && empty($this->config['backup_monitor_url']) && isset($this->config['fleet_key'])
+            && FleetFloatScan::intent(new FleetStore($this->config),$now)) { return; }
         if (!$intent && !$this->state['manual']['paused']) {
             foreach ($this->manualIPs() as $ip) {
                 if ($this->poolIPProtected($ip)) {
@@ -613,7 +645,7 @@ trait LiveOperations
         }
         if (!$intent && isset($this->config['fleet_key']) && ($this->state['live']['review_after']??0)<=$now) {
             $fleetStore=new FleetStore($this->config);
-            $review=FleetReview::intent($fleetStore,$now)??FleetFloatScan::intent($fleetStore,$now);
+            $review=FleetReview::intent($fleetStore,$now);
             if ($review) { [$intent,$privateTemplate]=$review; }
         }
         if (!$intent && !$this->state['scan']['paused']) {
@@ -625,25 +657,61 @@ trait LiveOperations
         $hasBackup = !empty($this->config['backup_monitor_url']);
         if (!$hasBackup && $now < $this->state['live']['blocked_until']
             && !(($this->state['live']['scan_quota_wait'] ?? false) && $intent['purpose'] === 'preflight')) { return; }
-        $selection = $this->liveRoute($intent, $now);
-        if ($selection === null) { return; }
+        $float=$this->state['live']['floating_active']??null;
+        $excluded=$float?[(bool)$float['backup']]:[];
+        $selection=$this->liveRoute($intent,$now,$excluded,(bool)$excluded);
+        if (!$selection && $excluded && $intent['purpose']==='preflight') {
+            $selection=$this->liveRoute($intent,$now);
+        }
+        if ($selection) { $this->submitLive($intent,$selection,$privateTemplate??null,$now,'active'); }
+    }
+
+    private function scheduleFloating(int $now): void
+    {
+        $db=new FleetStore($this->config);
+        $run=$db->get('float-scan');
+        if (!in_array($run['stage']??'',['ready','live'],true)) { return; }
+        $offlineProbe=$run['stage']==='ready';
+        $capacity=$offlineProbe?$db->get('float-scan-capacity'):[];
+        if ($offlineProbe && (!isset($run['batch']) || !empty($run['retest']) ||
+            (($capacity['batch']??null)===$run['batch'] && $now-($capacity['at']??0)<15))) { return; }
+        $regular=$this->state['live']['active']??null;
+        $excluded=$regular?[(bool)$regular['backup']]:[];
+        if (!$offlineProbe && ($regular['purpose']??null)==='floating' && ($regular['ticket']??null)===($run['ticket']??null)) { return; }
+        if ($offlineProbe) {
+            $selection=$this->liveRoute(['purpose'=>'floating','ip'=>null],$now,$excluded,true);
+            $db->set('float-scan-capacity',['at'=>$now,'batch'=>$run['batch'],'allowed'=>$selection!==null]);
+            $this->save();
+            return;
+        }
+        $review=FleetFloatScan::intent($db,$now);
+        if (!$review) { return; }
+        [$intent,$source]=$review;
+        $selection=$this->liveRoute($intent,$now,$excluded,true);
+        if ($selection) { $this->submitLive($intent,$selection,$source,$now,'floating_active'); }
+    }
+
+    private function submitLive(array $intent,array $selection,?string $privateTemplate,int $now,string $slot): void
+    {
         [$backup, $meta, $online] = $selection;
-        if ($intent['purpose']==='floating') {
+        $hasBackup=!empty($this->config['backup_monitor_url']);
+        if ($intent['purpose']==='floating' && $slot==='active') {
             $this->state['live']['review_after']=$now+60;
             if (count($online)!==5) { $this->save(); return; }
         }
         $route = &$this->state['live'];
         if ($backup) { $route = &$route['backup']; }
-        unset($this->state['live']['waiting']);
+        if ($slot==='active') { unset($this->state['live']['waiting']); }
         $tag = 'mb-' . bin2hex(random_bytes(10));
         try { $source = VlessTemplate::source($privateTemplate??$this->config['live_template'], $intent['ip'], $tag); }
         catch (Throwable $e) { $this->alert('bad-template', '⛔ قالب کانفیگ VLESS نامعتبر است؛ فایل خصوصی config.php را بررسی کنید.'); $this->save(); return; }
-        $active = $intent + ['backup' => $backup, 'route_id' => $backup ? hash('sha256', $this->config['backup_monitor_url']) : null, 'workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
+        $active = $intent + ['backup' => $backup, 'route_id' => hash('sha256',$this->config[$backup?'backup_monitor_url':'monitor_url']??''), 'workers' => $online, 'job_id' => null, 'tag' => $tag, 'port' => (int)parse_url($source, PHP_URL_PORT),
             'created_at' => $now, 'poll_at' => $now + 10, 'phase' => 'submitting', 'template_hash' => $this->templateHash()];
-        $this->state['live']['active'] = $active;
+        $this->state['live'][$slot] = $active;
         if (in_array($intent['purpose'],['manual','scan'],true)) { $this->state['pool'][$intent['ip']] = ['status' => 'testing', 'added_at' => $now]; }
         $route['history'][] = $now;
-        $this->state['live']['next_submit_at'] = $now + max(10, $this->config['live_interval_seconds'], (int)$meta['limits']['cooldown_s']);
+        $route['submit_at']=$now+max(10,$this->config['live_interval_seconds'],(int)$meta['limits']['cooldown_s']);
+        if ($slot==='active') { $this->state['live']['next_submit_at']=$route['submit_at']; }
         // Persist unique tag and spent quota BEFORE POST. Recover a lost response by recent jobs.
         $this->save();
         Diagnostics::write($this->config,'cdn.live_submit',$intent+['tag'=>$tag,'workers'=>$online,
@@ -651,8 +719,8 @@ trait LiveOperations
         try {
             $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1, 'checks' => $this->config['live_checks']], $backup);
             if (empty($created['job_id']) || !is_string($created['job_id'])) { throw new RuntimeException('Missing job ID.'); }
-            $this->state['live']['active']['job_id'] = $created['job_id'];
-            $this->state['live']['active']['phase'] = 'running';
+            $this->state['live'][$slot]['job_id'] = $created['job_id'];
+            $this->state['live'][$slot]['phase'] = 'running';
         } catch (Throwable $e) {
             Diagnostics::write($this->config,'cdn.live_submit_error',$intent+['tag'=>$tag]+Diagnostics::error($e));
             if ($e instanceof HttpFailure && $e->status >= 400 && $e->status < 500 && $e->status !== 408) {
@@ -662,7 +730,7 @@ trait LiveOperations
                     $this->state['pool'][$intent['ip']]['status'] = 'queued';
                     if ($e->status !== 429) { $this->state['manual']['paused'] = true; }
                 }
-                $this->state['live']['active'] = null;
+                $this->state['live'][$slot] = null;
                 $delay = max(60, $e->retryAfter);
                 if (!$hasBackup || $e->status !== 429) { $this->deferPreflight($intent, $now, $delay); }
                 $route['blocked_until'] = $now + $delay;

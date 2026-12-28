@@ -1175,6 +1175,28 @@ nav button {
 .scan-float-status progress,.scan-float-status .telemetry-warning,.scan-float-finish { grid-column:1/-1; width:100%; }
 .scan-float-status progress { accent-color:var(--teal); height:8px; }
 .scan-float-nav { margin-top:8px; color:var(--sub); }
+.scan-state { display:grid; gap:4px; justify-items:end; }
+.scan-clock { color:var(--sub); font-size:11px; }
+.scan-clock.soon { color:#a85b06; font-weight:700; }
+.scan-quota { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:6px; margin-block:8px; }
+.scan-quota > span { background:#f5f7fa; padding:6px 10px; border-radius:8px; font-size:11px; color:var(--sub); }
+.scan-quota b { color:var(--ink); margin-inline-start:4px; }
+.scan-quota small { display:block; }
+.scan-ip-list { display:grid; list-style:none; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:6px; margin:10px 0 0; padding:0; }
+.scan-ip { --scan-tint:#f4f7f8; --scan-color:#718893; display:grid; grid-template-columns:7px minmax(0,1fr) auto;
+  align-items:center; gap:4px 8px; padding:7px 9px; background:var(--scan-tint); border-radius:9px; font-size:12px; }
+.scan-ip.green { --scan-tint:#eaf8f3; --scan-color:#168470; }
+.scan-ip.red { --scan-tint:#fbf0f0; --scan-color:#bd4960; }
+.scan-ip.current { --scan-tint:#fff7e7; --scan-color:#a96914; }
+.scan-ip.testing { --scan-tint:#edf6fe; --scan-color:#2868ac; }
+.scan-ip small { display:block; font-size:11px; color:var(--sub); overflow-wrap:anywhere; }
+.scan-ip-result { display:grid; gap:2px; justify-items:end; }
+.scan-ip-result button { padding:2px 5px; min-height:29px; font-size:11px; }
+.scan-ip-time { grid-column:2/-1; }
+.scan-status-dot { width:7px; height:7px; border-radius:50%; background:var(--scan-color); }
+.scan-ip.testing .scan-status-dot { animation:scan-pulse 1.1s ease-in-out infinite alternate; }
+@keyframes scan-pulse { to { opacity:.4; transform:scale(.8); } }
+@media(prefers-reduced-motion:reduce) { .scan-ip.testing .scan-status-dot { animation:none; } }
 #float-scan-target { display:grid; gap:8px; }
 #float-scan-form select { width:100%; }
 .telemetry-measures span,.telemetry-summary span { color:var(--accent,var(--sub)); font-size:11px; }
