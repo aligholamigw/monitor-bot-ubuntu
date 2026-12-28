@@ -7,6 +7,7 @@ final class FloatScanProvider extends FleetApi
     public array $floating=[];
     public bool $loseCreateResponse=false;
     public bool $lostBeforeCreate=false;
+    public bool $deferDelete=false;
     public int $existingCount=10;
     private int $nextId=55;
 
@@ -58,7 +59,7 @@ final class FloatScanProvider extends FleetApi
         if ($delete) {
             check($this->floating[$id]['server']===null,'deleted an assigned address');
             $this->steps[]='delete';
-            unset($this->floating[$id]);
+            if (!$this->deferDelete) { unset($this->floating[$id]); }
             return;
         }
         $this->steps[]='unassign';
@@ -79,7 +80,8 @@ final class FloatScanProvider extends FleetApi
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
-    'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result'] as $case) {
+    'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
+    'stop-continue','manual-finish','manual-finish-active','free-delete'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
         if (in_array($case,['parallel-cdn','live-fallback','two-monitors'],true)) {
@@ -113,6 +115,36 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if ($case==='free-delete') {
+                for ($i=0;$i<4;$i++) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                }
+                $provider->floating[55]['name']='Extra';
+                $provider->floating[56]['name']='Monitor-Ready';
+                $provider->floating[57]['server']=7;
+                $provider->floating[58]['protection']['delete']=true;
+                $view=$scanner->view(0,[],$provider->inventory());
+                check(in_array(55,$view['freeDeletable'],true) && !in_array(56,$view['freeDeletable'],true)
+                    && !in_array(57,$view['freeDeletable'],true),'delete action offered for a pool member or an assigned IP');
+                foreach ([55=>'1.1.1.99',56=>'1.1.1.3',57=>'1.1.1.4',58=>'1.1.1.5'] as $fid=>$ip) {
+                    try { $scanner->deleteFree($fid,$ip,$now); }
+                    catch (FleetError) { continue; }
+                    throw new RuntimeException('unsafe manual delete allowed');
+                }
+                $scanner->deleteFree(55,'1.1.1.2',$now);
+                check(!isset($provider->floating[55]) && count($provider->floating)===3 && count($db->get('inventory')['floats'])===3
+                    && !(int)$db->sql('SELECT COUNT(*) FROM float_filter_history')->fetchColumn(),
+                    'manual deletion did not refresh inventory or mislabeled the address as filtered');
+                $provider->floating[58]['protection']['delete']=false;
+                $provider->deferDelete=true;
+                check(!$scanner->deleteFree(58,'1.1.1.5',$now) && $scanner->view()['freeDeleting']===[58],
+                    'a delayed provider response was treated as confirmed');
+                unset($provider->floating[58]);
+                $scanner->advance($now+13);
+                check(!$scanner->view()['freeDeleting'] && count($db->get('inventory')['floats'])===2
+                    && count(array_keys($provider->steps,'delete',true))===2,'delayed deletion was not reconciled without a retry');
+                return;
+            }
             if ($case==='wrong-location') {
                 try { $scanner->start('x',array_key_first($entries),'ash',1,0,$now); }
                 catch (FleetError) { check(!$provider->steps,'incompatible zone caused provider mutation'); return; }
@@ -123,9 +155,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 catch (FleetError) { check(!$provider->steps,'budget above free slots caused mutation'); return; }
                 throw new RuntimeException('account capacity was ignored');
             }
-            $goal=$case==='two-monitors'?2:1;
+            $goal=in_array($case,['two-monitors','manual-finish'],true)?2:1;
             $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors',
-                'mixed-approve','mixed-retest'],true)?3:$goal;
+                'mixed-approve','mixed-retest','stop-continue','manual-finish','manual-finish-active'],true)?3:$goal;
             if (in_array($case,['known-deleted','known-not-deleted'],true)) {
                 $db->recordFilteredFloat('prior','1.1.1.2',51,'test','review',$now-7200);
                 if ($case==='known-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
@@ -218,6 +250,57 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             $drain=function(int $t) use ($advance): void {
                 for ($i=30;$i<=80;$i+=8) { $advance($t+$i); }
             };
+            if (in_array($case,['stop-continue','manual-finish','manual-finish-active'],true)) {
+                $batch=$scanner->view()['run']['batch'];
+                if ($case==='manual-finish-active') {
+                    $scanner->finalize($batch,$now+52);
+                    $scanLive($now+55,'red',1);
+                    $drain($now+55);
+                    $run=$scanner->view()['run'];
+                    check($run['stage']==='done' && $run['endReason']==='finalized' && $run['built']===1 && $run['deleted']===1
+                        && (int)$db->sql('SELECT deleted_at FROM float_filter_history')->fetchColumn()>0,
+                        'active completion did not drain or archive the filtered IP');
+                    return;
+                }
+                if ($case==='stop-continue') {
+                    $scanner->stop($now+52);
+                    $scanLive($now+55,'red',1);
+                    $drain($now+55);
+                    $run=$scanner->view()['run'];
+                    check($run['stage']==='done' && $run['canContinue'] && $run['canFinish'] && isset($provider->floating[55]),
+                        'manual stop removed red addresses or lost continuation');
+                    try { $scanner->continueBatch('stale-batch',$now+3999); throw new RuntimeException('stale batch allowed'); }
+                    catch (FleetError) {}
+                    $scanner->continueBatch($batch,$now+4000);
+                    foreach ([4005,4013,4021,4029] as $delay) { $advance($now+$delay); }
+                    $scanLive($now+4040,'green',2,'1.1.1.3');
+                    $drain($now+4040);
+                    $run=$scanner->view()['run'];
+                    check($run['stage']==='done' && $run['batch']===$batch && $run['budget']===3 && $run['built']===2
+                        && $run['published']===1 && $run['deleted']===1 && $run['windowEnds']>$now+7000,
+                        'continuation lost the original target, budget, history or cleanup');
+                    return;
+                }
+                $scanLive($now+55,'unknown',1);
+                foreach ([85,93,101,109] as $delay) { $advance($now+$delay); }
+                $scanner->stop($now+111);
+                $scanLive($now+125,'green',2,'1.1.1.3');
+                $drain($now+125);
+                $run=$scanner->view()['run'];
+                check($run['endReason']==='stopped' && $run['published']===1 && $run['canFinish'] && isset($provider->floating[55]),
+                    'stopping did not preserve the unresolved allocation while publishing the healthy one');
+                $scanner->finalize($batch,$now+209);
+                $drain($now+209);
+                $view=$scanner->view();
+                $old=array_column($view['results'],null,'fid')[55];
+                check($view['run']['stage']==='done' && $view['run']['published']===1 && $view['run']['deleted']===1
+                    && !$view['run']['canContinue'] && !$view['run']['canFinish'] && !isset($provider->floating[55])
+                    && str_starts_with($provider->floating[56]['name'],'Monitor-')
+                    && $old['answer']==='retry' && !empty($old['deletedAt'])
+                    && !(int)$db->sql('SELECT COUNT(*) FROM float_filter_history')->fetchColumn(),
+                    'finalization did not preserve the pool or invented a filtered result for the unknown IP');
+                return;
+            }
             if ($case==='parallel-cdn') {
                 $fresh($now+55);
                 step($app,$live,$now+55);

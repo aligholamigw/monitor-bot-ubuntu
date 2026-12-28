@@ -20,7 +20,7 @@ final class FleetFloatScan
         return preg_match('/^mbscan-[a-f0-9]{24}$/D',$name)===1;
     }
 
-    public function view(int $offset=0,array $live=[]): array
+    public function view(int $offset=0,array $live=[],array $inventory=[]): array
     {
         $run=$this->db->get('float-scan');
         $total=(int)$this->db->sql('SELECT COUNT(*) FROM float_scan_results')->fetchColumn();
@@ -51,24 +51,31 @@ final class FleetFloatScan
             $routes[$name]['observed_used']=max($routes[$name]['observed_used']??0,
                 count(array_filter($state['history']??[],static fn($at)=>$at>time()-3600)));
         }
-        $visible=array_intersect_key($run,array_flip(['stage','nodeName','loc','remaining','total','done','next','error',
-            'retest','goal','green','red','review','unknown','skipped','budget','built','endReason','published','deleted','windowEnds']));
+        $visible=array_intersect_key($run,array_flip(['stage','nodeName','loc','remaining','total','done','next','error','batch',
+            'retest','goal','green','red','review','unknown','skipped','budget','built','endReason','published','deleted',
+            'windowEnds','stopRequested','finishRequested']));
         if ($visibleStage!==null) { $visible['stage']=$visibleStage; }
+        $visible['canContinue']=self::canContinue($run);
+        $visible['continueFreshWindow']=$visible['canContinue'] && self::nearEnd($run,time());
+        $visible['canFinish']=$this->canFinish($run);
         $requests=$this->db->get('float-scan-requests');
+        $deleting=$this->db->get('float-free-deletes');
         $busy=$run && $run['stage']!=='done'?array_column($candidates,'fid'):[];
-        $results=array_map(function (array $row) use ($requests,$busy): array {
+        $results=array_map(function (array $row) use ($requests,$busy,$deleting): array {
             $item=json_decode($row['payload'],true,16,JSON_THROW_ON_ERROR);
             if (isset($requests[$item['fid']])) {
                 $item['request']=$requests[$item['fid']]['kind'];
                 $item['requestError']=$requests[$item['fid']]['error']??null;
             }
             $item['busy']=in_array($item['fid'],$busy,true);
+            if (isset($deleting[$item['fid']])) { $item['request']='delete'; }
             $item['canApprove']=self::canApprove($item);
             $item['canRetest']=self::canRetest($item,time());
             return $item;
         },$results);
         return ['run'=>$visible,'current'=>$current,
-            'results'=>$results,
+            'results'=>$results,'freeDeletable'=>$this->freeDeletable($inventory,$run,$requests+$deleting),
+            'freeDeleting'=>array_keys($deleting),
             'offset'=>$offset,'total'=>$total,'routes'=>$routes,'queued'=>count($requests)];
     }
 
@@ -191,6 +198,7 @@ final class FleetFloatScan
         $requests=$this->db->get('float-scan-requests');
         ensureFleet($testedAt===null || ($item['testedAt']??null)===$testedAt,
             'نتیجهٔ تست تغییر کرده است. کارت IP را دوباره بررسی کنید.');
+        ensureFleet(!isset($this->db->get('float-free-deletes')[$fid]),'حذف این IP در انتظار تأیید است.');
         if (($requests[$fid]['kind']??null)===$kind) { return; }
         ensureFleet(!isset($requests[$fid]) && (($run['stage']??'')==='done'
             || (($run['fid']??null)!==$fid && !in_array($fid,array_column($run['lanes']??[],'fid'),true))),
@@ -217,7 +225,7 @@ final class FleetFloatScan
             $item=$this->result((int)$fid);
             $approve=$request['kind']==='approve';
             if (!$idle && (($run['stage']??null)!=='scanning' || !isset($item['batch']) || $item['batch']!==$run['batch']
-                || (!$approve && (self::nearEnd($run,$now) || !empty($run['stopRequested'])
+                || (!$approve && (self::nearEnd($run,$now) || !empty($run['stopRequested']) || !empty($run['finishRequested'])
                     || count($run['lanes'])>=$width)))) { continue; }
             if (($request['testedAt']??null)!==($item['testedAt']??null)
                 || ($approve?!self::canApprove($item):!self::canRetest($item,$now))) {
@@ -287,6 +295,181 @@ final class FleetFloatScan
         $this->save($run);
     }
 
+    private static function canContinue(array $run): bool
+    {
+        return ($run['stage']??null)==='done' && ($run['endReason']??null)==='stopped' && isset($run['batch'],$run['budget'])
+            && $run['built']<$run['budget'] && $run['green']<$run['goal'] && empty($run['finishRequested']);
+    }
+
+    private function canFinish(array $run): bool
+    {
+        return isset($run['batch'],$run['budget']) && empty($run['finishRequested'])
+            && (in_array($run['stage'],['ready','scanning'],true)
+                || ($run['stage']==='done' && $this->leftovers($run)!==[]));
+    }
+
+    private function selectedBatch(string $batch): array
+    {
+        $run=$this->db->get('float-scan');
+        ensureFleet($batch!=='' && ($run['batch']??null)===$batch,'دور اسکن عوض شده است. صفحه را تازه کنید.');
+        return $run;
+    }
+
+    public function continueBatch(string $batch,int $now): void
+    {
+        $run=$this->selectedBatch($batch);
+        ensureFleet(self::canContinue($run),'برای این دور امکان ادامهٔ ساخت وجود ندارد.');
+        $run['remaining']=$run['budget']-$run['built'];
+        $run['redIds']=array_column($this->leftovers($run,['red']),'fid');
+        $run['lanes']=[];
+        if (self::nearEnd($run,$now)) { unset($run['windowEnds']); }
+        unset($run['endReason'],$run['stopRequested'],$run['closeReason']);
+        $this->db->set('float-scan-capacity',[]);
+        $this->transition($run,'scanning',$now);
+    }
+
+    public function finalize(string $batch,int $now): void
+    {
+        $run=$this->selectedBatch($batch);
+        ensureFleet($this->canFinish($run),'این دور برای تکمیل آماده نیست.');
+        $run['finishRequested']=true;
+        $run['remaining']=0;
+        if ($run['stage']==='done') {
+            $this->finishBatch($run,$now,'finalized');
+        } else {
+            $run['next']=$now;
+            $this->save($run);
+        }
+    }
+
+    private function leftovers(array $run,array $answers=['red','retry','review']): array
+    {
+        $rows=$this->db->sql('SELECT payload FROM float_scan_results WHERE json_extract(payload,\'$.batch\')=? ORDER BY at,fid',
+            [$run['batch']])->fetchAll();
+        $items=[];
+        $deleting=$this->db->get('float-free-deletes');
+        foreach ($rows as $row) {
+            $item=json_decode($row['payload'],true,16,JSON_THROW_ON_ERROR);
+            if (empty($item['deletedAt']) && !isset($deleting[$item['fid']]) && ($item['sid']??null)===$run['identity'][0]
+                && self::isTemporary($item['name']??'') && in_array($item['answer']??null,$answers,true)) { $items[]=$item; }
+        }
+        return $items;
+    }
+
+    private function freeDeletable(array $inventory,array $run,array $requests): array
+    {
+        $used=$this->db->get('used');
+        $pool=array_column(FleetEngine::pool($inventory,$this->api->cfg['prefix'],$used),null,'id');
+        $reviews=$this->db->get('reviews');
+        $active=isset($run['stage']) && $run['stage']!=='done';
+        $activeFids=$active?array_column($run['lanes']??[$run],'fid'):[];
+        $activeNames=$active?array_column($run['lanes']??[$run],'name'):[];
+        $ids=[];
+        foreach ($inventory['floats']??[] as $float) {
+            $fid=$float['id'];
+            if ($float['server']!==null || $float['blocked'] || isset($pool[$fid]) || isset($used[$float['ip']]) || isset($requests[$fid])
+                || in_array($reviews[$fid]['stage']??'',['checking','pending','hold'],true)
+                || in_array($fid,$activeFids,true) || in_array($float['name'],$activeNames,true)) { continue; }
+            if ($active && isset($run['batch']) && self::isTemporary($float['name'])
+                && ($this->result($fid)['batch']??null)===$run['batch']) { continue; }
+            $ids[]=$fid;
+        }
+        return $ids;
+    }
+
+    public function deleteFree(int $fid,string $ip,int $now): bool
+    {
+        $run=$this->db->get('float-scan');
+        $pending=$this->db->get('float-free-deletes');
+        $inventory=$this->api->inventory();
+        $float=array_column($inventory['floats'],null,'id')[$fid]??[];
+        ensureFleet(App::publicIPv4($ip) && ($float['ip']??null)===$ip
+            && in_array($fid,$this->freeDeletable($inventory,$run,$this->db->get('float-scan-requests')+$pending),true),
+            'IP آزاد و خارج از مخزن تأیید نشد یا در عملیات جاری رزرو شده است.');
+        $this->assertFreeDeletion($fid,$ip,$float['name']);
+        $pending[$fid]=['ip'=>$ip,'next'=>$now+12,'deadline'=>$now+90];
+        $this->db->set('float-free-deletes',$pending);
+        try { $this->api->retireFloat($fid,true); }
+        catch (Throwable $failure) {
+            Diagnostics::write($this->db->base,'fleet.float_free_delete',Diagnostics::error($failure)+['ip'=>$ip]);
+        }
+        try { $inventory=$this->api->inventory(); }
+        catch (Throwable $failure) { return false; }
+        if (!self::absent($inventory,$fid,$ip)) { return false; }
+        $this->confirmFreeDeletion($fid,$ip,$inventory,$now);
+        return true;
+    }
+
+    private function confirmFreeDeletion(int $fid,string $ip,array $inventory,int $now): void
+    {
+        $db=$this->db;
+        $run=$db->get('float-scan');
+        $item=$this->result($fid);
+        $pending=$db->get('float-free-deletes');
+        $db->db->beginTransaction();
+        try {
+            if (($item['ip']??null)===$ip && empty($item['deletedAt'])) {
+                $this->saveDeletion($item,$now);
+                if (isset($run['batch']) && ($item['batch']??null)===$run['batch']) {
+                    $run['deleted']=($run['deleted']??0)+1;
+                    $this->save($run);
+                }
+            }
+            unset($pending[$fid]);
+            $db->set('float-free-deletes',$pending);
+            $db->set('inventory',$inventory);
+            $db->event('Hetzner','float-free-deleted',$ip.' • حذف دستی IP آزاد تأیید شد.',false);
+            $db->db->commit();
+        } catch (Throwable $failure) {
+            $db->db->rollBack();
+            throw $failure;
+        }
+    }
+
+    private function reconcileFreeDeletions(int $now): void
+    {
+        $pending=$this->db->get('float-free-deletes');
+        if (!array_filter($pending,static fn($item)=>$item['next']<=$now)) { return; }
+        try { $inventory=$this->api->inventory(); }
+        catch (Throwable $failure) {
+            foreach ($pending as &$item) { $item['next']=max($now+12,$item['next']); }
+            unset($item);
+            $this->db->set('float-free-deletes',$pending);
+            return;
+        }
+        foreach ($pending as $id=>$item) {
+            if ($item['next']>$now) { continue; }
+            if (self::absent($inventory,(int)$id,$item['ip'])) {
+                $this->confirmFreeDeletion((int)$id,$item['ip'],$inventory,$now);
+                unset($pending[$id]);
+            } elseif ($now>=$item['deadline']) {
+                unset($pending[$id]);
+                $this->db->event('Hetzner','float-free-delete-unconfirmed',$item['ip'].' • حذف دستی هنوز تأیید نشده است.',false);
+            } else {
+                $pending[$id]['next']=$now+12;
+            }
+        }
+        $this->db->set('float-free-deletes',$pending);
+        $this->db->set('inventory',$inventory);
+    }
+
+    private static function absent(array $inventory,int $fid,string $ip): bool
+    {
+        return !in_array($fid,array_column($inventory['floats'],'id'),true)
+            && !in_array($ip,array_column($inventory['floats'],'ip'),true);
+    }
+
+    private function assertFreeDeletion(int $fid,string $ip,string $name,?string $location=null): void
+    {
+        ensureFleet(!isset($this->db->get('used')[$ip]),'این IP برای عملیات دیگری رزرو شده است.');
+        $this->api->checkUnused($ip);
+        $fresh=$this->api->hc('floating_ips/'.$fid)['floating_ip']??[];
+        ensureFleet(($fresh['id']??null)===$fid && ($fresh['ip']??null)===$ip && ($fresh['name']??null)===$name
+            && ($location===null || ($fresh['home_location']['name']??null)===$location)
+            && array_key_exists('server',$fresh) && $fresh['server']===null && ($fresh['blocked']??true)===false
+            && ($fresh['protection']['delete']??true)===false,'آزاد بودن IP یا مجوز حذف هتزنر تأیید نشد.');
+    }
+
     public function resume(int $now): void
     {
         $run=$this->db->get('float-scan');
@@ -349,7 +532,8 @@ final class FleetFloatScan
     private function ready(array &$run,array $node,int $now): void
     {
         if ($run['remaining']===0) {
-            if (isset($run['batch'])) { $this->finishBatch($run,$now,!empty($run['stopRequested'])?'stopped':'budget'); }
+            if (isset($run['batch'])) { $this->finishBatch($run,$now,!empty($run['finishRequested'])?'finalized':
+                (!empty($run['stopRequested'])?'stopped':'budget')); }
             else { $run['stage']='done'; $this->save($run); }
             return;
         }
@@ -515,6 +699,7 @@ final class FleetFloatScan
             } elseif (isset($run['batch'])) {
                 $this->countResult($run,$run);
                 $reason=match(true) {
+                    !empty($run['finishRequested'])=>'finalized',
                     $run['green']>=$run['goal']=>'goal',
                     !empty($run['stopRequested'])=>'stopped',
                     self::nearEnd($run,$now)=>'time',
@@ -622,17 +807,24 @@ final class FleetFloatScan
 
     private function deleteBatch(array &$run,int $now): void
     {
-        if (!in_array($run['endReason'],['goal','time'],true) || !$run['redIds']) {
+        $item=$run['endReason']==='finalized'?($this->leftovers($run)[0]??null):null;
+        if (in_array($run['endReason'],['goal','time'],true) && $run['redIds']) {
+            $item=$this->batchItem($run,$run['redIds'][0],'red');
+            ensureFleet(!empty($item['evidence']),'سابقهٔ فیلتری این IP تأیید نشد.');
+        }
+        if (!$item) {
             $run['stage']='done';
             $this->save($run);
             (new FleetEngine($this->db,$this->api))->refreshPool();
             return;
         }
-        $item=$this->batchItem($run,$run['redIds'][0],'red');
-        $remote=$this->floating($item,[],true);
-        ensureFleet(($remote['protection']['delete']??true)===false && !empty($item['evidence']),
-            'محافظت هتزنر یا نبود سابقهٔ تست مانع حذف IP شد.');
-        $this->api->checkUnused($item['ip']);
+        try {
+            $this->assertFreeDeletion($item['fid'],$item['ip'],$item['name'],$item['loc']);
+        } catch (Throwable $failure) {
+            if (!self::absent($this->api->inventory(),$item['fid'],$item['ip'])) { throw $failure; }
+            $this->finishDeletion($run,$item,$now);
+            return;
+        }
         $run['fid']=$item['fid']; $run['ip']=$item['ip'];
         $this->transition($run,'batch-deleting',$now);
         $this->api->retireFloat($item['fid'],true);
@@ -640,13 +832,19 @@ final class FleetFloatScan
 
     private function confirmBatchDeletion(array &$run,int $now): void
     {
-        $item=$this->batchItem($run,$run['redIds'][0],'red');
-        foreach ($this->api->inventory()['floats'] as $f) {
-            if ($f['id']===$item['fid'] || $f['ip']===$item['ip']) { $this->wait($run,$now); return; }
-        }
+        $stored=$this->result($run['fid']);
+        $item=$this->batchItem($run,$run['fid'],$run['endReason']==='finalized'?($stored['answer']??''):'red');
+        ensureFleet(in_array($item['answer'],['red','retry','review'],true) && $item['ip']===$run['ip'],
+            'این IP برای حذف در این دور ثبت نشده است.');
+        if (!self::absent($this->api->inventory(),$item['fid'],$item['ip'])) { $this->wait($run,$now); return; }
+        $this->finishDeletion($run,$item,$now);
+    }
+
+    private function finishDeletion(array &$run,array $item,int $now): void
+    {
         $item['deletedAt']=$now;
         $run['deleted']++;
-        array_shift($run['redIds']);
+        $run['redIds']=array_values(array_diff($run['redIds'],[$item['fid']]));
         $this->clearCurrent($run);
         $this->finishBatchItem($run,$item,'batch-delete',$now);
     }
@@ -656,8 +854,8 @@ final class FleetFloatScan
         $db=$this->db;
         $db->db->beginTransaction();
         try {
-            $db->sql('UPDATE float_scan_results SET payload=? WHERE fid=?',[json_encode($item,JSON_THROW_ON_ERROR),$item['fid']]);
-            if (!empty($item['deletedAt'])) { $db->recordFloatDeletion($item['evidence'],$item['deletedAt']); }
+            if (!empty($item['deletedAt'])) { $this->saveDeletion($item,$item['deletedAt']); }
+            else { $this->saveResult($item); }
             $this->transition($run,$next,$now);
             $db->db->commit();
         } catch (Throwable $error) {
@@ -666,10 +864,26 @@ final class FleetFloatScan
         }
     }
 
+    private function saveResult(array $item): void
+    {
+        $this->db->sql('UPDATE float_scan_results SET payload=? WHERE fid=?',
+            [json_encode($item,JSON_THROW_ON_ERROR),$item['fid']]);
+    }
+
+    private function saveDeletion(array $item,int $now): void
+    {
+        $item['deletedAt']=$now;
+        $this->saveResult($item);
+        if ($item['answer']==='red' && !empty($item['evidence'])) {
+            $this->db->recordFloatDeletion($item['evidence'],$now);
+        }
+    }
+
     public static function provisionRoom(array $batch,int $now): int
     {
         $lanes=$batch['lanes']??[];
         if (($batch['stage']??'')!=='scanning' || !empty($batch['closeReason']) || !empty($batch['stopRequested'])
+            || !empty($batch['finishRequested'])
             || self::nearEnd($batch,$now) || in_array('hold',array_column($lanes,'stage'),true)) { return 0; }
         return max(0,min(count(self::LIVE_SLOTS)-count($lanes),$batch['remaining'],$batch['goal']-$batch['green']-count($lanes)));
     }
@@ -684,6 +898,7 @@ final class FleetFloatScan
         }
         $batch=$this->db->get('float-scan');
         $reason=match(true) {
+            !empty($batch['finishRequested'])=>'finalized',
             $batch['green']>=$batch['goal']=>'goal',
             !empty($batch['stopRequested'])=>'stopped',
             self::nearEnd($batch,$now)=>'time',
@@ -750,6 +965,7 @@ final class FleetFloatScan
 
     public function advance(int $now): void
     {
+        $this->reconcileFreeDeletions($now);
         $run=$this->processRequests($this->db->get('float-scan'),$now);
         if (($run['stage']??'')==='scanning') { $this->advanceBatch($run,$now); return; }
         $this->advanceItem($run,$now);

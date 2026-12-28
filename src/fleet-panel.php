@@ -150,7 +150,8 @@ final class FleetPanel {
             $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
         $reviewHistory=$db->get('float-review-history');
-        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))->view((int)($input['scanOffset']??0),$state['live']??[]):null;
+        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))
+            ->view((int)($input['scanOffset']??0),$state['live']??[],$inventory):null;
         $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
         $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
             FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
@@ -187,19 +188,37 @@ final class FleetPanel {
             return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[],
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
-        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume'],true)) {
+        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
+            'float-scan-continue','float-scan-finalize','float-free-delete'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
                 if ($action==='float-scan-stop') {
                     $scan->stop(time());
-                    return ['message'=>'ساخت IP جدید متوقف شد. آدرس جاری تا پایان بررسی پیگیری می‌شود.'];
+                    return ['message'=>'ساخت IP جدید متوقف شد. پس از جمع‌بندی تست‌های جاری، ادامه یا تکمیل همین دور در دسترس است.'];
                 }
                 if ($action==='float-scan-resume') {
                     $scan->resume(time());
                     return ['message'=>'بررسی وضعیت عملیات از سر گرفته شد.'];
                 }
                 ensureFleet(($d['confirm']??false)===true,'تأیید اسکن لازم است.');
+                if ($action==='float-scan-continue' || $action==='float-scan-finalize') {
+                    ensureFleet(is_string($d['batch']??null),'شناسهٔ دور اسکن نامعتبر است.');
+                    if ($action==='float-scan-continue') {
+                        $scan->continueBatch($d['batch'],time());
+                        return ['message'=>'همین دور با سقف باقی‌مانده ادامه پیدا می‌کند.'];
+                    }
+                    $scan->finalize($d['batch'],time());
+                    return ['message'=>'تکمیل دور ثبت شد. بعد از انتقال سالم‌ها، IPهای ردشده و تأییدنشدهٔ همین دور حذف می‌شوند.'];
+                }
+                if ($action==='float-free-delete') {
+                    $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+                    ensureFleet($fid!==false && $fid>0 && is_string($d['ip']??null),'شناسه یا آدرس IP نامعتبر است.');
+                    $effective=FleetStore::applyCdn($db->base,$c);
+                    $deleteApi=$this->providedApi??new FleetApi($c,$effective);
+                    $deleted=(new FleetFloatScan($db,$deleteApi))->deleteFree($fid,$d['ip'],time());
+                    return ['message'=>$deleted?'حذف IP آزاد در هتزنر تأیید شد.':'درخواست حذف ثبت شد. نتیجه از هتزنر بازخوانی می‌شود.'];
+                }
                 if ($action==='float-scan-retest' || $action==='float-scan-approve') {
                     $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
                     ensureFleet($fid!==false && $fid>0,'شناسهٔ IP نامعتبر است.');
