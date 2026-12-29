@@ -109,67 +109,50 @@ final class FleetPanel {
             'targetIp'=>$source['content'],'recordIp'=>$record['content'],'recordId'=>$record['id'],'sourceId'=>$source['id']];
     }
     public function snapshot(array $c,array $input): array {
-        $db=$this->db; $states=[]; $jobs=[]; $dnsRecords=[]; $inventory=$db->get('inventory'); $used=$db->get('used');
-        foreach($c['nodes'] as $id=>$n) {
+        $view=$input['view']??'';
+        $dashboard=$view==='servers';
+        $stockView=$view==='stock';
+        $db=$this->db; $states=[]; $jobs=[]; $dnsRecords=[]; $inventory=$db->get('inventory');
+        foreach(($dashboard || $stockView || !$view)?$c['nodes']:[] as $id=>$n) {
+            $jobs[$id]=$db->get('job:'.$id);
+            if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
+            $cachedDns=$db->get('dns:'.$id);
+            if (($cachedDns['domain']??null)===$n['dns']) { $dnsRecords[$id]=$cachedDns; }
+            if ($stockView) { continue; }
             $states[$id]=$db->get('state:'.$id);
             if (isset($states[$id]['rotationWatch'])) {
                 $states[$id]['rotationWatch']=array_intersect_key($states[$id]['rotationWatch'],
                     array_flip(['stage','confirmed','checkAt','healthyAt']));
             }
             $states[$id]['domain_waiting']=FleetEngine::domainAwaiting($n,$states[$id]);
-            $cachedDns=$db->get('dns:'.$id);
-            if (($cachedDns['domain']??null)===$n['dns']) { $dnsRecords[$id]=$cachedDns; }
             $pg=$db->get('pg:'.$id);
             $states[$id]['pasarguard']=['phase'=>$pg['job']['phase']??null,'last'=>$pg['last']??null,'swap'=>$pg['swap']??null];
             $states[$id]['floating_sync']=array_intersect_key($db->get('floats:'.$id),
                 array_flip(['at','assigned','missing','unmanaged','error']));
-            $jobs[$id]=$db->get('job:'.$id);
-            if ($db->get('reboot:'.$id)) { $jobs[$id]['reboot']=true; }
         }
-        $stockView=($input['view']??null)==='stock';
         $quality=$stockView?FleetFloatScan::quality($db,$inventory):[];
-        $pool=FleetEngine::pool($inventory,$c['prefix'],$used,$quality);
+        $pool=($dashboard || $stockView || !$view)?FleetEngine::pool($inventory,$c['prefix'],$db->get('used'),$quality):[];
         $inventory['floats']=array_values($inventory['floats']??[]);
+        if ($view && !$stockView) { unset($inventory['floats']); }
         $base=$db->base;
-        $state=(new Store($base['data_dir']))->read($base);
-        $cdn=array_intersect_key($state,array_flip(['threshold','paused','dry_run','last_run','scan','manual']));
-        $cdn['targets']=[];
-        foreach($base['domains'] as $domain) {
-            $cdn['targets'][$domain]=array_intersect_key($state['targets'][$domain]??[],array_flip(['current_ip','samples','rotation_note','changed_at','not_before']));
-        }
-        $cdn['pool']=array_count_values(array_column($state['pool'],'status'));
-        $cdn['ready']=array_keys(array_filter($state['pool'],fn($p)=>$p['status']==='available'));
-        $cdn['readyProofs']=[];
-        foreach ($cdn['ready'] as $ip) {
-            $entry=$state['pool'][$ip];
-            if (!empty($entry['networks'])) {
-                $cdn['readyProofs'][$ip]=['networks'=>$entry['networks'],'at'=>$entry['verified_at']??null,
-                    'group'=>$entry['download_group']??null];
-            }
-        }
-        foreach ($cdn['scan']['ranges']??[] as $i=>$r) {
-            $cdn['scan']['ranges'][$i]['id']??=substr(hash('sha256',$r['start'].':'.$r['end']),0,16);
-        }
-        $cdn['active']=$state['live']['active']['ip']??null;
-        $cdn['manualQueue']=array_keys(array_filter($state['pool'],static fn($ip)=>$ip['status']==='queued'));
-        $cdn['manualActive']=($state['live']['active']['purpose']??null)==='manual'?$cdn['active']:null;
-        $cdn['manualPhase']=$cdn['manualActive']?($state['live']['active']['phase']??'running'):null;
-        $cdn['manualWait']=!empty($cdn['manual']['paused'])?'':($state['live']['waiting']??'');
-        $cdn['quota']=$state['live']['observed_used']??0;
-        $report=$db->report((int)($input['days']??14),(string)($input['filter']??''));
-        $metrics=$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll();
+        $state=($dashboard || $stockView || $view==='cdn' || !$view)?(new Store($base['data_dir']))->read($base):[];
+        $cdn=['targets'=>array_fill_keys($base['domains'],[])];
+        if ($dashboard || $view==='cdn' || !$view) { $cdn=self::cdnSummary($base,$state,$dashboard); }
+        $report=$dashboard?$db->dashboardReport():(($view==='reports' || !$view)
+            ?$db->report((int)($input['days']??14),(string)($input['filter']??'')):[]);
+        $metrics=($dashboard || !$view)?$db->sql('SELECT node,CAST(at/60 AS INTEGER)*60 AS t,ROUND(AVG(mbps),1) AS v,ROUND(AVG(base),1) AS b FROM metrics WHERE at>=? GROUP BY node,t ORDER BY t',[time()-3600])->fetchAll():[];
         $pub=dirname($base['fleet_key']).'/id_ed25519.pub';
         $reviews=[];
-        foreach ($db->get('reviews') as $fid=>$review) {
+        foreach (($stockView || !$view)?$db->get('reviews'):[] as $fid=>$review) {
             $reviews[$fid]=array_intersect_key($review,array_flip(['stage','next','at','operation','delete']));
         }
-        $reviewHistory=$db->get('float-review-history');
-        $floatScan=($input['view']??null)==='stock'?(new FleetFloatScan($db,new FleetApi($c,$base)))
+        $reviewHistory=($stockView || !$view)?$db->get('float-review-history'):[];
+        $floatScan=$stockView?(new FleetFloatScan($db,new FleetApi($c,$base)))
             ->view((int)($input['scanOffset']??0),$state['live']??[],$inventory,$quality):null;
-        $subscriptionsView=($input['view']??null)==='settings'?(new FleetCatalog($db))->view():null;
-        $filterHistory=($input['view']??null)==='stock'?$db->sql('SELECT ip,node,source,detected_at,deleted_at
+        $subscriptionsView=$view==='settings'?(new FleetCatalog($db))->view():null;
+        $filterHistory=$stockView?$db->sql('SELECT ip,node,source,detected_at,deleted_at
             FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
-        $floatProfiles=($input['view']??null)==='stock'?(new FleetCatalog($db))->profiles():[];
+        $floatProfiles=$stockView?(new FleetCatalog($db))->profiles():[];
         if ($floatProfiles) {
             foreach ($inventory['floats'] as $float) {
                 if (!$float['server'] || isset($reviews[$float['id']])) { continue; }
@@ -184,6 +167,41 @@ final class FleetPanel {
         return compact('reviews','reviewHistory','filterHistory','floatProfiles','subscriptionsView','floatScan','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
+    }
+
+    private static function cdnSummary(array $base,array $state,bool $brief): array {
+        $cdn=array_intersect_key($state,array_flip(['threshold','paused','dry_run','last_run']));
+        $cdn['maxAge']=$base['max_sample_age']??300;
+        $cdn['targets']=[];
+        foreach($base['domains'] as $domain) {
+            $cdn['targets'][$domain]=array_intersect_key($state['targets'][$domain]??[],array_flip(['current_ip','samples','rotation_note','changed_at','not_before']));
+        }
+        if ($brief) { return $cdn; }
+        $cdn+=array_intersect_key($state,array_flip(['scan','manual']));
+        $cdn['pool']=array_count_values(array_column($state['pool'],'status'));
+        $cdn['ready']=array_keys(array_filter($state['pool'],fn($p)=>$p['status']==='available'));
+        $cdn['readyProofs']=[];
+        foreach ($cdn['ready'] as $ip) {
+            $entry=$state['pool'][$ip];
+            if (!empty($entry['networks']) || !empty($entry['download_group'])) {
+                $cdn['readyProofs'][$ip]=['networks'=>$entry['networks']??null,'at'=>$entry['verified_at']??null,
+                    'group'=>$entry['download_group']??null];
+            }
+        }
+        foreach ($cdn['scan']['ranges']??[] as $i=>$r) {
+            $cdn['scan']['ranges'][$i]['id']??=substr(hash('sha256',$r['start'].':'.$r['end']),0,16);
+        }
+        $cdn['active']=$state['live']['active']['ip']??null;
+        $cdn['purpose']=$state['live']['active']['purpose']??null;
+        $cdn['manualQueue']=array_keys(array_filter($state['pool'],static fn($ip)=>$ip['status']==='queued'));
+        $cdn['manualActive']=($state['live']['active']['purpose']??null)==='manual'?$cdn['active']:null;
+        $cdn['manualPhase']=$cdn['manualActive']?($state['live']['active']['phase']??'running'):null;
+        $cdn['manualWait']=!empty($cdn['manual']['paused'])?'':($state['live']['waiting']??'');
+        if (!$cdn['manualQueue'] && !$cdn['manualActive']) {
+            unset($cdn['manual']['results'],$cdn['manual']['proofs']);
+        }
+        $cdn['quota']=$state['live']['observed_used']??0;
+        return $cdn;
     }
     public function run(string $action,array $d): array {
         $db=$this->db; $c=$db->settings(); $base=$db->base;

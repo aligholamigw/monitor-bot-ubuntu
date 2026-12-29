@@ -219,6 +219,10 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 step($app,$live,$now+28);
                 foreach ([29,35,41] as $delta) { $refresh($now+$delta); $scanner->advance($now+$delta); }
                 $history=FleetFloatScan::testHistory($db,$provider->inventory())[55];
+                $compact=FleetFloatScan::testHistory($db,$provider->inventory(),true)[55];
+                check(($compact[0]['meanKBps']['download']??0)==100 && !isset($compact[0]['metrics'])
+                    && ($assigned ? ($compact[0]['meanKBps']['upload']??0)==100 : !isset($compact[0]['meanKBps']['upload'])),
+                    'list speeds must be scoped to the actual checks on each server');
                 check($history[0]['answer']==='green' && $history[0]['sid']===($assigned?7:8)
                     && count(array_keys($history[0]['probes']['download'],'green',true))===5 && !$provider->dnsChanges,
                     'read-only or alternate result was not stored with its exact server');

@@ -102,6 +102,13 @@ trait FleetFloatVerification
                 $checks=$item['checks']??[];
                 if (!array_diff($checks,$seen[$fid]??[])) { continue; }
                 $seen[$fid]=array_merge($seen[$fid]??[],$checks);
+                // Live reports KB/s. Keep only per-test means in list views.
+                foreach (['upload','download'] as $key) {
+                    if (!in_array($key,$checks,true)) { continue; }
+                    $rates=array_filter(array_column($item['metrics']??[],$key),
+                        static fn($v)=>is_numeric($v) && is_finite((float)$v) && $v>0);
+                    if ($rates) { $item['meanKBps'][$key]=round(array_sum($rates)/count($rates),2); }
+                }
                 unset($item['metrics'],$item['networks']);
             }
             $history[$fid][]=$item;

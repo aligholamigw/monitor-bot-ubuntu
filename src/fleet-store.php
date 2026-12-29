@@ -119,6 +119,20 @@ final class FleetStore {
         }
         return $config;
     }
+    public function dashboardReport(): array {
+        $today=new DateTimeImmutable('today',new DateTimeZone('Asia/Tehran'));
+        $rotations=['cdn'=>0,'floating'=>0];
+        // CDN events use the target domain as node. Fleet events use the Hetzner server name.
+        $rows=$this->sql("SELECT node,COUNT(*) AS total FROM events
+            WHERE at>=? AND at<? AND kind='rotate' GROUP BY node",
+            [$today->getTimestamp(),$today->modify('+1 day')->getTimestamp()]);
+        foreach ($rows as $row) {
+            $kind=in_array($row['node'],$this->base['domains'],true)?'cdn':'floating';
+            $rotations[$kind]+=(int)$row['total'];
+        }
+        $events=$this->sql('SELECT at,node,kind,msg FROM events ORDER BY id DESC LIMIT 4')->fetchAll();
+        return compact('rotations','events');
+    }
     public function report(int $days=14,string $filter=''): array {
         $days=min(90,max(1,$days));
         $tz=new DateTimeZone('Asia/Tehran');

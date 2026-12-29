@@ -5,17 +5,13 @@ const $ = (s) => document.querySelector(s),
       /[&<>"']/g,
       (s) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[s],
     );
+const numberFormat=new Intl.NumberFormat('fa-IR',{maximumFractionDigits:1});
+const timeFormat=[false,true].map(day=>new Intl.DateTimeFormat('fa-IR',{
+  timeZone:'Asia/Tehran', ...(day?{month:'short',day:'numeric'}:{}), hour:'2-digit',minute:'2-digit',
+}));
 const ltr = (x) => '<bdi dir="ltr">' + esc(x ?? '—') + '</bdi>',
-  num = (x) => Number(x).toLocaleString('fa-IR', { maximumFractionDigits: 1 });
-const date = (ts, day = true) =>
-  ts
-    ? new Date(ts * 1000).toLocaleString('fa-IR', {
-        timeZone: 'Asia/Tehran',
-        ...(day ? { month: 'short', day: 'numeric' } : {}),
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : '—';
+  num = (x) => numberFormat.format(Number(x));
+const date=(ts,day=true)=>ts && Number.isFinite(Number(ts))?timeFormat[day?1:0].format(ts*1000):'—';
 const pages = {
   servers: 'پایش سرورها',
   hosts: 'سرورها',
@@ -38,7 +34,7 @@ const btn = (name, op, id = '', cls = '') =>
   `<button type="button" class="${cls}" data-do="${op}" data-id="${esc(id)}">${esc(name)}</button>`;
 const tag = (s, t = '') => `<span class="tag ${t}">${esc(s)}</span>`;
 const card = (name, body, actions = '') =>
-  `<section class="panel"><div class="bar"><h2>${name}</h2><div class="row">${actions}</div></div>${body}</section>`;
+  `<section class="panel" tabindex="-1"><div class="bar"><h2>${name}</h2><div class="row">${actions}</div></div>${body}</section>`;
 const stat = (label, value, hint, ico) =>
   `<div class="stat">${icon(ico)}<span>${label}</span><strong>${value}</strong><small>${hint}</small></div>`;
 const table = (heads, rows) =>
@@ -200,6 +196,51 @@ const events = (list) =>
 const entries = () => Object.entries(cfg.nodes);
 const sig = (s) =>
   data.time - (s.at || 0) > 90 ? tag('بدون داده') : tag(...(signals[s.signal] || ['در انتظار']));
+function freshAt(ts,age) {
+  return Number.isFinite(ts) && ts>0 && ts<=data.time+30 && data.time-ts<=age;
+}
+function cdnSamples(target) {
+  return workers.map(worker=>{
+    const sample=target.samples?.[worker.toLowerCase()];
+    const state=freshAt(sample?.ts,data.cdn.maxAge||300)?sample.status:'stale';
+    return {worker,state,ts:sample?.ts,count:sample?.count||0};
+  });
+}
+function nodeIssue(id,n) {
+  const s=data.states[id]||{};
+  if (!freshAt(s.at,90)) return 'پایش قدیمی';
+  if (data.jobs[id]?.reboot || s.await_monitor_after_reboot) return 'بازیابی سرور';
+  if (s.domain_waiting || data.jobs[id]?.new) return 'تغییر IP';
+  if (s.error || s.edge_error || s.floating_sync?.error || s.pasarguard?.phase) return 'نیاز به بررسی';
+  if (s.signal!=='healthy') return signals[s.signal]?.[0]||'بدون نتیجه';
+  if (n.edge && (s.low>0 || s.incident || !freshAt(s.edge?.at,45) || !Number.isFinite(s.edge?.mbps) || s.traffic_drop_active ||
+      (s.phase && !['watch','recovered'].includes(s.phase)))) return phases[s.phase] && s.phase!=='watch'?phases[s.phase]:'بررسی ترافیک';
+  if (!s.rows?.length || s.rows.some(r=>!r.ip || r.values?.length!==5 ||
+      r.values.some(v=>v!=='ok') || workers.some(w=>!freshAt(r.sample_times?.[w.toLowerCase()],300)))) return 'پاسخ ناقص یا کند';
+  return '';
+}
+function dashboardPulse(issues) {
+  const cdn=data.cdn, domains=Object.entries(cdn.targets);
+  const uncertain=domains.filter(([,t])=>!t.current_ip || cdnSamples(t).some(x=>x.state!=='ok'));
+  const paused=entries().filter(([,n])=>n.mode==='paused').length;
+  const sources=new Set(entries().flatMap(([,n])=>(n.hosts||[]).map(h=>h.split(':')[0])));
+  if (cfg.hetzner) sources.add('hetzner');
+  const sourceNames={hetzner:'هتزنر',p1:'پایش اول',p2:'پایش دوم'};
+  const warnings=[
+    ...Array.from(sources).filter(k=>data.health?.[k]!=='متصل').map(k=>(sourceNames[k]||'اتصال')+' · دریافت ناموفق'),
+    !freshAt(data.beat,90)?'پایش سرورها به‌روز نیست':'',
+    ...issues.map(([name,reason])=>ltr(name)+' · '+esc(reason)),
+    paused?num(paused)+' سرور متوقف':'',
+    ...uncertain.map(([name])=>ltr(name)+' · بررسی شبکه'),
+    !domains.length?'هنوز دامنه‌ای ثبت نشده':!freshAt(cdn.last_run,cdn.maxAge||300)?'دادهٔ CDN قدیمی است':'',
+    cdn.paused?'تعویض CDN متوقف است':'',
+  ].filter(Boolean);
+  const title=warnings.length?'نیاز به بررسی':'دادا همه‌چی رواله، خیالت راحت، همه وصلن!';
+  return '<section class="pulse-banner '+(warnings.length?'attention':'clear')+'"><span>'+icon('signal')+'</span><div><h2>'+title+'</h2>'+
+    (warnings.length?'<div class="pulse-reasons">'+warnings.map(w=>'<span>'+w+'</span>').join('')+'</div>':
+      '<small>واقعاً سگ تانل می‌زنه؟ 😄</small>')+'</div>'+
+    '<div class="pulse-domain">'+btn('مشاهدهٔ CDN','cdn')+'<small>'+num(domains.length-uncertain.length)+' از '+num(domains.length)+' دامنه سالم</small></div></section>';
+}
 function servers() {
   const all = entries(),
     edges = all.filter(([id, n]) => n.edge);
@@ -213,26 +254,21 @@ function servers() {
         btn('تنظیم اتصال‌ها', 'settings') +
         '</div>',
     );
+  const issues=all.map(([id,n])=>[n.name,nodeIssue(id,n)]).filter(([,reason])=>reason);
+  const rotations=data.report.rotations||{};
+  const rates=edges.map(([id])=>data.states[id]).filter(s=>!s.edge_error && s.phase!=='stale' &&
+    freshAt(s.edge?.at,45) && Number.isFinite(s.edge.mbps)).map(s=>s.edge);
   const stats =
     stat(
       'سرورهای سالم',
-      num(
-        all.filter(([id]) => data.states[id].signal === 'healthy' && data.time - data.states[id].at < 90).length,
-      ) +
-        ' از ' +
-        num(all.length),
+      num(all.length-issues.length)+' از '+num(all.length),
       'آخرین بررسی پنج شبکه',
       'servers',
     ) +
     stat(
       'ترافیک کل',
-      num(
-        edges.reduce(
-          (v, [id]) => v + (data.time - data.states[id].edge?.at < 45 ? data.states[id].edge.mbps / 8 : 0),
-          0,
-        ),
-      ),
-      'مگابایت بر ثانیه • HAProxy',
+      rates.length?num(rates.reduce((sum,e)=>sum+e.mbps/8,0)):'—',
+      'مگابایت بر ثانیه'+(rates.length<edges.length?' · ناقص':' • HAProxy'),
       'signal',
     ) +
     stat(
@@ -241,12 +277,9 @@ function servers() {
       data.inventory.at ? 'به‌روز شده در ' + date(data.inventory.at, false) : 'اتصال هتزنر لازم است',
       'stock',
     ) +
-    stat(
-      'تعویض امروز',
-      num(Object.values(data.report.daily).at(-1)?.[1] || 0),
-      'سرورها و CDN • تهران',
-      'reports',
-    );
+    '<div class="stat rotations"><span>تعویض امروز · تهران</span><div>'+
+    '<div><strong>'+num(rotations.cdn||0)+'</strong><small>CDN</small></div>'+
+    '<div><strong>'+num(rotations.floating||0)+'</strong><small>شناور</small></div></div></div>';
   const rows = all.map(([id, n]) => {
     const s = data.states[id];
     return [
@@ -263,7 +296,7 @@ function servers() {
     .map(([id, n]) => {
       const s = data.states[id],
         e = s.edge || {};
-      const fresh = data.time - e.at < 45;
+      const fresh = freshAt(e.at,45) && !s.edge_error && s.phase!=='stale';
       return card(
         ltr(n.name),
         trafficReadings(e, fresh) + plot(id) +
@@ -275,7 +308,7 @@ function servers() {
     })
     .join('');
   return (
-    '<div class="stats">' +
+    dashboardPulse(issues)+'<div class="stats">' +
     stats +
     '</div><div class="split">' +
     graphs +
@@ -319,51 +352,53 @@ function floatCheckFields(selected) {
     '><span aria-hidden="true">'+icon+'</span>'+label+'</label>').join('')+'</fieldset>';
 }
 
+function copyValue(value,kind='name') {
+  if (!value) return '—';
+  const text=esc(value);
+  return '<button type="button" class="copy-value copy-'+kind+'" data-do="copy" data-id="'+text+'" title="کپی '+text+
+    '" aria-label="کپی '+text+'"><bdi dir="ltr">'+text+'</bdi></button>';
+}
+function liveRate(proof,key) {
+  const values=Object.values(proof?.metrics||{}).map(m=>m[key]).filter(v=>Number.isFinite(v) && v>0);
+  const rate=proof?.meanKBps?.[key]??(values.length?values.reduce((a,b)=>a+b,0)/values.length:null);
+  return rate>0?ltr(num(rate)+' KB/s'):'—';
+}
 function floatCheckRows(proof) {
   if (!proof?.probes) return '';
   return '<div class="float-check-results">'+Object.entries(floatChecks).filter(([key])=>proof.probes[key]).map(([key,[icon,label]])=>
-    '<div><small>'+icon+' '+label+'</small>'+floatScanDots(proof.probes[key],label)+'</div>').join('')+'</div>';
+    '<div><small>'+icon+' '+label+'</small>'+floatScanDots(proof.probes[key],label)+
+    (key==='jitter'?'':'<small>'+liveRate(proof,key)+'</small>')+'</div>').join('')+'</div>';
+}
+function floatProofLabels(history=[],fallback,canCopy=true) {
+  const keys=['upload','download'];
+  const tests=keys.map(key=>history.find(test=>test.checks?.includes(key))||fallback);
+  const separate=tests[0] && tests[1] && tests[0]!==tests[1];
+  return '<span class="float-proof-labels">'+keys.map((key,index)=>{
+    const [icon,label]=floatChecks[key], proof=tests[index];
+    const states=Object.values(proof?.probes?.[key]||{});
+    const green=states.filter(v=>v==='green').length;
+    const tone=green===5?'pass':states.includes('red')?'fail':states.length?'partial':'';
+    const hint=[label,proof?.nodeName,date(proof?.testedAt)].filter(Boolean).join(' · ');
+    return '<span class="probe '+tone+'" title="'+esc(hint)+'"><span>'+icon+' '+label+
+      (states.length?' <bdi dir="ltr">'+num(green)+' / ۵</bdi>':'')+'</span><b>'+liveRate(proof,key)+'</b>'+
+      (separate?'<small>'+(canCopy?copyValue(proof.nodeName):ltr(proof.nodeName))+'</small>':'')+'</span>';
+  }).join('')+'</span>';
 }
 
-function floatProofLabels(history=[],fallback) {
-  const panels=['upload','download'];
-  const recent=Object.fromEntries(panels.map(key=>[key,history.find(test=>test.checks?.includes(key))]));
-  const shared=(recent.upload||fallback)===(recent.download||fallback)?(recent.upload||fallback):null;
-  const both=shared && panels.every(key=>Object.values(shared.probes?.[key]||{})
-    .filter(value=>value==='green').length===floatNetworks.length);
-  return '<span class="float-proof-labels">'+panels.map(key=>{
-    const [icon,label]=floatChecks[key];
-    const proof=recent[key]||fallback;
-    const legacy=!recent[key] && key==='upload' && !proof?.probes?.upload?Object.values(proof?.metrics||{})
-      .filter(item=>item.upload>0).map(()=>'green'):[];
-    const states=Object.values(proof?.probes?.[key]||legacy);
-    const green=states.filter(value=>value==='green').length;
-    const text=states.length?num(green)+' از '+num(floatNetworks.length):'بدون نتیجه';
-    const tone=green===floatNetworks.length?'good':states.some(value=>value==='red')?'bad':states.length?'warn':'';
-    const hint=label+' · '+text+(proof?.probes?.[key] && proof.nodeName?' · '+proof.nodeName:'');
-    return '<span class="tag '+tone+'" title="'+esc(hint)+'">'+icon+' '+label+' '+text+'</span>';
-  }).join('')+(both?tag('هر دو روی یک سرور','good'):'')+'</span>';
-}
-
-function floatTestShortcut(fid,check) {
-  const [icon,label]=floatChecks[check];
-  return '<button type="button" data-do="float-test-options" data-id="'+esc(fid)+'/'+check+'" title="'+esc('تست '+label)+
-    '"><span aria-hidden="true">'+icon+'</span> '+label+'</button>';
-}
-
-function floatTestDialog(item,quick) {
-  const selected=quick in floatChecks?[quick]:['upload','download'];
+function floatTestDialog(item) {
+  const selected=['upload','download'];
   const nodes=item.nodes||[];
   const last=item.last;
   const alternatives=last?.sid && nodes.some(n=>n.sid!==last.sid);
   const choices=Object.fromEntries((item.assigned?[]:[['','انتخاب خودکار'],...(alternatives?[['alternate','سروری غیر از آخرین تست']]:[])])
     .concat(nodes.map(n=>[n.id,n.name+(n.sid===last?.sid?' · آخرین تست':'')])));
   const records=(item.history||[]).slice(0,4).map(test=>
-    '<li><div><b>'+esc(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
+    '<li><div><b>'+copyValue(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
     (floatCheckRows(test)||'<small>'+esc(test.detail||'جزئیات این تست موجود نیست.')+'</small>')+'</li>').join('');
   dialog('تست شناور '+ltr(item.ip),'<form class="host-form" id="float-test-form" data-fid="'+esc(item.fid)+'" data-ip="'+
     esc(item.ip)+'" data-assigned="'+(item.assigned?'yes':'no')+'">'+
     (item.assigned?'<p class="tip">تست روی سرور فعلی انجام می‌شود و تخصیص IP و DNS حفظ می‌شوند.</p>':'')+
+    (!item.assigned && last?.nodeName?'<small>آخرین تست روی '+copyValue(last.nodeName)+' · '+date(last.testedAt)+'</small>':'')+
     '<label>سرور تست'+select('target',choices,item.assigned?nodes[0]?.id:'')+'</label>'+
     floatCheckFields(selected)+'<small>اتصال در هر تست بررسی می‌شود. هر درخواست یک دور اجرا می‌شود.</small>'+
     (nodes.length?'':'<p class="telemetry-warning">سرور سازگار برای این شناور پیدا نشد.</p>')+
@@ -379,7 +414,7 @@ function floatRotateDialog(id,preview) {
     (choices.length?'<fieldset class="float-rotate-choices"><legend>شناور آزاد جایگزین</legend>'+choices.map((choice,index)=>
       '<label><input type="radio" name="fid" value="'+esc(choice.id)+'"'+(index===0?' checked':'')+' required>'+
       '<span><strong>'+ltr(choice.ip)+'</strong><small>'+esc(choice.name)+' · '+esc(choice.zone)+
-      (index===0?' · اولویت مخزن':'')+'</small>'+floatProofLabels(choice.tests,choice.quality)+'</span></label>').join('')+'</fieldset>':
+      (index===0?' · اولویت مخزن':'')+'</small>'+floatProofLabels(choice.tests,choice.quality,false)+'</span></label>').join('')+'</fieldset>':
       '<p class="telemetry-warning">شناور آماده‌ای در منطقهٔ این سرور پیدا نشد.</p>')+
     (choices.length?'<small>DNS پس از تخصیص شناور انتخابی تغییر می‌کند. شناور قبلی برای بازآزمایی رزرو می‌شود.</small>':'')+
     '<div class="actions"><button class="primary" '+(choices.length?'':'disabled')+'>تأیید و تعویض</button>'+
@@ -466,7 +501,7 @@ function floatScanCard() {
       (r.canApprove?btn('تأیید و افزودن','float-scan-approve',r.fid,'primary'):'')+
       (r.canRetest && !(active && r.answer==='red')?btn('بررسی مجدد','float-scan-retest',r.fid):'');
     return '<li class="scan-ip '+esc(r.answer)+'"><span class="scan-status-dot"></span><div><strong>'+ltr(r.ip)+
-      '</strong><small>'+esc(r.nodeName)+' · '+ltr(r.loc)+(routeLabels[r.testRoute]?' · '+routeLabels[r.testRoute]:'')+
+      '</strong><small>'+copyValue(r.nodeName)+' · '+ltr(r.loc)+(routeLabels[r.testRoute]?' · '+routeLabels[r.testRoute]:'')+
       '</small></div><div class="scan-ip-result">'+tag(...kind)+
       '</div><div class="scan-network-row">'+floatScanDots(r.networks)+floatCheckRows(r)+(actions?'<div class="scan-ip-actions">'+actions+'</div>':'')+'</div>'+
       '<small class="scan-ip-time">'+(r.createdAt?'ساخت '+date(r.createdAt,false)+' · ':'')+
@@ -537,7 +572,7 @@ function floatScanForm(options) {
   update();
 }
 
-function stock() {
+function stock(ownersOnly=false) {
   const floats=data.inventory.floats || [];
   const eligible=new Set(data.pool.map((f)=>f.id));
   const deletable=new Set(data.floatScan?.freeDeletable||[]);
@@ -554,8 +589,8 @@ function stock() {
   }
   const names=new Map((data.inventory.servers || []).map((s)=>[s.id,s]));
   const nodes=new Map(entries().map(([id,n])=>[n.serverId,{id,node:n}]));
-  const line=(ip,status)=>`<li><span>${ltr(ip.name || '—')}<small>${ltr(ip.zone)}</small></span>
-    <strong>${ltr(ip.ip)}</strong><span>${status}</span></li>`;
+  const line=(ip,status)=>'<li><span class="float-identity">'+copyValue(ip.ip,'ip')+'<small>'+copyValue(ip.name)+' · '+ltr(ip.zone)+'</small></span>'+
+    '<span class="owner-actions">'+status+'</span></li>';
   const lines=(items,view)=>items.length?'<ul class="float-list">'+items.map(view).join('')+'</ul>'
     :'<p class="float-empty">موردی در این بخش نیست.</p>';
   const dnsList=data.dnsRecords || {};
@@ -574,7 +609,7 @@ function stock() {
         ' · '+esc(dns?.error || (dns?.ip?'منتظر بازخوانی DNS':'در انتظار استعلام DNS')));
     }
     const sorted=[...ips].sort((a,b)=>Number(b.ip===dns?.ip)-Number(a.ip===dns?.ip) || a.ip.localeCompare(b.ip));
-    return '<section class="float-owner"><header><h3>'+ltr(name)+'</h3>'+tag(num(ips.length)+' شناور')+
+    return '<section class="float-owner"><header><h3>'+copyValue(name,'server')+'</h3>'+tag(num(ips.length)+' شناور')+
       '<div class="float-mapping">'+mapping+'</div></header>'+
       (item?'<div class="float-profile-strip"><span>'+(profile?.label?esc(profile.label):'کانفیگ تست انتخاب نشده')+
         (profile?.label?' · '+esc({off:'خاموش',audit:'فقط گزارش',release:'بازگشت سالم‌ها',delete:'بازگشت و حذف خودکار'}[profile.policy]||''):'')+
@@ -588,8 +623,9 @@ function stock() {
           !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
           btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : ''))+
         (history[ip.id]?.length?floatProofLabels(history[ip.id]) :'')+
-        (item && !ip.blocked?(verification[ip.id]?tag('در صف تست','warn'):btn('تست روی همین سرور','float-test-options',ip.id+'/both')):'')))+'</section>';
+        (item && !ip.blocked?(verification[ip.id]?tag('در صف تست','warn'):btn('تست روی همین سرور','float-test-options',ip.id)):'')))+'</section>';
   }).join('');
+  if (ownersOnly) return serverCards || '<p class="float-empty">شناور اختصاص‌یافته‌ای پیدا نشد.</p>';
   const orderedFree=[...data.pool,...free.filter(ip=>!eligible.has(ip.id))];
   const freeRows=orderedFree.map(ip=>{
     const verified=quality[ip.id]?.ip===ip.ip?quality[ip.id]:null;
@@ -599,30 +635,31 @@ function stock() {
     const status=pending?tag('رزرو برای تست','warn'):ready?tag('آمادهٔ تعویض','good'):
       quarantined?tag('قرنطینهٔ تست','warn'):tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن');
     const controls=deleting.has(ip.id)?tag('در انتظار تأیید حذف','warn'):
-      ((!pending && (ready || quarantined)?floatTestShortcut(ip.id,'upload')+floatTestShortcut(ip.id,'download')+
-        btn('مقایسهٔ سرورها','float-test-options',ip.id+'/both'):'')+
+      ((!pending && (ready || quarantined)?btn('بررسی مجدد','float-test-options',ip.id,'recheck'):'')+
       (deletable.has(ip.id)?btn('حذف IP','float-free-delete',ip.id,'danger'):''));
     const samples=Object.values(verified?.metrics||{}).map(item=>item.latency).filter(Number.isFinite);
     const latency=samples.length?Math.round(samples.reduce((sum,value)=>sum+value,0)/samples.length):null;
-    return '<li class="scan-ip '+(ready?'green':quarantined?'review':'')+'"><span class="scan-status-dot"></span><div><strong>'+
-      ltr(ip.ip)+'</strong><small>'+ltr(ip.name)+' · '+ltr(ip.zone)+'</small></div><div class="scan-ip-result">'+
-      status+(pending?'':reviewBadge(ip))+'</div>'+
-      '<div class="scan-network-row">'+floatScanDots(verified?.networks)+'<div class="scan-ip-actions">'+controls+'</div></div>'+
-      '<div class="scan-network-row">'+floatProofLabels(history[ip.id],verified)+'</div>'+
-      '<small class="scan-ip-time">'+(verified?.testedAt?'آخرین تست '+date(verified.testedAt)+' · '+esc(verified.nodeName):
-        'هنوز نتیجه‌ای برای این IP ثبت نشده')+(latency===null?'':' · میانگین پینگ '+num(latency)+' ms')+
-      (verified?.detail?'<br>'+esc(verified.detail):'')+'</small></li>';
+    const last=history[ip.id]?.[0]||verified;
+    return '<li class="free-ip"><div class="ip-row"><div class="float-identity">'+copyValue(ip.ip,'ip')+
+      '<small>'+copyValue(ip.name)+' · '+ltr(ip.zone)+'</small></div><div class="scan-ip-result">'+status+
+      (pending?'':reviewBadge(ip))+'</div></div>'+
+      floatProofLabels(history[ip.id],verified)+
+      '<div class="ip-row ip-note"><span>'+(last?.testedAt?date(last.testedAt):'بدون تست')+'</span>'+
+      (last?.nodeName?copyValue(last.nodeName):'')+(latency===null?'':ltr(num(latency)+' ms'))+'</div>'+
+      (verified?.detail?'<small class="ip-detail">'+esc(verified.detail)+'</small>':'')+
+      '<div class="ip-row ip-footer">'+(verified?.networks?floatScanDots(verified.networks):'<small>بدون جزئیات شبکه</small>')+'<div class="scan-ip-actions">'+controls+'</div></div></li>';
   }).join('');
   return card('شناورهای هتزنر',
-    '<div class="float-overview"><span>آزاد <strong>'+num(free.length)+'</strong></span><span>آمادهٔ تعویض <strong>'+
-    num(eligible.size)+'</strong></span><span>متصل <strong>'+num([...assigned.values()].flat().length)+
-    '</strong></span><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
+    '<div class="float-overview"><button data-do="jump-free">آزاد ↙ <strong>'+num(free.length)+'</strong></button>'+
+    '<span>آمادهٔ تعویض <strong>'+num(eligible.size)+'</strong></span>'+
+    '<button data-do="jump-assigned">متصل ↙ <strong>'+num(floats.length-free.length-restricted.length)+
+    '</strong></button><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
     btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('اشتراک‌های گوداپنل','inventory-subs'))+
     floatingVerificationCard(Object.values(verification))+floatScanCard()+
     card('آی‌پی‌های آزاد',freeRows?'<div class="scan-network-legend"><span>ترتیب شبکه‌ها از چپ</span><ol dir="ltr">'+
-      floatNetworks.map(([,label])=>'<li>'+label+'</li>').join('')+'</ol></div><ul class="scan-ip-list">'+freeRows+'</ul>':
+      floatNetworks.map(([,label])=>'<li>'+label+'</li>').join('')+'</ol></div><small>میانگین سرعت‌های معتبر در آخرین تست هر جهت · تعداد شبکه‌های سبز از ۵</small><ul class="free-list">'+freeRows+'</ul>':
       '<p class="float-empty">شناور آزادی پیدا نشد.</p>')+
-    '<section class="float-section"><h2>اختصاص‌یافته به سرورها</h2><div class="float-grid">'+
+    '<section class="float-section" tabindex="-1"><h2>اختصاص‌یافته به سرورها</h2><div class="float-grid">'+
     (serverCards || '<p class="float-empty">شناور اختصاص‌یافته‌ای پیدا نشد.</p>')+'</div></section>'+
     (data.reviewHistory?.length?card('نتیجهٔ بازآزمایی‌های اخیر','<ul class="float-list">'+data.reviewHistory.map(r=>
       '<li><span>'+esc(r.node)+'<small>'+date(r.at)+'</small></span><strong>'+ltr(r.ip)+'</strong><span>'+
@@ -644,7 +681,10 @@ async function refreshStockDns(force=false) {
     for (const result of results) {
       if (result.status==='fulfilled') data.dnsRecords[result.value[0]]=result.value[1];
     }
-    if (!modal.open) $('#content').innerHTML=stock();
+  }
+  if (!modal.open && page==='stock' && ticket===stockRequest) {
+    const grid=$('.float-grid');
+    if (grid) { grid.innerHTML=stock(true); lastMarkup=''; }
   }
 }
 function bars(series, labels) {
@@ -718,6 +758,8 @@ function reports() {
   );
 }
 function rangeRow(r, paused) {
+  const current=data.cdn.purpose==='scan' && data.cdn.active?data.cdn.active.split('.').reduce((v,x)=>v*256+Number(x),0):null;
+  const running=current!==null && current>=r.start && current<=r.end;
   const count = r.next - r.start,
     total = r.end - r.start + 1,
     s = r.stats || {};
@@ -725,14 +767,14 @@ function rangeRow(r, paused) {
   return (
     '<div class="stack range"><div class="pair">' +
     ltr(r.label) +
-    tag(r.next > r.end ? 'کامل' : r.paused ? 'توقف رنج' : paused ? 'توقف کل صف' : 'در صف') +
+    (running?tag('در حال تست','good'):r.next>r.end?tag('تکمیل شد','good'):r.paused||paused?tag(r.paused?'توقف رنج':'توقف کل صف','warn'):tag('در صف')) +
     '</div><div class="pair">' +
     num(count) +
     ' از ' +
     num(total) +
     '<strong>' +
     num((100 * count) / total) +
-    '٪</strong></div><progress value="' +
+    '٪</strong></div><progress aria-label="پیشرفت رنج" value="' +
     count +
     '" max="' +
     total +
@@ -763,8 +805,8 @@ function manualQueueCard(c) {
   const pageSize=24;
   manualPage=Math.max(0,Math.min(manualPage,Math.ceil(rows.length/pageSize)-1));
   const labels={queued:'در صف',testing:c.manualPhase==='submitting'?'در حال ارسال به Live':'در حال تست',green:'آماده',fallback:'آمادهٔ ذخیره',failed:'رد شد',unknown:'نتیجه نامشخص',skipped:'در حال استفاده'};
-  const renderRow=([ip,status])=>'<li class="scan-ip '+(status==='testing'?'testing':status==='green'?'green':status==='failed'?'red':'')+
-    '"><span class="scan-status-dot"></span><div>'+btn(ip,'copy',ip)+'</div>'+tag(labels[status],status==='green'?'good':status==='failed'?'bad':'warn')+
+  const renderRow=([ip,status])=>'<li class="scan-ip manual-ip '+esc(status)+' '+(status==='testing'?'testing':status==='green'?'green':status==='failed'?'red':'')+
+    '"><span class="scan-status-dot"></span><div>'+copyValue(ip,'ip')+'</div>'+tag(labels[status],status==='green'?'good':status==='failed'?'bad':'warn')+
     (c.manual?.proofs?.[ip]?'<div class="scan-network-row">'+floatScanDots(c.manual.proofs[ip].networks)+'</div>':'')+'</li>';
   const controls=btn('افزودن فهرست','manual')+
     (queue.length||active?btn(c.manual?.paused?'شروع تست':'توقف پس از تست جاری','manual-run',c.manual?.paused?'start':'stop','primary'):'');
@@ -785,92 +827,50 @@ function manualQueueCard(c) {
       :(!active?'<p class="telemetry-empty">برای شروع، فهرست IPها را اضافه کنید.</p>':''))+pageButtons+'</section>';
 }
 
-function cdn() {
-  const c = data.cdn;
-  const actions =
-    btn(c.paused ? 'ادامهٔ تعویض' : 'توقف تعویض', 'cmd', c.paused ? 'resume' : 'pause') +
-    btn(c.dry_run ? 'حالت واقعی' : 'شبیه‌سازی', 'cmd', c.dry_run ? 'live' : 'dryrun');
-  return (
-    card(
-      'تعویض CDN',
-      '<p>آخرین دریافت ' +
-        date(c.last_run) +
-        ' • ' +
-        (c.paused ? 'متوقف' : c.dry_run ? 'شبیه‌سازی' : 'فعال و واقعی') +
-        ' • ' +
-        num(c.threshold) +
-        ' قرمز متوالی</p><div class="row">' +
-        btn('آستانه ۲', 'threshold', 2) +
-        btn('آستانه ۳', 'threshold', 3) +
-        btn('اتصال‌ها', 'settings') +
-        '</div>',
-      actions,
-    ) +
-    '<div class="split">' +
-    Object.entries(c.targets)
-      .map(([domain, t]) =>
-        card(
-          ltr(domain),
-          '<p>' +
-            ltr(t.current_ip) +
-            '</p>' +
-            table(
-              ['شبکه', 'وضعیت', 'آخرین تست'],
-              workers.map((w) => {
-                const x = t.samples?.[w.toLowerCase()] || {};
-                return [
-                  ltr(w),
-                  data.time - x.ts <= 300
-                    ? tag(
-                        ...({
-                          ok: ['وصل', 'good'],
-                          weak: ['کند', 'warn'],
-                          down: ['قطع', 'bad'],
-                          blocked: ['قطع', 'bad'],
-                        }[x.status] || ['نامشخص']),
-                      )
-                    : tag('قدیمی'),
-                  date(x.ts, false),
-                ];
-              }),
-            ) +
-            '<p>' +
-            esc(t.rotation_note) +
-            '</p>',
-          btn('بررسی و تعویض', 'check', domain),
-        ),
-      )
-      .join('') +
-    '</div>' +
-    card(
-      'اسکن رنج‌ها',
-      '<p>' +
-        (c.active ? 'تست جاری ' + ltr(c.active) : 'تست جاری ندارد') +
-        ' • سهمیهٔ مصرفی ' +
-        num(c.quota) +
-        '</p>' +
-        (c.scan?.ranges || []).map((r) => rangeRow(r, c.scan.paused)).join(''),
-      btn(c.scan?.paused ? 'ادامه اسکن' : 'توقف اسکن', 'cmd', c.scan?.paused ? 'scanresume' : 'scanstop') +
-        btn('افزودن رنج', 'range'),
-    ) +
-    manualQueueCard(c) +
-    card(
-      'مخزن CDN',
-      '<p>' +
-        num(c.ready.length) +
-        ' نشانی آماده</p><ul class="scan-ip-list">' +
-        c.ready.map(ip=>{
-          const proof=c.readyProofs?.[ip];
-          return '<li class="scan-ip green"><span class="scan-status-dot"></span><div>'+btn(ip,'copy',ip)+'</div>'+
-            tag(proof?.group==='fallback'?'آمادهٔ ذخیره':'آماده','good')+
-            (proof?'<div class="scan-network-row">'+floatScanDots(proof.networks)+'<small>'+date(proof.at)+'</small></div>':
-              '<small class="scan-ip-time">تأییدشده بدون جزئیات شبکه</small>')+
-            '<div class="scan-network-row">'+btn('بازآزمایی','cdn-pool-retest',ip)+'</div></li>';
-        }).join('')+'</ul>',
-      '',
-    )
-  );
+function domainCard([domain,target]) {
+  const samples=cdnSamples(target), up=samples.filter(s=>s.state==='ok').length;
+  const row=({worker,state,ts,count})=>{
+    const red=['down','blocked'].includes(state);
+    const [title,tone]=red?['قطع','bad']:state==='ok'?['وصل','good']:state==='weak'?['کند','warn']:['بدون تست تازه',''];
+    return '<li>'+ltr(worker)+tag(title+(red && count?' · '+num(count):''),tone)+'<small>'+date(ts,false)+'</small></li>';
+  };
+  return '<section class="panel domain-card"><div class="ip-row"><div><h2>'+ltr(domain)+'</h2>'+
+    copyValue(target.current_ip,'ip')+'</div>'+tag(num(up)+' از ۵ وصل',up===5?'good':'warn')+'</div>'+
+    '<ul>'+samples.map(row).join('')+'</ul><div class="ip-row"><small>'+esc(target.rotation_note)+'</small>'+
+    btn('بررسی و تعویض','check',domain)+'</div></section>';
 }
+function cdn() {
+  const c=data.cdn, ranges=c.scan?.ranges||[];
+  const backup=c.ready.filter(ip=>c.readyProofs?.[ip]?.group==='fallback').length;
+  const controls=btn(c.paused?'ادامهٔ تعویض':'توقف تعویض','cmd',c.paused?'resume':'pause')+
+    btn(c.dry_run?'حالت واقعی':'شبیه‌سازی','cmd',c.dry_run?'live':'dryrun')+btn('اتصال‌ها','settings');
+  const rangeActive=c.purpose==='scan' && c.active;
+  const overview='<div class="cdn-summary"><div>'+tag(c.paused?'متوقف':c.dry_run?'شبیه‌سازی':'تعویض خودکار',c.paused||c.dry_run?'warn':'good')+
+    '<small>آخرین دریافت '+date(c.last_run)+'</small></div>'+
+    '<div><small>آستانهٔ قرمز متوالی</small><div class="segmented">'+[2,3].map(n=>
+      '<button data-do="threshold" data-id="'+n+'" aria-pressed="'+(n===c.threshold)+'">'+num(n)+'</button>').join('')+'</div></div>'+
+    '<div><b>'+num(c.ready.length)+' آماده</b><small>'+num(backup)+' مورد در گروه ذخیره</small></div>'+
+    '<div><b>'+num(c.manualQueue?.length||0)+' در صف دستی</b><small>سهمیهٔ مصرفی '+num(c.quota)+'</small></div></div>';
+  const group=ip=>c.readyProofs?.[ip]?.group==='fallback';
+  const inventory=c.ready.map(ip=>{
+    const proof=c.readyProofs?.[ip];
+    return '<li class="cdn-ip"><div class="ip-row">'+copyValue(ip,'ip')+
+      (group(ip)?tag('ذخیره · خطای دانلود','warn'):tag('آماده','good'))+'</div>'+
+      '<div class="ip-row"><div>'+(proof?.networks?floatScanDots(proof.networks)+'<small>'+date(proof.at)+'</small>':
+        '<small>بدون جزئیات شبکه</small>')+'</div>'+btn('بررسی مجدد','cdn-pool-retest',ip)+'</div></li>';
+  }).join('');
+  return card('مدیریت CDN',overview,controls)+
+    '<div class="split">'+Object.entries(c.targets).map(domainCard).join('')+'</div>'+
+    card('اسکن رنج‌ها',
+      (rangeActive?'<div class="ip-row current-scan">'+tag('در حال تست','good')+ltr(c.active)+'</div>':
+       '<small>'+(c.scan?.paused?'اسکن متوقف است':ranges.some(r=>!r.paused && r.next<=r.end)?'در انتظار نوبت تست':'رنج فعالی وجود ندارد')+'</small>')+
+      '<div class="ranges">'+ranges.map(r=>rangeRow(r,c.scan.paused)).join('')+'</div>',
+      btn(c.scan?.paused?'ادامهٔ اسکن':'توقف اسکن','cmd',c.scan?.paused?'scanresume':'scanstop')+btn('افزودن رنج','range','','primary'))+
+    manualQueueCard(c)+card('مخزن CDN',inventory?
+      '<div class="scan-network-legend">از چپ '+ltr(floatNetworks.map(w=>w[1]).join(' · '))+'</div>'+
+      '<ul class="cdn-list">'+inventory+'</ul>':'<p>هنوز آی‌پی آماده‌ای ثبت نشده.</p>',tag(num(c.ready.length)+' آماده'));
+}
+
 function select(name, opts, v) {
   return (
     '<select aria-label="' +
@@ -1093,8 +1093,9 @@ function info(id) {
  <div class="actions">${btn('آزمون اتصال', 'probe', id, 'primary') + btn('تنظیمات', 'node', id) + btn('توقف عملیات', 'pause', id) + (n.mode === 'live' && s.ip && !j.new && !j.reboot ? btn('ترمیم IP پس از ریبوت', 'repair', id) : '') + (n.edge && !j.new && !j.reboot ? btn('ری‌استارت HAProxy', 'restart-haproxy', id, 'danger') : '') + (!j.new && !j.reboot ? btn('Reboot Server', 'reboot-server', id, 'danger') : '') + btn('حذف از پایش', 'remove', id, 'danger')}</div>`,
   );
 }
+let lastView='', lastMarkup='';
 function render() {
-  $('#nav').innerHTML = Object.entries(pages)
+  if (lastView!==page) $('#nav').innerHTML = Object.entries(pages)
     .map(
       ([k, s]) =>
         `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
@@ -1105,12 +1106,40 @@ function render() {
     data.time - data.beat < 90
       ? tag('فعال • ' + date(data.beat, false), 'good')
       : tag('پایش سرور به‌روز نیست', 'warn');
-  $('#content').innerHTML = { servers, hosts: inventoryPage, cdn, stock, reports, settings }[page]();
+  const content=$('#content');
+  const html={ servers, hosts: inventoryPage, cdn, stock, reports, settings }[page]();
+  const polling=['stock','cdn','servers'].includes(page);
+  if (polling && page===lastView && html===lastMarkup) return;
+  if (polling && page===lastView) {
+    // Preserve unchanged sections (browser find, focus, text selection) on polling.
+    const template=document.createElement('template');
+    template.innerHTML=html;
+    const next=Array.from(template.content.children);
+    for (const [i,el] of next.entries()) {
+      const old=content.children[i];
+      if (!old) content.append(el);
+      else if (!old.isEqualNode(el)) old.replaceWith(el);
+    }
+    while (content.children.length>next.length) content.lastElementChild.remove();
+  } else content.innerHTML=html;
+  lastView=page;
+  lastMarkup=polling?html:'';
 }
 async function load(enter = false) {
   const ticket = ++seq;
-  const result = await api('snapshot', { filter, days, view:page, scanOffset:floatScanOffset });
+  let result;
+  try {
+    result=await api('snapshot',{filter,days,view:page,scanOffset:floatScanOffset});
+  } catch (error) {
+    if (ticket===seq && $('.pulse-banner')) {
+      lastMarkup='';
+      $('.pulse-banner').className='pulse-banner attention';
+      $('.pulse-banner').textContent='ارتباط با پنل قطع شد. داده‌های پایین مربوط به آخرین دریافت است.';
+    }
+    throw error;
+  }
   if (ticket !== seq) return;
+  lastDisplayPoll=Date.now();
   data = result;
   cfg = data.config;
   $('#gate').hidden = true;
@@ -1158,6 +1187,13 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'jump-free':
+      case 'jump-assigned': {
+        const section=op==='jump-free'?$('.free-list')?.closest('.panel'):$('.float-section');
+        if (section) { section.focus({preventScroll:true}); section.scrollIntoView({block:'start'}); }
+        else toast('شناور آزادی وجود ندارد.');
+        break;
+      }
       case 'float-scan-open':
         floatScanForm(await api('float-scan-options'));
         break;
@@ -1166,8 +1202,7 @@ document.addEventListener('click', (e) => {
         break;
       }
       case 'float-test-options': {
-        const [fid,quick]=id.split('/');
-        floatTestDialog(await api(op,{fid:Number(fid)}),quick);
+        floatTestDialog(await api(op,{fid:Number(id)}));
         break;
       }
       case 'float-verification-resume':
@@ -1362,6 +1397,7 @@ document.addEventListener('click', (e) => {
           await act('cdn', { cmd: id });
         break;
       case 'threshold':
+        if (Number(id)===data.cdn.threshold) break;
         await act('cdn', { cmd: 'threshold', value: id });
         break;
       case 'manual-run':
@@ -1374,6 +1410,7 @@ document.addEventListener('click', (e) => {
         break;
       case 'manual-page':
         manualPage=Number(id);
+        lastMarkup='';
         $('#manual-queue-card').outerHTML=manualQueueCard(data.cdn);
         break;
       case 'manual':
@@ -1529,7 +1566,7 @@ setInterval(() => {
       (page==='stock' && (data?.floatScan?.queued || data?.floatScan?.freeDeleting?.length ||
         Object.keys(data?.floatScan?.verification||{}).length ||
         (data?.floatScan?.run?.stage && !['done','hold'].includes(data.floatScan.run.stage)))) ||
-      (page==='cdn' && (!data?.cdn.manual?.paused || data?.cdn.manualActive)) ? 4800 : 14800)
+      (page==='cdn' && (data?.cdn.active || (!data?.cdn.manual?.paused && data?.cdn.manualQueue?.length))) ? 4800 : 14800)
   ) {
     lastDisplayPoll = Date.now();
     load().catch((e) => toast(e.message, true));

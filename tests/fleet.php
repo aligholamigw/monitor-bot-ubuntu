@@ -445,6 +445,15 @@ $scanWatch($now+600,array_fill(0,5,'ok'));
 $scanWatch($now+721,array_fill(0,5,'ok'));
 checkFleet(!isset($liveState['rotationWatch']) && !empty($db->get('float-verification-queue')[100]['autoRetire']),
     'only a stable replacement queues cross-server verification of the previous IP');
+$db->base['domains']=['cdn.example.org'];
+$midnight=(new DateTimeImmutable('today',new DateTimeZone('Asia/Tehran')))->getTimestamp();
+$before=$db->dashboardReport()['rotations'];
+foreach ([['cdn.example.org',-1],['cdn.example.org',0],['node',1],['node',2],['node',86400]] as [$name,$offset]) {
+    $db->sql("INSERT INTO events(at,node,kind,msg,sent) VALUES(?,?,'rotate','fixture',1)",[$midnight+$offset,$name]);
+}
+$dashboard=$db->dashboardReport();
+checkFleet($dashboard['rotations']===['cdn'=>$before['cdn']+1,'floating'=>$before['floating']+2]
+    && count($dashboard['events'])===4,'dashboard separates CDN and floating rotations at Tehran midnight');
 unset($ui,$db,$engine,$watchEngine,$scanWatch);
 foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
 rmdir($dir.'/diagnostics');
