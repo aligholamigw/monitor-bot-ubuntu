@@ -64,7 +64,9 @@ final class FleetEngine {
                 $samples=$q['metrics']??[];
                 $uploads=array_column($samples,'upload');
                 $latencies=array_column($samples,'latency');
-                return [$green===5?3:(!empty($q['manualApprovedAt'])?1:2),count(array_intersect($greenNetworks,LiveResult::PRIMARY)),$green,
+                $both=count(array_keys($q['probes']['upload']??[],'green',true))===5
+                    && count(array_keys($q['probes']['download']??[],'green',true))===5;
+                return [$both?4:($green===5?3:(!empty($q['manualApprovedAt'])?1:2)),count(array_intersect($greenNetworks,LiveResult::PRIMARY)),$green,
                     $uploads?array_sum($uploads)/count($uploads):0,
                     $latencies?-array_sum($latencies)/count($latencies):-PHP_INT_MAX,$q['testedAt']??0];
             };
@@ -109,6 +111,21 @@ final class FleetEngine {
     }
     public function manualCurrent(string $id,array $n): string
     {
+        return $this->manualContext($id,$n)[0];
+    }
+
+    public function manualChoices(string $id,array $node): array
+    {
+        [$ip,$inventory,$server]=$this->manualContext($id,$node);
+        $quality=FleetFloatScan::quality($this->db,$inventory);
+        $pool=$this->compatiblePool($inventory,$server['zone'],$quality);
+        $history=FleetFloatScan::testHistory($this->db,['floats'=>$pool],true);
+        return ['ip'=>$ip,'choices'=>array_map(static fn($f)=>array_intersect_key($f,array_flip(['id','ip','name','zone']))+
+            ['quality'=>$quality[$f['id']]??null,'tests'=>$history[$f['id']]??[]],$pool)];
+    }
+
+    private function manualContext(string $id,array $n): array
+    {
         ensureFleet($n['mode']==='live' && $n['user']==='root' && !$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
             'تعویض دستی به حالت واقعی، اتصال root و نبود عملیات ناتمام نیاز دارد.');
         $inv=$this->api->inventory();
@@ -116,19 +133,26 @@ final class FleetEngine {
         $ip=$this->api->record($n)['content'];
         ensureFleet(count(array_filter($inv['floats'],static fn($f)=>$f['ip']===$ip && $f['server']===$server['id'] && !$f['blocked']))===1,
             'IP روی DNS باید یک شناور متصل به همین سرور باشد.');
-        return $ip;
+        return [$ip,$inv,$server];
     }
 
-    public function manualRotate(string $id,array $n,string $expected): void
+    public function manualRotate(string $id,array $n,string $expected,?int $selected=null): void
     {
         ensureFleet(App::publicIPv4($expected) && $n['mode']==='live' && $n['user']==='root'
             && !$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id),
             'تعویض دستی به IP تأییدشده و نبود عملیات ناتمام نیاز دارد.');
         $st=$this->db->get('state:'.$id);
-        $this->rotate($id,$n,$st,$expected);
+        $this->rotate($id,$n,$st,$expected,$selected);
     }
 
-    private function rotate(string $id,array $n,array &$st,?string $manualIp=null): void {
+    private function compatiblePool(array $inventory,string $zone,array $quality): array
+    {
+        $requested=array_fill_keys(array_column(FleetFloatScan::verificationInbox($this->db),'ip'),true);
+        $pool=self::pool($inventory,$this->api->cfg['prefix'],$this->db->get('used')+$requested,$quality);
+        return array_values(array_filter($pool,static fn($f)=>$f['zone']===$zone));
+    }
+
+    private function rotate(string $id,array $n,array &$st,?string $manualIp=null,?int $selected=null): void {
         $api=$this->api; $db=$this->db;
         $inv=$this->refreshPool(); $server=$api->server($n,$inv);
         $record=$api->record($n); $old=$record['content'];
@@ -139,12 +163,11 @@ final class FleetEngine {
             $review=$db->get('reviews')[$assigned[0]['id']]??[];
             ensureFleet(!in_array($review['stage']??'',['checking','pending','hold'],true),'این شناور در عملیات دیگری است.');
         }
-        $used=$db->get('used');
-        $requested=array_fill_keys(array_column(FleetFloatScan::verificationInbox($db),'ip'),true);
-        $pool=self::pool($inv,$api->cfg['prefix'],$used+$requested,FleetFloatScan::quality($db,$inv));
-        $candidate=null;
-        foreach($pool as $f) { if ($f['zone']===$server['zone']) { $candidate=$f; break; } }
-        ensureFleet($candidate!==null,'مخزن IP سازگار با منطقهٔ سرور خالی است.');
+        $quality=FleetFloatScan::quality($db,$inv);
+        $pool=$this->compatiblePool($inv,$server['zone'],$quality);
+        $candidate=$selected===null?($pool[0]??null):(array_column($pool,null,'id')[$selected]??null);
+        ensureFleet($candidate!==null,$selected===null?'مخزن IP سازگار با منطقهٔ سرور خالی است.':
+            'IP انتخابی دیگر آزاد یا سازگار نیست. فهرست جایگزین‌ها را دوباره باز کنید.');
         $api->ssh($n,$server);
         $new=$candidate['ip']; $fid=$candidate['id'];
         $fresh=$api->hc("floating_ips/$fid")['floating_ip']??[];
@@ -156,8 +179,9 @@ final class FleetEngine {
         $job=['old'=>$old,'previousFid'=>$assigned[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
         if ($assigned) { $job['oldName']=$assigned[0]['name']; }
         if ($manualIp!==null) { $job['manual']=true; }
-        $quality=FleetFloatScan::quality($db,['floats'=>[$candidate]])[$fid]??[];
-        if (($quality['ip']??null)===$new && count(array_keys($quality['networks']??[],'green',true))===5) { $job['testedGreen']=true; }
+        $proof=$quality[$fid]??[];
+        if (($proof['ip']??null)===$new && count(array_keys($proof['networks']??[],'green',true))===5) { $job['testedGreen']=true; }
+        $used=$db->get('used');
         $used[$new]=$used[$old]=$id;
         $db->db->beginTransaction();
         try {

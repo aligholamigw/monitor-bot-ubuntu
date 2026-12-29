@@ -1206,6 +1206,19 @@ nav button {
 .scan-network-key .scan-network-dot { width:8px; height:8px; }
 .scan-ip-actions { display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
 .scan-ip-actions button { padding:3px 8px; min-height:32px; font-size:11px; }
+.float-check-fields,.float-rotate-choices { display:flex; flex-wrap:wrap; gap:8px; min-width:0; padding:8px 10px; border:1px solid var(--line); border-radius:10px; }
+.float-check-fields label,.float-rotate-choices label { display:flex; flex-direction:row; align-items:center; gap:6px; margin:0; }
+.float-check-fields input,.float-rotate-choices input { width:auto; min-height:0; flex:none; }
+.float-rotate-choices { flex-direction:column; max-height:340px; overflow:auto; flex-wrap:nowrap; }
+.float-rotate-choices label { padding:8px; border:1px solid var(--line); border-radius:8px; align-items:flex-start; }
+.float-rotate-choices label:has(input:checked) { background:#eef8f5; border-color:#318783; }
+.float-proof-labels { display:flex; flex-wrap:wrap; gap:5px; margin-block:4px; }
+.float-proof-labels .tag { white-space:nowrap; }
+.float-check-results { display:grid; gap:4px; }
+.float-check-results div { display:flex; align-items:center; gap:8px; }
+.float-test-log { list-style:none; padding:0; }
+.float-test-log li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; border-block-end:1px solid var(--line); padding:7px; }
+.float-test-log small,.float-rotate-choices small { display:block; }
 .scan-status-dot { width:7px; height:7px; border-radius:50%; background:var(--scan-color); }
 .scan-ip.testing .scan-status-dot { animation:scan-pulse 1.1s ease-in-out infinite alternate; }
 @keyframes scan-pulse { to { opacity:.4; transform:scale(.8); } }

@@ -302,25 +302,100 @@ const floatNetworks=[
   ['mtn-asiatech','MTN-ASIATECH'],['rightel','RIGHTEL']
 ];
 const floatNetworkStates={green:'سالم',yellow:'ضعیف',red:'قطع',unknown:'بدون نتیجهٔ معتبر'};
+const floatChecks={upload:['↑','آپلود'],download:['↓','دانلود'],jitter:['≈','جیتر']};
 
-function floatScanDots(networks) {
-  return '<div class="scan-network-dots" dir="ltr" role="group" aria-label="نتیجهٔ شبکه‌ها">'+
+function floatScanDots(networks,metric='') {
+  return '<div class="scan-network-dots" dir="ltr" role="group" aria-label="'+esc(metric?'نتیجهٔ '+metric:'نتیجهٔ شبکه‌ها')+'">'+
     floatNetworks.map(([key,label])=>{
       const state=Object.hasOwn(floatNetworkStates,networks?.[key])?networks[key]:'unknown';
-      const hint=label+' · '+floatNetworkStates[state];
+      const hint=label+' · '+(metric?metric+' · ':'')+(metric && state==='red'?'ناموفق':floatNetworkStates[state]);
       return '<span class="scan-network-dot '+state+'" role="img" aria-label="'+esc(hint)+'" title="'+esc(hint)+'"></span>';
     }).join('')+'</div>';
+}
+
+function floatCheckFields(selected) {
+  return '<fieldset class="float-check-fields"><legend>آزمون‌های Live</legend>'+Object.entries(floatChecks).map(([key,[icon,label]])=>
+    '<label><input type="checkbox" name="checks" value="'+key+'"'+(selected.includes(key)?' checked':'')+
+    '><span aria-hidden="true">'+icon+'</span>'+label+'</label>').join('')+'</fieldset>';
+}
+
+function floatCheckRows(proof) {
+  if (!proof?.probes) return '';
+  return '<div class="float-check-results">'+Object.entries(floatChecks).filter(([key])=>proof.probes[key]).map(([key,[icon,label]])=>
+    '<div><small>'+icon+' '+label+'</small>'+floatScanDots(proof.probes[key],label)+'</div>').join('')+'</div>';
+}
+
+function floatProofLabels(history=[],fallback) {
+  const panels=['upload','download'];
+  const recent=Object.fromEntries(panels.map(key=>[key,history.find(test=>test.checks?.includes(key))]));
+  const shared=(recent.upload||fallback)===(recent.download||fallback)?(recent.upload||fallback):null;
+  const both=shared && panels.every(key=>Object.values(shared.probes?.[key]||{})
+    .filter(value=>value==='green').length===floatNetworks.length);
+  return '<span class="float-proof-labels">'+panels.map(key=>{
+    const [icon,label]=floatChecks[key];
+    const proof=recent[key]||fallback;
+    const legacy=!recent[key] && key==='upload' && !proof?.probes?.upload?Object.values(proof?.metrics||{})
+      .filter(item=>item.upload>0).map(()=>'green'):[];
+    const states=Object.values(proof?.probes?.[key]||legacy);
+    const green=states.filter(value=>value==='green').length;
+    const text=states.length?num(green)+' از '+num(floatNetworks.length):'بدون نتیجه';
+    const tone=green===floatNetworks.length?'good':states.some(value=>value==='red')?'bad':states.length?'warn':'';
+    const hint=label+' · '+text+(proof?.probes?.[key] && proof.nodeName?' · '+proof.nodeName:'');
+    return '<span class="tag '+tone+'" title="'+esc(hint)+'">'+icon+' '+label+' '+text+'</span>';
+  }).join('')+(both?tag('هر دو روی یک سرور','good'):'')+'</span>';
+}
+
+function floatTestShortcut(fid,check) {
+  const [icon,label]=floatChecks[check];
+  return '<button type="button" data-do="float-test-options" data-id="'+esc(fid)+'/'+check+'" title="'+esc('تست '+label)+
+    '"><span aria-hidden="true">'+icon+'</span> '+label+'</button>';
+}
+
+function floatTestDialog(item,quick) {
+  const selected=quick in floatChecks?[quick]:['upload','download'];
+  const nodes=item.nodes||[];
+  const last=item.last;
+  const alternatives=last?.sid && nodes.some(n=>n.sid!==last.sid);
+  const choices=Object.fromEntries((item.assigned?[]:[['','انتخاب خودکار'],...(alternatives?[['alternate','سروری غیر از آخرین تست']]:[])])
+    .concat(nodes.map(n=>[n.id,n.name+(n.sid===last?.sid?' · آخرین تست':'')])));
+  const records=(item.history||[]).slice(0,4).map(test=>
+    '<li><div><b>'+esc(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
+    (floatCheckRows(test)||'<small>'+esc(test.detail||'جزئیات این تست موجود نیست.')+'</small>')+'</li>').join('');
+  dialog('تست شناور '+ltr(item.ip),'<form class="host-form" id="float-test-form" data-fid="'+esc(item.fid)+'" data-ip="'+
+    esc(item.ip)+'" data-assigned="'+(item.assigned?'yes':'no')+'">'+
+    (item.assigned?'<p class="tip">تست روی سرور فعلی انجام می‌شود و تخصیص IP و DNS حفظ می‌شوند.</p>':'')+
+    '<label>سرور تست'+select('target',choices,item.assigned?nodes[0]?.id:'')+'</label>'+
+    floatCheckFields(selected)+'<small>اتصال در هر تست بررسی می‌شود. هر درخواست یک دور اجرا می‌شود.</small>'+
+    (nodes.length?'':'<p class="telemetry-warning">سرور سازگار برای این شناور پیدا نشد.</p>')+
+    '<div class="actions"><button class="primary" '+(nodes.length?'':'disabled')+'>ثبت تست</button>'+
+    btn('بستن','close')+'</div></form>'+
+    (records?'<h3>تست‌های اخیر</h3><ul class="float-test-log">'+records+'</ul>':''));
+}
+
+function floatRotateDialog(id,preview) {
+  const choices=preview.choices||[];
+  dialog('تعویض شناور '+ltr(cfg.nodes[id].name),'<form class="host-form" id="float-rotate-form" data-node="'+esc(id)+
+    '" data-current="'+esc(preview.ip)+'"><p>شناور فعلی <strong>'+ltr(preview.ip)+'</strong></p>'+
+    (choices.length?'<fieldset class="float-rotate-choices"><legend>شناور آزاد جایگزین</legend>'+choices.map((choice,index)=>
+      '<label><input type="radio" name="fid" value="'+esc(choice.id)+'"'+(index===0?' checked':'')+' required>'+
+      '<span><strong>'+ltr(choice.ip)+'</strong><small>'+esc(choice.name)+' · '+esc(choice.zone)+
+      (index===0?' · اولویت مخزن':'')+'</small>'+floatProofLabels(choice.tests,choice.quality)+'</span></label>').join('')+'</fieldset>':
+      '<p class="telemetry-warning">شناور آماده‌ای در منطقهٔ این سرور پیدا نشد.</p>')+
+    (choices.length?'<small>DNS پس از تخصیص شناور انتخابی تغییر می‌کند. شناور قبلی برای بازآزمایی رزرو می‌شود.</small>':'')+
+    '<div class="actions"><button class="primary" '+(choices.length?'':'disabled')+'>تأیید و تعویض</button>'+
+    btn('انصراف','close')+'</div></form>');
 }
 
 function floatingVerificationCard(items) {
   const phases={queued:'در صف تست','origin-release':'در انتظار آزادسازی از سرور قبلی',
     'origin-cleanup':'پاک‌سازی روی سرور قبلی','unassigned-new':'منتظر تخصیص',assigning:'در حال تخصیص یا آماده‌سازی تست دوم',
-    live:'در حال بررسی Live',detaching:'در حال آزادسازی',publishing:'بازگشت به مخزن',hold:'نیازمند بررسی',
+    live:'در حال بررسی Live','attached-check':'آماده‌سازی تست روی سرور فعلی',detaching:'در حال آزادسازی',publishing:'بازگشت به مخزن',hold:'نیازمند بررسی',
     'verify-delete':'حذف پس از دو تست قرمز','verify-delete-confirm':'در انتظار تأیید حذف'};
   if (!items.length) return '';
-  return card('شناورهای رزرو برای بررسی','<ul class="scan-ip-list">'+items.map(item=>
+  return card('صف بررسی شناورها','<ul class="scan-ip-list">'+items.map(item=>
     '<li class="scan-ip current '+(item.stage==='live'?'testing':'')+'"><span class="scan-status-dot"></span><div><strong>'+
-    ltr(item.ip)+'</strong><small>'+[item.originName?'مبدأ '+item.originName:'',item.nodeName?'تست روی '+item.nodeName:'']
+    ltr(item.ip)+'</strong><small>'+[item.originName?'مبدأ '+item.originName:'',item.nodeName?'تست روی '+item.nodeName:'',
+      (item.checks||[]).map(key=>floatChecks[key]?.[1]).join('، ')]
       .filter(Boolean).map(esc).join(' · ')+'</small></div>'+tag(phases[item.stage]||item.stage,'warn')+
     (item.stage==='queued' && item.next>data.time && !item.error?'<small class="scan-ip-time">نوبت بررسی '+date(item.next,false)+'</small>':'')+
     (item.networks?'<div class="scan-network-row">'+floatScanDots(item.networks)+'</div>':'')+
@@ -393,7 +468,7 @@ function floatScanCard() {
     return '<li class="scan-ip '+esc(r.answer)+'"><span class="scan-status-dot"></span><div><strong>'+ltr(r.ip)+
       '</strong><small>'+esc(r.nodeName)+' · '+ltr(r.loc)+(routeLabels[r.testRoute]?' · '+routeLabels[r.testRoute]:'')+
       '</small></div><div class="scan-ip-result">'+tag(...kind)+
-      '</div><div class="scan-network-row">'+floatScanDots(r.networks)+(actions?'<div class="scan-ip-actions">'+actions+'</div>':'')+'</div>'+
+      '</div><div class="scan-network-row">'+floatScanDots(r.networks)+floatCheckRows(r)+(actions?'<div class="scan-ip-actions">'+actions+'</div>':'')+'</div>'+
       '<small class="scan-ip-time">'+(r.createdAt?'ساخت '+date(r.createdAt,false)+' · ':'')+
       (r.skippedAt?'تست تازه انجام نشد · نتیجهٔ قبلی '+date(r.priorTestedAt):'تست '+date(r.testedAt))+
       (r.deletedAt?' · حذف '+date(r.deletedAt,false):'')+(r.detail && r.answer!=='review'?'<br>'+esc(r.detail):'')+
@@ -442,7 +517,7 @@ function floatScanForm(options) {
     '<div id="float-scan-target"></div><div class="fields">'+
     '<label>هدف IP سالم<input name="count" type="number" min="1" max="'+slots+'" value="1" required></label>'+
     '<label>سقف ساخت<input name="budget" type="number" min="1" max="'+slots+'" value="'+Math.min(20,slots)+'" required></label></div>'+
-    '<p class="tip">'+num(slots)+' جای خالی از سقف ۱۰۰. هر IP در یک دور، با اتصال و آپلود بررسی می‌شود. با ظرفیت آزاد هر دو مانیتورینگ، دو IP هم‌زمان بررسی می‌شوند. پس از جمع‌بندی، IPهای سالم و تأییدشده وارد مخزن می‌شوند.</p>'+
+    floatCheckFields(['upload'])+'<p class="tip">'+num(slots)+' جای خالی از سقف ۱۰۰. اتصال و گزینه‌های انتخابی در یک دور بررسی می‌شوند. با ظرفیت آزاد هر دو مانیتورینگ، دو IP هم‌زمان بررسی می‌شوند.</p>'+
     '<div class="actions"><button class="primary">بررسی و شروع</button>'+btn('انصراف','close')+'</div></form>');
   const form=$('#float-scan-form');
   form.elements.count.oninput=()=>{ form.elements.budget.min=form.elements.count.value||1; };
@@ -469,6 +544,7 @@ function stock() {
   const deleting=new Set(data.floatScan?.freeDeleting||[]);
   const verification=data.floatScan?.verification||{};
   const quality=data.floatScan?.quality||{};
+  const history=data.floatScan?.testHistory||{};
   const free=floats.filter((f)=>f.server===null && !f.blocked);
   const restricted=floats.filter((f)=>f.server!==null ? !(f.server>0) : f.blocked);
   const assigned=new Map();
@@ -503,14 +579,16 @@ function stock() {
       (item?'<div class="float-profile-strip"><span>'+(profile?.label?esc(profile.label):'کانفیگ تست انتخاب نشده')+
         (profile?.label?' · '+esc({off:'خاموش',audit:'فقط گزارش',release:'بازگشت سالم‌ها',delete:'بازگشت و حذف خودکار'}[profile.policy]||''):'')+
         '</span><div class="row">'+rotateFloatButton(item.id)+btn('کانفیگ تست','float-profile',item.id)+'</div></div>':'')+
-      lines(sorted,(ip)=>line(ip,fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
+      lines(sorted,(ip)=>line(ip,(fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
         tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)+
         (item && fresh && profile?.label && profile.policy!=='off' && !ip.blocked && !verification[ip.id] &&
           ip.name.startsWith(cfg.prefix) && !data.reviews?.[ip.id] ?
           btn('ثبت IP قبلی','float-mark-retired',item.id+'/'+ip.id):'')+
         (item && fresh && item.node.mode==='live' && !ip.blocked && !verification[ip.id] &&
           !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
-          btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : '')))+'</section>';
+          btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : ''))+
+        (history[ip.id]?.length?floatProofLabels(history[ip.id]) :'')+
+        (item && !ip.blocked?(verification[ip.id]?tag('در صف تست','warn'):btn('تست روی همین سرور','float-test-options',ip.id+'/both')):'')))+'</section>';
   }).join('');
   const orderedFree=[...data.pool,...free.filter(ip=>!eligible.has(ip.id))];
   const freeRows=orderedFree.map(ip=>{
@@ -521,14 +599,16 @@ function stock() {
     const status=pending?tag('رزرو برای تست','warn'):ready?tag('آمادهٔ تعویض','good'):
       quarantined?tag('قرنطینهٔ تست','warn'):tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن');
     const controls=deleting.has(ip.id)?tag('در انتظار تأیید حذف','warn'):
-      ((!pending && (ready || quarantined)?btn('بررسی و اسکن','float-pool-test',ip.id):'')+
+      ((!pending && (ready || quarantined)?floatTestShortcut(ip.id,'upload')+floatTestShortcut(ip.id,'download')+
+        btn('مقایسهٔ سرورها','float-test-options',ip.id+'/both'):'')+
       (deletable.has(ip.id)?btn('حذف IP','float-free-delete',ip.id,'danger'):''));
-    const samples=Object.values(verified?.metrics||{});
-    const latency=samples.length?Math.round(samples.reduce((sum,item)=>sum+item.latency,0)/samples.length):null;
+    const samples=Object.values(verified?.metrics||{}).map(item=>item.latency).filter(Number.isFinite);
+    const latency=samples.length?Math.round(samples.reduce((sum,value)=>sum+value,0)/samples.length):null;
     return '<li class="scan-ip '+(ready?'green':quarantined?'review':'')+'"><span class="scan-status-dot"></span><div><strong>'+
       ltr(ip.ip)+'</strong><small>'+ltr(ip.name)+' · '+ltr(ip.zone)+'</small></div><div class="scan-ip-result">'+
       status+(pending?'':reviewBadge(ip))+'</div>'+
       '<div class="scan-network-row">'+floatScanDots(verified?.networks)+'<div class="scan-ip-actions">'+controls+'</div></div>'+
+      '<div class="scan-network-row">'+floatProofLabels(history[ip.id],verified)+'</div>'+
       '<small class="scan-ip-time">'+(verified?.testedAt?'آخرین تست '+date(verified.testedAt)+' · '+esc(verified.nodeName):
         'هنوز نتیجه‌ای برای این IP ثبت نشده')+(latency===null?'':' · میانگین پینگ '+num(latency)+' ms')+
       (verified?.detail?'<br>'+esc(verified.detail):'')+'</small></li>';
@@ -1057,22 +1137,10 @@ async function safe(fn, button) {
     if (button) button.disabled = false;
   }
 }
-const stockTestRequests=new Set();
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-do]');
   if (!b) return;
   const { do: op, id } = b.dataset;
-  if (op==='float-pool-test') {
-    const item=data.inventory.floats.find(f=>String(f.id)===id);
-    if (!item || stockTestRequests.has(id) || !confirm('IP '+item.ip+' برای تست موقتاً از انتخاب تعویض خارج شود؟')) return;
-    stockTestRequests.add(id);
-    b.disabled=true;
-    api(op,{fid:item.id,ip:item.ip,confirm:true,revision:cfg.revision})
-      .then(result=>{ toast(result.message); return page==='stock'?load():null; })
-      .catch(error=>toast(error.message,true))
-      .finally(()=>{ stockTestRequests.delete(id); if (b.isConnected) b.disabled=false; });
-    return;
-  }
   safe(async () => {
     if (pages[op]) {
       if (page !== op) {
@@ -1094,10 +1162,12 @@ document.addEventListener('click', (e) => {
         floatScanForm(await api('float-scan-options'));
         break;
       case 'float-rotate-preview': {
-        const {ip}=await api(op,{id});
-        if (confirm('شناور '+ip+' روی '+cfg.nodes[id].name+' تعویض شود؟ بهترین IP آمادهٔ همان منطقه انتخاب می‌شود و IP قبلی روی سرور دیگری تست خواهد شد.')) {
-          await act('float-rotate-manual',{id,ip,confirm:true,revision:cfg.revision});
-        }
+        floatRotateDialog(id,await api(op,{id}));
+        break;
+      }
+      case 'float-test-options': {
+        const [fid,quick]=id.split('/');
+        floatTestDialog(await api(op,{fid:Number(fid)}),quick);
         break;
       }
       case 'float-verification-resume':
@@ -1342,7 +1412,8 @@ document.addEventListener('change', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target,
-    d = Object.fromEntries(new FormData(form));
+    formData=new FormData(form),
+    d = Object.fromEntries(formData);
   safe(async () => {
     if (form.dataset.telemetryPanel) {
       const status=form.querySelector('[role=status]');
@@ -1356,11 +1427,24 @@ document.addEventListener('submit', (e) => {
     }
     const formName=form.getAttribute('id')||'';
     if (formName==='float-scan-form') {
+      const checks=formData.getAll('checks');
+      if (!checks.length) throw Error('حداقل یکی از تست‌های آپلود، دانلود یا جیتر را انتخاب کنید.');
       if (confirm('برای رسیدن به '+d.count+' IP سالم، حداکثر '+d.budget+' شناور هزینه‌دار در '+d.loc+
         ' ساخته شود؟ بعد از رسیدن به هدف یا نزدیک شدن به پایان ساعت اول، فقط IPهای قرمزِ تأییدشدهٔ همین دور حذف می‌شوند.')) {
         floatScanOffset=0; floatHistoryOpen=false;
-        await act('float-scan-start',{...d,confirm:true});
+        await act('float-scan-start',{...d,checks,confirm:true});
       }
+      return;
+    }
+    if (formName==='float-test-form') {
+      const checks=formData.getAll('checks');
+      if (!checks.length) throw Error('حداقل یک آزمون Live را انتخاب کنید.');
+      await act('float-pool-test',{fid:Number(form.dataset.fid),ip:form.dataset.ip,checks,target:d.target,
+        assigned:form.dataset.assigned==='yes',confirm:true});
+      return;
+    }
+    if (formName==='float-rotate-form') {
+      await act('float-rotate-manual',{id:form.dataset.node,ip:form.dataset.current,fid:Number(d.fid),confirm:true});
       return;
     }
     if (formName==='float-profile-form') {

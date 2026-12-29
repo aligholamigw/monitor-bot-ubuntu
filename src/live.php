@@ -97,9 +97,12 @@ final class LiveResult
     public static function floatingScan(array $job,array $active,int $now,int $timeout): ?array
     {
         $workers=$active['workers'];
+        $requested=$active['checks']??FleetFloatScan::CHECKS;
         if (count($workers)!==count(self::FLOAT_NETWORKS) || array_diff(self::FLOAT_NETWORKS,$workers)
-            || !self::validJob($job,$active,$workers,FleetFloatScan::CHECKS,$now,$timeout,1)) { return null; }
+            || !self::validJob($job,$active,$workers,$requested,$now,$timeout,1)) { return null; }
         $states=array_fill_keys(self::FLOAT_NETWORKS,'unknown');
+        $expected=['connect',...$requested];
+        $probes=array_fill_keys($expected,$states);
         $seen=[];
         $metrics=[];
         foreach ($job['results']??[] as $r) {
@@ -110,15 +113,33 @@ final class LiveResult
             $seen[$worker]=true;
             $checks=[];
             foreach ($r['checks'] as $check) {
-                if (!is_array($check) || !in_array($check['name']??null,['connect','upload'],true)) { continue; }
+                if (!is_array($check) || !in_array($check['name']??null,$expected,true)) { continue; }
                 $name=$check['name'];
                 if (isset($checks[$name])) { return null; }
                 $checks[$name]=$check;
             }
-            $states[$worker]=self::floatNetworkState($r['summary']??'',$checks);
-            if ($states[$worker]==='green') {
-                $metrics[$worker]=['latency'=>(float)$checks['connect']['value'],'upload'=>(float)$checks['upload']['value']];
+            $summary=$r['summary']??null;
+            foreach ($expected as $name) {
+                $check=$checks[$name]??[];
+                $status=self::probeState($name,$check);
+                if ($name==='connect' && $status==='red' && (!in_array($summary,['down','blocked'],true)
+                    || !in_array($check['status']??null,['down','blocked'],true))) {
+                    $status='unknown';
+                }
+                $probes[$name][$worker]=$status;
+                if (in_array($status,['green','yellow'],true)) {
+                    $metrics[$worker][$name==='connect'?'latency':$name]=(float)$check['value'];
+                }
             }
+            $connect=$probes['connect'][$worker];
+            $statuses=array_column($probes,$worker);
+            $states[$worker]=match(true) {
+                $connect==='red'=>'red',
+                $connect==='unknown'=>'unknown',
+                in_array($summary,['ok','weak'],true) && count(array_keys($statuses,'green',true))===count($expected)
+                    && $summary!=='weak'=>'green',
+                default=>'yellow',
+            };
         }
         $main=array_intersect_key($states,array_flip(self::PRIMARY));
         $red=array_keys($states,'red',true);
@@ -126,10 +147,22 @@ final class LiveResult
         $answer=match(true) {
             $green===count($workers)=>'green',
             count($red)===count(self::PRIMARY) && !array_diff(self::PRIMARY,$red) && $green===2=>'red',
-            in_array('green',$main,true)=>'review',
+            in_array('green',$main,true) || in_array('green',array_intersect_key($probes['connect'],array_flip(self::PRIMARY)),true)=>'review',
             default=>'retry',
         };
-        return ['answer'=>$answer,'networks'=>$states,'metrics'=>$metrics];
+        return ['answer'=>$answer,'networks'=>$states,'metrics'=>$metrics,'probes'=>$probes];
+    }
+
+    private static function probeState(string $name,array $check): string
+    {
+        $status=$check['status']??null;
+        $detail=is_string($check['detail']??null)?$check['detail']:'';
+        if (preg_match('/rate.limit|quota|worker.offline|limit.exceeded|job.expired/i',$detail)) { return 'unknown'; }
+        if (in_array($status,['down','blocked','error','timeout'],true)) { return 'red'; }
+        $value=$check['value']??null;
+        if (!in_array($status,['ok','weak'],true) || !is_numeric($value) || !is_finite((float)$value)
+            || (float)$value<0 || (in_array($name,['upload','download'],true) && (float)$value<=0)) { return 'unknown'; }
+        return $status==='weak'?'yellow':'green';
     }
 
     private static function floatNetworkState(mixed $summary,array $checks): string
@@ -425,7 +458,7 @@ trait LiveOperations
             if (isset($this->config['fleet_key'])) {
                 $answer=$scan['answer']??FleetReview::verdict($verdict,$job);
                 $detail=match($answer) {
-                    'review'=>'حداقل یک شبکهٔ اصلی سبز است. تأیید دستی یا بازآزمایی در دسترس است.',
+                    'review'=>'اتصال روی شبکهٔ اصلی برقرار است و نتیجهٔ تست‌ها ترکیبی است.',
                     'retry'=>$scan?'شبکه‌های اصلی نتیجهٔ سبز تأییدشده ندارند.':($verdict===LiveVerdict::Inconclusive?$reason:
                         'نتیجهٔ پنج شبکه با معیار تأیید سلامت یا فیلتری منطبق نبود.'),
                     default=>null,
@@ -434,7 +467,7 @@ trait LiveOperations
                 $db=new FleetStore($this->config);
                 $networks=$scan['networks']??null;
                 $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,
-                    'detail'=>$detail,'route'=>$route,'networks'=>$networks,'metrics'=>$scan['metrics']??null]);
+                    'detail'=>$detail,'route'=>$route,'networks'=>$networks,'metrics'=>$scan['metrics']??null,'probes'=>$scan['probes']??null]);
                 Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
                     'route'=>$route,'detail'=>$detail,'networks'=>$networks]);
             }
@@ -702,7 +735,7 @@ trait LiveOperations
                 } else {
                     $job = $this->api->liveJob($a['job_id'], $a['backup'] ?? false);
                     if (($job['status'] ?? '') === 'done') {
-                        if (($a['purpose']??null)==='floating' && ($a['checks']??null)===FleetFloatScan::CHECKS) {
+                        if (($a['purpose']??null)==='floating' && isset($a['checks'])) {
                             $scan=LiveResult::floatingScan($job,$a,$now,$this->config['live_job_timeout']);
                             $this->liveFinished(LiveVerdict::Inconclusive,$now,'هویت یا دادهٔ تست Live قابل تأیید نبود.',$job,$slot,$scan);
                             return;
@@ -844,7 +877,7 @@ trait LiveOperations
             $awaiting++;
         }
         $proven=0;
-        $intent=['purpose'=>'floating','ip'=>null,'checks'=>FleetFloatScan::CHECKS];
+        $intent=['purpose'=>'floating','ip'=>null,'checks'=>$run['checks']??FleetFloatScan::CHECKS];
         while ($proven<$room+$awaiting && ($selection=$this->liveRoute($intent,$now,$excluded,true))) {
             $excluded[]=$selection[0];
             $proven++;

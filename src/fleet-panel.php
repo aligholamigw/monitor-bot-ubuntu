@@ -197,16 +197,37 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='float-test-options') {
+            $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+            $inventory=$db->get('inventory');
+            $f=array_column($inventory['floats']??[],null,'id')[$fid]??null;
+            ensureFleet($f && !$f['blocked'],'شناور در فهرست پیدا نشد. فهرست را بازخوانی کنید.');
+            $servers=array_column($inventory['servers']??[],null,'id');
+            $nodes=[];
+            foreach ($c['nodes'] as $nodeId=>$node) {
+                if ($f['server']!==null) {
+                    if ($node['serverId']!==$f['server']) { continue; }
+                } elseif ($node['mode']!=='live' || $node['user']!=='root' || ($servers[$node['serverId']]['zone']??null)!==$f['zone']) {
+                    continue;
+                }
+                $nodes[]=['id'=>$nodeId,'sid'=>$node['serverId'],'name'=>$node['name']];
+            }
+            $history=FleetFloatScan::testHistory($db,['floats'=>[$f]])[$fid]??[];
+            $last=$history[0]??(FleetFloatScan::quality($db,['floats'=>[$f]])[$fid]??null);
+            return ['fid'=>$fid,'ip'=>$f['ip'],'assigned'=>$f['server']!==null,'nodes'=>$nodes,'history'=>$history,'last'=>$last];
+        }
         if ($action==='float-pool-test') {
             $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
             ensureFleet(($d['confirm']??false)===true && $fid!==false && $fid>0 && is_string($d['ip']??null),
                 'تأیید و شناسهٔ شناور لازم است.');
-            (new FleetFloatScan($db,$api))->submitPoolCheck($fid,$d['ip'],time());
+            ensureFleet(is_string($d['target']??''),'سرور تست نامعتبر است.');
+            (new FleetFloatScan($db,$api))->submitPoolCheck($fid,$d['ip'],time(),FleetFloatScan::checks($d['checks']??null),
+                $d['target']??'',($d['assigned']??false)===true);
             return ['message'=>'IP در صف بررسی قرار گرفت. نتیجه روی کارت آن نمایش داده می‌شود.'];
         }
         if ($action==='float-rotate-preview') {
             ensureFleet((bool)$n,'سرور در پایش ثبت نشده است.');
-            return ['ip'=>(new FleetEngine($db,$api))->manualCurrent($id,$n)];
+            return (new FleetEngine($db,$api))->manualChoices($id,$n);
         }
         if ($action==='float-scan-options') {
             $catalog=new FleetCatalog($db);
@@ -256,7 +277,7 @@ final class FleetPanel {
                 $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
                 $budget=filter_var($d['budget']??$d['count']??0,FILTER_VALIDATE_INT);
                 $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
-                    0,time(),$budget===false?0:$budget);
+                    0,time(),$budget===false?0:$budget,FleetFloatScan::checks($d['checks']??null));
                 return ['message'=>'اسکن شناور ثبت شد.'];
             });
         }
@@ -319,10 +340,12 @@ final class FleetPanel {
             ensureFleet($db->settings()['revision']===$c['revision'] && (int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
             $move=null;
             if ($action==='float-rotate-manual') {
-                ensureFleet($n && ($d['confirm']??false)===true && is_string($d['ip']??null),'تأیید تعویض و IP فعلی لازم است.');
+                $selected=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+                ensureFleet($n && ($d['confirm']??false)===true && is_string($d['ip']??null) && $selected!==false && $selected>0,
+                    'انتخاب شناور و تأیید تعویض لازم است.');
                 $effective=FleetStore::applyCdn($base,$c);
                 $engine=new FleetEngine($db,$this->providedApi??new FleetApi($c,$effective));
-                try { $engine->manualRotate($id,$n,$d['ip']); }
+                try { $engine->manualRotate($id,$n,$d['ip'],$selected); }
                 catch (Throwable $failure) {
                     if (empty($db->get('job:'.$id)['manual'])) { throw $failure; }
                     Diagnostics::write($base,'fleet.manual_rotate_pending',Diagnostics::error($failure)+['node'=>$n['name']]);

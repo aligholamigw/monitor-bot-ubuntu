@@ -45,11 +45,11 @@ final class FleetReview
         return [['purpose'=>'floating','ip'=>$row['ip'],'domain'=>null,'fid'=>$row['fid'],'ticket'=>$row['ticket']],$entry['source']];
     }
 
-    public function matched(array $link,array $node,array $state,int $now): ?array
+    public function matched(array $link,array $node,array $state,int $now,bool $requireHealthy=true): ?array
     {
-        if ($node['mode']!=='live' || $link['sid']!==$node['serverId'] || $node['dns']!==$link['dns']
+        if (($requireHealthy && $node['mode']!=='live') || $link['sid']!==$node['serverId'] || $node['dns']!==$link['dns']
             || $link['hostPin']!==hash('sha256',$node['hostKey']) || FleetEngine::domainAwaiting($node,$state)
-            || ($state['signal']??'')!=='healthy' || ($state['at']??0)<$now-90 || empty($state['ip'])
+            || ($requireHealthy && (($state['signal']??'')!=='healthy' || ($state['at']??0)<$now-90)) || empty($state['ip'])
             || $this->db->get('reboot:'.$link['node']) || $this->db->get('job:'.$link['node'])) { return null; }
         foreach (['p1','p2'] as $panel) {
             $entry=(new FleetCatalog($this->db))->read($panel)['entries'][$link['entry']]??null;

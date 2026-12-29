@@ -96,7 +96,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
     'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','free-delete',
     'verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
-    'verify-pool-double'] as $case) {
+    'verify-pool-double','selectable-checks','assigned-readonly','alternate-checks','manual-selection'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
         if (in_array($case,['parallel-cdn','live-fallback','two-monitors','verify-pool-double'],true)) {
@@ -130,6 +130,108 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if ($case==='selectable-checks') {
+                $scanner->start('x',array_key_first($entries),'fsn1',1,0,$now,1,['download','jitter']);
+                foreach ([0,16,32,48] as $offset) { $advance($now+$offset); }
+                step($app,$live,$now+55);
+                check($live->liveRequests[0]['checks']===['download','jitter'] && $live->liveRequests[0]['rounds']===1,
+                    'paid scan sent a check other than the selected profile');
+                foreach ($live->jobs['job-1']['results'][0]['checks'] as &$probe) {
+                    if ($probe['name']==='download') { $probe['status']='error'; }
+                }
+                unset($probe);
+                step($app,$live,$now+67);
+                $advance($now+69);
+                $advance($now+75);
+                $item=$scanner->view()['results'][0];
+                check($item['answer']==='review' && count(array_keys($item['probes']['download'],'red',true))===1
+                    && count(array_keys($item['probes']['jitter'],'green',true))===5 && !isset($item['probes']['upload']),
+                    'download failure lost its independent result or included unchecked upload');
+                return;
+            }
+            if (in_array($case,['assigned-readonly','alternate-checks','manual-selection'],true)) {
+                $count=$case==='manual-selection'?3:1;
+                for ($i=0;$i<$count;$i++) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                }
+                foreach ($provider->floating as $fid=>&$f) { $f['name']='Monitor-'.$fid; }
+                unset($f);
+                if ($case==='manual-selection') {
+                    $provider->floating[55]['server']=7;
+                    $provider->records['relay.example.org']=['id'=>'record','content'=>'1.1.1.2','ttl'=>60];
+                    $engine=new FleetEngine($db,$provider);
+                    $preview=$engine->manualChoices('x',$cfg['nodes']['x']);
+                    check(array_column($preview['choices'],'id')===[56,57],'preview omitted compatible replacements');
+                    $provider->floating[57]['server']=9;
+                    try {
+                        $engine->manualRotate('x',$cfg['nodes']['x'],'1.1.1.2',57);
+                        throw new RuntimeException('rotation silently substituted another IP');
+                    } catch (FleetError) {}
+                    check(!$provider->assignments && !$provider->dnsChanges,'preview replay mutated DNS after a candidate was taken');
+                    $provider->floating[57]['server']=null;
+                    $engine->manualRotate('x',$cfg['nodes']['x'],'1.1.1.2',57);
+                    check($provider->assignments===[[57,7]] && $provider->dnsChanges===[['relay.example.org','1.1.1.4']],
+                        'manual rotation ignored the selected replacement');
+                    return;
+                }
+                $assigned=$case==='assigned-readonly';
+                if ($assigned) {
+                    $provider->floating[55]['server']=7;
+                    $provider->records['relay.example.org']=['id'=>'record','content'=>'1.1.1.2','ttl'=>60];
+                } else {
+                    $cfg['nodes']['y']=array_replace($cfg['nodes']['x'],['name'=>'other','serverId'=>8,
+                        'dns'=>'other.example.org','hosts'=>['p1:other.example.org']]);
+                    $db->saveSettings($cfg);
+                    $provider->cfg=$db->settings();
+                    $provider->additionalServers[]=['id'=>8,'name'=>'other','ip'=>'8.8.4.4','zone'=>'eu','status'=>'running'];
+                    $provider->records['other.example.org']=['id'=>'other','content'=>'8.8.4.4','ttl'=>60];
+                    $entries+=FleetCatalog::parse('vless://fixture2@other.example.org:2053?type=ws&host=other-origin.example.org#Other','p1');
+                    $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>$now]));
+                    $before=['ip'=>'1.1.1.2','sid'=>7,'checks'=>['upload'],'nodeName'=>'test','testedAt'=>$now-60,
+                        'probes'=>['upload'=>array_fill_keys(LiveResult::FLOAT_NETWORKS,'green')]];
+                    $db->sql('INSERT INTO float_check_history VALUES(?,?,?,?)',[55,'prior',$now-60,json_encode($before,JSON_THROW_ON_ERROR)]);
+                }
+                $db->set('inventory',$provider->inventory());
+                $panel=new FleetPanel($db,$provider);
+                $options=$panel->run('float-test-options',['fid'=>55]);
+                check($options['assigned']===$assigned && count($options['nodes'])===($assigned?1:2),'incorrect test targets in popup');
+                $provider->steps=[];
+                $panel->run('float-pool-test',['fid'=>55,'ip'=>'1.1.1.2','checks'=>$assigned?['upload','download']:['download'],
+                    'assigned'=>$assigned,'target'=>$assigned?'':'alternate','confirm'=>true]);
+                $refresh=function(int $at) use ($db,$fresh,$assigned): void {
+                    $fresh($at);
+                    $feed=$db->get('feed:p1');
+                    if ($assigned) {
+                        $db->set('state:x',['at'=>$at,'ip'=>'1.1.1.2','signal'=>'pattern']);
+                        $feed['data']['configs'][0]['entry_ip']='1.1.1.2';
+                    } else {
+                        $db->set('state:y',['at'=>$at,'ip'=>'8.8.4.4','signal'=>'healthy']);
+                        $feed['data']['configs'][]=['address'=>'other.example.org','port'=>2053,'source_id'=>1,'enabled'=>true,
+                            'entry_ip'=>'8.8.4.4','name'=>'Other'];
+                    }
+                    $db->set('feed:p1',$feed);
+                };
+                foreach ([0,5,10,15] as $delta) { $refresh($now+$delta); $scanner->advance($now+$delta); }
+                step($app,$live,$now+16);
+                check(count($live->liveRequests)===1 && $live->liveRequests[0]['checks']===($assigned?['upload','download']:['download'])
+                    && str_contains($live->jobs['job-1']['_source'],$assigned?'@1.1.1.2:2053':'other-origin.example.org'),
+                    'test used the wrong profile or server');
+                step($app,$live,$now+28);
+                foreach ([29,35,41] as $delta) { $refresh($now+$delta); $scanner->advance($now+$delta); }
+                $history=FleetFloatScan::testHistory($db,$provider->inventory())[55];
+                check($history[0]['answer']==='green' && $history[0]['sid']===($assigned?7:8)
+                    && count(array_keys($history[0]['probes']['download'],'green',true))===5 && !$provider->dnsChanges,
+                    'read-only or alternate result was not stored with its exact server');
+                if ($assigned) {
+                    check(!$provider->steps && $provider->floating[55]['server']===7 && !$db->get('used'),
+                        'in-place Live check modified the active IP');
+                } else {
+                    check($provider->assignments===[[55,8]] && $provider->floating[55]['server']===null
+                        && $history[1]['sid']===7 && $history[1]['checks']===['upload'],
+                        'alternate test reused the old server or dropped the older proof');
+                }
+                return;
+            }
             if ($case==='verify-pool-double') {
                 foreach ([55,56] as $fid) {
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);

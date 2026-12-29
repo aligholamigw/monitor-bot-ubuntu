@@ -30,7 +30,11 @@ final class FleetStore {
             CREATE INDEX IF NOT EXISTS float_filter_history_date ON float_filter_history(detected_at DESC);
             CREATE INDEX IF NOT EXISTS float_filter_history_ip ON float_filter_history(ip);
             CREATE TABLE IF NOT EXISTS float_scan_results(fid INTEGER PRIMARY KEY, at INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS float_scan_results_date ON float_scan_results(at DESC);");
+            CREATE INDEX IF NOT EXISTS float_scan_results_date ON float_scan_results(at DESC);
+            CREATE TABLE IF NOT EXISTS float_check_history(
+                fid INTEGER NOT NULL,ticket TEXT NOT NULL,at INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(fid,ticket)
+            );
+            CREATE INDEX IF NOT EXISTS float_check_history_date ON float_check_history(fid,at DESC);");
     }
     public function sql(string $sql, array $values=[]): PDOStatement {
         $q=$this->db->prepare($sql); $q->execute($values); return $q;
