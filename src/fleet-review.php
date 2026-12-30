@@ -72,6 +72,11 @@ final class FleetReview
             && $server['ip']!==$ip && (!empty($row['manual']) ||
                 ($api->cfg['prefix']!=='' && str_starts_with($f['name'],$api->cfg['prefix']))),'تخصیص شناور تغییر کرده است.');
         ensureFleet($ip!==$state['ip'] && $api->record($node)['content']===$state['ip'],'آدرس فعال تغییر کرده است.');
+        if (!empty($row['attachedGreen'])) {
+            $assigned=array_filter($inv['floats'],static fn($float)=>$float['server']===$server['id'] && !$float['blocked']);
+            ensureFleet($state['ip']===$server['ip'] || in_array($state['ip'],array_column($assigned,'ip'),true),
+                'IP فعلی دامنه روی همین سرور تأیید نشد.');
+        }
         foreach ($api->cfg['nodes'] as $id=>$other) {
             $job=$this->db->get('job:'.$id);
             ensureFleet(!in_array($ip,[$job['old']??'',$job['new']??'',$this->db->get('state:'.$id)['ip']??''],true),'شناور در حال استفاده است.');
@@ -150,8 +155,44 @@ final class FleetReview
         ensureFleet(empty($existing['id']),'این آدرس از قبل به‌عنوان IP قبلی ثبت شده است.');
         $this->unused(['fid'=>$fid,'ip'=>$ip,'name'=>$f['name']],$node,$state);
         $this->api->checkUnused($ip);
-        $db->set('retired:'.$ip,['id'=>$id,'sid'=>$node['serverId'],'dns'=>$node['dns'],'fid'=>$fid,'at'=>time()-3600]);
+        $now=time();
+        $at=$now-3600;
+        $db->db->beginTransaction();
+        try {
+            $db->set('retired:'.$ip,['id'=>$id,'sid'=>$node['serverId'],'dns'=>$node['dns'],'fid'=>$fid,'at'=>$at]);
+            (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,[
+                'previousFid'=>$fid,'old'=>$ip,'oldName'=>$f['name'],'new'=>$state['ip'],'retiredAt'=>$at,
+            ],$now);
+            $db->db->commit();
+        } catch (Throwable $failure) {
+            $db->db->rollBack();
+            throw $failure;
+        }
         $db->event($node['name'],'float-retired',$ip.' • با تأیید مدیر برای بازآزمایی ثبت شد.',false);
+    }
+
+    public function releaseAttachedGreen(string $id,array $node,array $float,string $active,int $now): bool
+    {
+        $db=$this->db;
+        $fid=$float['id'];
+        $ip=$float['ip'];
+        $review=$db->get('reviews')[$fid]??[];
+        $prefix=$this->api->cfg['prefix'];
+        if ($node['mode']!=='live' || $node['user']!=='root' || !App::publicIPv4($active) || $ip===$active
+            || $float['server']!==$node['serverId'] || $float['blocked'] || $prefix==='' || !str_starts_with($float['name'],$prefix)
+            || FleetFloatScan::isTemporary($float['name'])
+            || !in_array(FleetFloatScan::retiredPolicy($db,$id,'off'),['release','delete'],true)
+            || in_array($review['stage']??null,['checking','pending','hold'],true)
+            || isset($db->get('float-verification-queue')[$fid]) || isset($db->get('float-free-deletes')[$fid])
+            || isset(FleetFloatScan::verificationInbox($db)[$fid])
+            || in_array($fid,array_column(FleetFloatScan::activeVerifications($db),'fid'),true)
+            || !in_array($db->get('used')[$ip]??null,[null,$id],true)
+            || $db->get('job:'.$id) || $db->get('reboot:'.$id)) { return false; }
+        $row=['id'=>$id,'fid'=>$fid,'ip'=>$ip,'name'=>$float['name'],'attachedGreen'=>true,'delete'=>false,
+            'link'=>['sid'=>$node['serverId'],'dns'=>$node['dns'],'hostPin'=>hash('sha256',$node['hostKey'])]];
+        $this->beginUnassign($row,$node,['ip'=>$active],$now);
+        $db->event($node['name'],'float-release-request',$ip.' • پس از تست سبز، فرایند بازگشت به مخزن شروع شد.',false);
+        return true;
     }
 
     // Never repeat a provider mutation after a timeout. Resolve its outcome by reading inventory.
@@ -226,6 +267,22 @@ final class FleetReview
                 || isset($active[$fid]) || isset($queued[$fid]['retiredAt']) || FleetFloatScan::isTemporary($float['name'])
                 || in_array($row['stage']??null,['pending','hold'],true)
                 || (($row['stage']??null)==='checking' && ($row['at']??0)>$now-600)) { continue; }
+            $dns=$db->get('dns:'.$id);
+            $knownActive=($dns['domain']??null)===$node['dns'] && ($dns['ip']??null)===$ip && ($dns['at']??0)>=$now-90;
+            if (!$knownActive && !isset($queued[$fid]) && in_array(FleetFloatScan::retiredPolicy($db,$id,'off'),['release','delete'],true)
+                && $cfg['prefix']!=='' && str_starts_with($float['name'],$cfg['prefix'])) {
+                $payload=$db->sql('SELECT payload FROM float_check_history WHERE fid=? AND at BETWEEN ? AND ?
+                    ORDER BY at DESC,rowid DESC LIMIT 1',[$fid,$now-3600,$now])->fetchColumn();
+                $proof=is_string($payload)?json_decode($payload,true,16,JSON_THROW_ON_ERROR):[];
+                if (($proof['ip']??null)===$ip && ($proof['inPlace']??null)===$sid && ($proof['answer']??null)==='green') {
+                    try {
+                        $current=$this->api->record($node)['content'];
+                        if ($this->releaseAttachedGreen($id,$node,$float,$current,$now)) { return true; }
+                    } catch (Throwable $failure) {
+                        Diagnostics::write($db->base,'fleet.review_error',['ip'=>$ip]+Diagnostics::error($failure));
+                    }
+                }
+            }
             $old=$db->get('retired:'.$ip);
             $at=($old['id']??null)===$id && ($old['sid']??null)===$sid && ($old['dns']??null)===$node['dns']
                 && ($old['fid']??null)===$fid?(int)($old['detectedAt']??$old['at']??0):0;

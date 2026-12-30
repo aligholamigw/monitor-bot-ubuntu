@@ -103,7 +103,8 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
     'verify-retired-delete-retry','verify-retired-unstable','verify-retired-second-green',
-    'verify-pool-double','verify-pool-busy','verify-scan-leftover','selectable-checks','assigned-readonly','alternate-checks','manual-selection',
+    'verify-pool-double','verify-pool-busy','verify-scan-leftover','verify-queue-same-batch','selectable-checks',
+    'assigned-readonly','assigned-green-release','assigned-green-backfill','alternate-checks','manual-selection',
     'automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct','new-scan-direct',
     'retired-edge-direct','retired-edge-audit','batch-retest-direct'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
@@ -269,7 +270,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     'download failure lost its independent result or included unchecked upload');
                 return;
             }
-            if (in_array($case,['assigned-readonly','alternate-checks','manual-selection'],true)) {
+            if (in_array($case,['assigned-readonly','assigned-green-release','assigned-green-backfill','alternate-checks','manual-selection'],true)) {
                 $count=$case==='manual-selection'?3:1;
                 for ($i=0;$i<$count;$i++) {
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
@@ -294,10 +295,13 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                         'manual rotation ignored the selected replacement');
                     return;
                 }
-                $assigned=$case==='assigned-readonly';
+                $assigned=str_starts_with($case,'assigned-');
+                $activeAssigned=$case==='assigned-readonly';
                 if ($assigned) {
                     $provider->floating[55]['server']=7;
-                    $provider->records['relay.example.org']=['id'=>'record','content'=>'1.1.1.2','ttl'=>60];
+                    $provider->records['relay.example.org']=['id'=>'record','content'=>$activeAssigned?'1.1.1.2':'1.1.1.1','ttl'=>60];
+                    $db->set('float-profiles',['x'=>['node'=>'x','entry'=>array_key_first($entries),'policy'=>'delete',
+                        'sid'=>7,'dns'=>'relay.example.org','hostPin'=>hash('sha256','pin')]]);
                 } else {
                     $cfg['nodes']['y']=array_replace($cfg['nodes']['x'],['name'=>'other','serverId'=>8,
                         'dns'=>'other.example.org','hosts'=>['p1:other.example.org']]);
@@ -312,19 +316,31 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     $db->sql('INSERT INTO float_check_history VALUES(?,?,?,?)',[55,'prior',$now-60,json_encode($before,JSON_THROW_ON_ERROR)]);
                 }
                 $db->set('inventory',$provider->inventory());
+                if ($case==='assigned-green-backfill') {
+                    $prior=['ip'=>'1.1.1.2','sid'=>7,'inPlace'=>7,'answer'=>'green','testedAt'=>$now-60];
+                    $db->sql('INSERT INTO float_check_history VALUES(?,?,?,?)',[55,'prior',$now-60,json_encode($prior,JSON_THROW_ON_ERROR)]);
+                    $provider->steps=[];
+                    $reviews=new FleetReview($db,$provider);
+                    $reviews->maintain($now);
+                    check($provider->steps===['unassign'],'a recent successful test did not start safe release of the extra IP');
+                    $reviews->maintain($now+11);
+                    check($provider->steps===['unassign','cleanup'] && $db->get('float-review-history')[0]['action']==='released'
+                        && !$live->liveRequests && !$provider->dnsChanges,'existing proof was not used to return the spare to the pool');
+                    return;
+                }
                 $panel=new FleetPanel($db,$provider);
                 $options=$panel->run('float-test-options',['fid'=>55]);
                 check($options['assigned']===$assigned && count($options['nodes'])===($assigned?1:2),'incorrect test targets in popup');
                 $provider->steps=[];
                 $panel->run('float-pool-test',['fid'=>55,'ip'=>'1.1.1.2','checks'=>$assigned?['upload','download']:['download'],
                     'assigned'=>$assigned,'target'=>$assigned?'':'alternate','confirm'=>true]);
-                $refresh=function(int $at) use ($db,$fresh,$assigned): void {
+                $refresh=function(int $at) use ($db,$fresh,$assigned,$activeAssigned): void {
                     $fresh($at);
                     $feed=$db->get('feed:p1');
-                    if ($assigned) {
+                    if ($activeAssigned) {
                         $db->set('state:x',['at'=>$at,'ip'=>'1.1.1.2','signal'=>'pattern']);
                         $feed['data']['configs'][0]['entry_ip']='1.1.1.2';
-                    } else {
+                    } elseif (!$assigned) {
                         $db->set('state:y',['at'=>$at,'ip'=>'8.8.4.4','signal'=>'healthy']);
                         $feed['data']['configs'][]=['address'=>'other.example.org','port'=>2053,'source_id'=>1,'enabled'=>true,
                             'entry_ip'=>'8.8.4.4','name'=>'Other'];
@@ -346,14 +362,47 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 check($history[0]['answer']==='green' && $history[0]['sid']===($assigned?7:8)
                     && count(array_keys($history[0]['probes']['download'],'green',true))===5 && !$provider->dnsChanges,
                     'read-only or alternate result was not stored with its exact server');
-                if ($assigned) {
+                if ($activeAssigned) {
                     check(!$provider->steps && $provider->floating[55]['server']===7 && !$db->get('used'),
                         'in-place Live check modified the active IP');
+                } elseif ($assigned) {
+                    check($provider->steps===['unassign'] && !empty($db->get('used')['1.1.1.2']),
+                        'green spare did not start release or was made selectable before cleanup');
+                    (new FleetReview($db,$provider))->maintain($now+50);
+                    check($provider->steps===['unassign','cleanup'] && !$db->get('used') && !$provider->dnsChanges
+                        && array_column(FleetEngine::pool($db->get('inventory'),'Monitor-',[]),'id')===[55],
+                        'green spare was not returned to the ready pool after cleanup');
                 } else {
                     check($provider->assignments===[[55,8]] && $provider->floating[55]['server']===null
                         && $history[1]['sid']===7 && $history[1]['checks']===['upload'],
                         'alternate test reused the old server or dropped the older proof');
                 }
+                return;
+            }
+            if ($case==='verify-queue-same-batch') {
+                foreach ([55,56,57] as $fid) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                    if ($fid===56) { $provider->floating[$fid]['name']='Monitor-Ready'; }
+                }
+                $db->set('inventory',$provider->inventory());
+                $db->set('used',['1.1.1.2'=>FleetFloatScan::VERIFY_RESERVATION]);
+                $db->set('float-scan',['stage'=>'scanning','batch'=>'ongoing','remaining'=>1,'goal'=>2,'green'=>0,
+                    'lanes'=>[$provider->floating[57]['name']=>['stage'=>'hold','fid'=>57,'name'=>$provider->floating[57]['name']]]]);
+                foreach ([55=>'retry',56=>'green'] as $fid=>$answer) {
+                    $float=$provider->floating[$fid];
+                    $history=['fid'=>$fid,'ip'=>$float['ip'],'name'=>$float['name'],'answer'=>$answer,
+                        'batch'=>'ongoing','sid'=>7,'testedAt'=>$now-60];
+                    $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[$fid,$now-60,json_encode($history,JSON_THROW_ON_ERROR)]);
+                    $scanner->submitPoolCheck($fid,$float['ip'],$now);
+                }
+                $db->set('float-scan-requests',[56=>['kind'=>'retest','next'=>$now,'testedAt'=>$now-61]]);
+                $scanner->submitPoolCheck(57,$provider->floating[57]['ip'],$now);
+                foreach ([0,5,10,15] as $delta) { $fresh($now+$delta); $scanner->advance($now+$delta); }
+                step($app,$live,$now+17);
+                check($provider->assignments===[[55,7]] && $live->createRoutes===[false]
+                    && !isset($db->get('float-scan-requests')[56]),'a completed address was blocked by the ongoing batch or obsolete request');
+                check(!empty($scanner->view()['verification'][57]['error']),
+                    'an unfinished scan lane became eligible for a second test');
                 return;
             }
             if (in_array($case,['verify-pool-double','verify-pool-busy'],true)) {

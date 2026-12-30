@@ -5,22 +5,26 @@ require dirname(__DIR__).'/src/bootstrap.php';
 umask(0077);
 [$base]=application();
 $db=new FleetStore($base);
+$nextTask=0;
 while (true) {
     $started=microtime(true);
     try {
-        $db->locked(function() use ($db,$base) {
+        $db->locked(function() use ($db,$base,&$nextTask) {
             $config=$db->settings();
             $engine=new FleetEngine($db,new FleetApi($config,FleetStore::applyCdn($base,$config)));
             $now=time();
             if (!$engine->watchReboots($now) && !$engine->maintainPasarGuard($now)) {
-                $engine->maintainFloating($now);
-                if (time()-$now<2) {
-                    try { (new FleetReview($db,$engine->api))->maintain(time()); }
-                    catch (Throwable $e) { Diagnostics::write($base,'fleet.review_worker',Diagnostics::error($e)); }
-                    if (time()-$now<2) {
-                        try { (new FleetFloatScan($db,$engine->api))->advance(time()); }
-                        catch (Throwable $e) { Diagnostics::write($base,'fleet.scan_worker',Diagnostics::error($e)); }
-                    }
+                $tasks=[
+                    'fleet.floating_sync_error'=>fn()=>$engine->maintainFloating(time()),
+                    'fleet.review_worker'=>fn()=>(new FleetReview($db,$engine->api))->maintain(time()),
+                    'fleet.scan_worker'=>fn()=>(new FleetFloatScan($db,$engine->api))->advance(time()),
+                ];
+                $ordered=array_slice($tasks,$nextTask,null,true)+array_slice($tasks,0,$nextTask,true);
+                $nextTask=($nextTask+1)%count($tasks);
+                foreach ($ordered as $event=>$task) {
+                    try { $task(); }
+                    catch (Throwable $e) { Diagnostics::write($base,$event,Diagnostics::error($e)); }
+                    if (time()-$now>=2) { break; }
                 }
             }
         });

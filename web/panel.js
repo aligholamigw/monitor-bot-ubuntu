@@ -398,12 +398,13 @@ function floatTestDialog(item) {
   const choices=Object.fromEntries(modeChoices.concat(nodes.map(n=>
     [n.id,n.name+(n.automatic===false && !item.assigned?' · فقط انتخاب دستی':'')+(n.sid===last?.sid?' · آخرین تست':'')])));
   const records=(item.history||[]).slice(0,4).map(test=>
-    '<li><div><b>'+copyValue(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
+    '<li><div><b>'+copyValue(test.nodeName)+'</b><small>'+
+    (test.retiredAttempt?'نوبت '+num(test.retiredAttempt)+' · ':'')+date(test.testedAt)+'</small></div>'+
     (test.monitorNetworks?floatScanDots(test.monitorNetworks):'')+
     (floatCheckRows(test)||'<small>'+esc(test.detail||'جزئیات این تست موجود نیست.')+'</small>')+'</li>').join('');
   dialog('تست شناور '+ltr(item.ip),'<form class="host-form" id="float-test-form" data-fid="'+esc(item.fid)+'" data-ip="'+
     esc(item.ip)+'" data-assigned="'+(item.assigned?'yes':'no')+'">'+
-    (item.assigned?'<p class="tip">تست روی سرور فعلی انجام می‌شود و تخصیص IP و DNS حفظ می‌شوند.</p>':'')+
+    (item.assigned?'<p class="tip">تست روی همین سرور انجام می‌شود. در حالت بازگشت خودکار، IP اضافی با نتیجهٔ کاملاً سبز و پس از بررسی DNS به مخزن برمی‌گردد.</p>':'')+
     (!item.assigned && last?.nodeName?'<small>آخرین تست روی '+copyValue(last.nodeName)+' · '+date(last.testedAt)+'</small>':'')+
     '<label>سرور تست'+select('target',choices,item.assigned?nodes[0]?.id:'')+'</label>'+
     floatCheckFields(selected)+'<small>اتصال در هر تست بررسی می‌شود. هر درخواست یک دور اجرا می‌شود.</small>'+
@@ -427,11 +428,18 @@ function floatRotateDialog(id,preview) {
     btn('انصراف','close')+'</div></form>');
 }
 
+function retiredCheckTimes(item) {
+  if (!item?.retiredAt) return '';
+  const second=item.retiredAttempt===2 && item.stage==='queued'?Math.max(item.retiredAt+7200,item.next||0):item.retiredAt+7200;
+  return '<small>نوبت اول '+date(item.retiredAt+3600)+' · '+
+    (item.retiredAttempt===2?'نوبت دوم ':'نوبت دوم در صورت نیاز ')+date(second)+'</small>';
+}
+
 function floatingVerificationCard(items) {
   const phases={queued:'در صف تست','origin-release':'در انتظار آزادسازی از سرور قبلی',
     'origin-cleanup':'پاک‌سازی روی سرور قبلی','unassigned-new':'منتظر تخصیص',assigning:'در حال تخصیص یا آماده‌سازی تست دوم',
     live:'در حال بررسی Live','attached-check':'آماده‌سازی تست روی سرور فعلی',detaching:'در حال آزادسازی',publishing:'بازگشت به مخزن',hold:'نیازمند بررسی',
-    'verify-delete':'حذف پس از دو تست قرمز','verify-delete-confirm':'در انتظار تأیید حذف'};
+    'verify-delete':'بررسی شرایط حذف','verify-delete-confirm':'در انتظار تأیید حذف'};
   if (!items.length) return '';
   return card('صف بررسی شناورها','<ul class="scan-ip-list">'+items.map(item=>
     '<li class="scan-ip current '+(item.stage==='live'?'testing':'')+'"><span class="scan-status-dot"></span><div><strong>'+
@@ -439,7 +447,8 @@ function floatingVerificationCard(items) {
       item.retiredAttempt?'بازآزمایی '+num(item.retiredAttempt):'',
       (item.checks||[]).map(key=>floatChecks[key]?.[1]).join('، ')]
       .filter(Boolean).map(esc).join(' · ')+'</small></div>'+tag(phases[item.stage]||item.stage,'warn')+
-    (item.stage==='queued' && item.next>data.time && !item.error?'<small class="scan-ip-time">نوبت بررسی '+date(item.next,false)+'</small>':'')+
+    (item.retiredAt?'<div class="scan-ip-time">'+retiredCheckTimes(item)+'</div>':'')+
+    (item.stage==='queued' && item.next>data.time?'<small class="scan-ip-time">نزدیک‌ترین زمان بررسی '+date(item.next)+'</small>':'')+
     (item.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(item.monitorNetworks)+'</div>':'')+
     (item.error?'<small class="scan-ip-time">'+esc(item.error)+'</small>':'')+
     (item.canCancel?'<div class="scan-network-row">'+btn('لغو از صف','float-pool-test-cancel',item.fid)+'</div>':'')+
@@ -637,7 +646,7 @@ function stock(ownersOnly=false) {
           !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
           btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : '')+
         (colors?floatScanDots(colors):'')+
-        (check?tag(check.retiredAttempt?'بازآزمایی '+num(check.retiredAttempt):'در صف تست','warn'):
+        (check?tag(check.retiredAttempt?'بازآزمایی '+num(check.retiredAttempt):'در صف تست','warn')+retiredCheckTimes(check):
           item && fresh && !ip.blocked?btn('تست روی همین سرور','float-test-options',ip.id):''));
       })+'</section>';
   }).join('');

@@ -44,16 +44,17 @@ trait FleetFloatVerification
         $db->sql('INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)',['float-verify-input:'.$fid,json_encode($item,JSON_THROW_ON_ERROR)]);
     }
 
-    private function assertFreeTest(array $float,array $scan,array $used): void
+    private function assertFreeTest(array $float,array $used): void
     {
-        $inventory=['floats'=>[$float]];
         $fid=$float['id'];
+        $ip=$float['ip'];
+        $reservation=$used[$ip]??null;
         ensureFleet($float['server']===null,'در انتظار آزاد شدن شناور در هتزنر.');
         ensureFleet($float['zone']!=='','در انتظار بازخوانی منطقهٔ شناور از هتزنر.');
-        ensureFleet(FleetEngine::pool($inventory,$this->api->cfg['prefix'],$used)
-            || in_array($fid,$this->freeDeletable($inventory,$scan,
-                $this->db->get('float-scan-requests')+$this->db->get('float-free-deletes')),true),
-            'در انتظار پایان عملیات دیگری روی همین IP.');
+        ensureFleet($reservation===null || $reservation===self::VERIFY_RESERVATION,
+            'در انتظار آزاد شدن رزرو تعویض IP.');
+        ensureFleet(!in_array($this->db->get('reviews')[$fid]['stage']??null,['checking','pending','hold'],true),
+            'در انتظار پایان بازآزمایی یا آزادسازی قبلی همین IP.');
     }
 
     private function drainVerificationInbox(int $now,int $limit,?array &$inventory): void
@@ -128,7 +129,8 @@ trait FleetFloatVerification
     private function recordCheck(array $run,int $now): void
     {
         if (empty($run['ticket'])) { return; }
-        $item=array_intersect_key($run,array_flip(['ip','node','nodeName','answer','detail','testRoute','networks','monitorNetworks','metrics','probes','inPlace']));
+        $item=array_intersect_key($run,array_flip(['ip','node','nodeName','answer','detail','testRoute','networks',
+            'monitorNetworks','metrics','probes','inPlace','retiredAttempt']));
         $item+=['sid'=>$run['identity'][0],'checks'=>$run['checks']??self::CHECKS,'testedAt'=>$now];
         $this->db->sql('INSERT OR IGNORE INTO float_check_history(fid,ticket,at,payload) VALUES(?,?,?,?)',
             [$run['fid'],$run['ticket'],$now,json_encode($item,JSON_THROW_ON_ERROR)]);
@@ -145,19 +147,26 @@ trait FleetFloatVerification
         $scan=$db->get('float-scan');
         $item=$this->result($fid);
         if (($queue[$fid]['ip']??null)===$ip || (($active['fid']??null)===$fid && $active['stage']!=='done' && $active['ip']===$ip)) { return; }
-        ensureFleet(!isset($db->get('float-free-deletes')[$fid]) && !isset($db->get('float-scan-requests')[$fid])
-            && (($scan['stage']??'done')==='done' || empty($scan['batch']) || ($item['batch']??null)!==$scan['batch']),
-            'در انتظار پایان اسکن یا عملیات دیگری روی همین IP.');
+        ensureFleet(!isset($db->get('float-free-deletes')[$fid]),'در انتظار تأیید حذف قبلی همین IP.');
+        ensureFleet(!isset($db->get('float-scan-requests')[$fid]),'در انتظار درخواست بازآزمایی یا تأیید قبلی همین IP.');
         $inv=$inventory??$this->api->inventory();
         $f=array_column($inv['floats'],null,'id')[$fid]??[];
         $quarantined=($used[$ip]??null)===self::VERIFY_RESERVATION && !empty($item['verification'])
             && ($item['ip']??null)===$ip && empty($item['deletedAt']);
         ensureFleet(App::publicIPv4($ip) && ($f['ip']??null)===$ip && !$f['blocked'],'هویت شناور تأیید نشد.');
+        if (($scan['stage']??'done')!=='done') {
+            $lanes=$scan['lanes']??[$scan];
+            $sameBatch=isset($scan['batch']) && $scan['batch']===($item['batch']??null);
+            ensureFleet(!in_array($fid,array_column($lanes,'fid'),true) && !in_array($f['name'],array_column($lanes,'name'),true)
+                && ($scan['fid']??null)!==$fid
+                && (!$sameBatch || (empty($item['pendingPublish']) && empty($scan['finishRequested']))),
+                'در انتظار پایان عملیات روی همین IP در دور اسکن.');
+        }
         $inPlace=$options['inPlace']??null;
         if ($inPlace!==null) {
             ensureFleet($inPlace>0 && $f['server']===$inPlace,'تخصیص شناور از زمان درخواست تغییر کرده است.');
         } else {
-            $this->assertFreeTest($f,$scan,$used);
+            $this->assertFreeTest($f,$used);
             $this->api->checkUnused($ip);
         }
         $request=['fid'=>$fid,'ip'=>$ip,'name'=>$f['name'],'zone'=>$f['zone'],'next'=>$now,
@@ -208,13 +217,14 @@ trait FleetFloatVerification
             (!empty($job['autoRetire'])?['autoRetire'=>true,'replacement'=>$job['new'],'stableAt'=>$when]:[]));
     }
 
-    public static function retiredPolicy(FleetStore $db,string $id): string
+    public static function retiredPolicy(FleetStore $db,string $id,string $default='delete'): string
     {
-        $policy='delete';
+        $policy=$default;
         foreach (FleetCatalog::reviewLinks($db) as $link) {
             if (($link['node']??null)!==$id) { continue; }
             if (in_array($link['policy'],['off','audit'],true)) { return $link['policy']; }
             if ($link['policy']==='release') { $policy='release'; }
+            if ($link['policy']==='delete' && $policy==='off') { $policy='delete'; }
         }
         return $policy;
     }
@@ -239,7 +249,7 @@ trait FleetFloatVerification
         foreach ($rows as &$row) {
             $canCancel=($row['stage']??'queued')==='queued' && (!empty($row['manual']) || isset($inbox[$row['fid']]));
             $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks',
-                'monitorNetworks','checks','inPlace','retiredAttempt']));
+                'monitorNetworks','checks','inPlace','retiredAttempt','retiredAt']));
             $row['stage']??='queued';
             $row['canCancel']=$canCancel;
         }
@@ -453,6 +463,13 @@ trait FleetFloatVerification
         } catch (Throwable $failure) {
             $this->db->db->rollBack();
             throw $failure;
+        }
+        if ($answer==='green' && $run['recordIp']!==$run['ip']) {
+            try {
+                (new FleetReview($this->db,$this->api))->releaseAttachedGreen($run['node'],$node,$remote,$run['recordIp'],$now);
+            } catch (Throwable $failure) {
+                Diagnostics::write($this->db->base,'fleet.review_error',['ip'=>$run['ip']]+Diagnostics::error($failure));
+            }
         }
     }
 

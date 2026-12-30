@@ -272,15 +272,15 @@ final class FleetFloatScan
             $item=$this->result((int)$fid);
             $approve=$request['kind']==='approve';
             $sameBatch=isset($item['batch']) && $item['batch']===($run['batch']??null);
-            if (!$idle && (($run['stage']??null)!=='scanning' || !isset($item['batch']) || $item['batch']!==$run['batch']
-                || (!$approve && (self::nearEnd($run,$now) || !empty($run['stopRequested']) || !empty($run['finishRequested'])
-                    || count($run['lanes'])>=$width)))) { continue; }
             if (($request['testedAt']??null)!==($item['testedAt']??null)
                 || ($approve?!self::canApprove($item):!self::canRetest($item,$now))) {
                 unset($requests[$fid]);
                 $this->db->set('float-scan-requests',$requests);
                 continue;
             }
+            if (!$idle && (($run['stage']??null)!=='scanning' || !$sameBatch
+                || (!$approve && (self::nearEnd($run,$now) || !empty($run['stopRequested']) || !empty($run['finishRequested'])
+                    || count($run['lanes'])>=$width)))) { continue; }
             try {
                 if ($approve) { $run=$this->accept($run,$item,$idle,$now); }
                 elseif ($idle && !$sameBatch) {
