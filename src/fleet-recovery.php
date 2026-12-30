@@ -339,9 +339,8 @@ trait FleetRecovery
         // Record the attempt before POST. A dropped response must never queue another reboot.
         $this->db->set('reboot:'.$id,$job);
         $this->db->set('state:'.$id,$st);
-        $this->db->event($n['name'],'reboot-request',$manual?'درخواست دستی ری‌بوت ثبت شد.':
-            ($rotation?'پس از تعویض شناور، قطعی ادامه داشت. درخواست یک ری‌بوت و بازیابی شناورها ثبت شد.':
-                'اختلال بعد از ترمیم سرویس ادامه دارد. درخواست ری‌بوت ثبت شد.'));
+        $trigger=$manual?'manual':($rotation?'after_rotation':'after_outage_repair');
+        $this->db->event($n['name'],'reboot-request',self::REBOOT_MESSAGES[$trigger]);
         $action=$this->api->rebootServer($server);
         if (($action['status']??null)==='error') {
             $this->db->set('reboot:'.$id,[]);

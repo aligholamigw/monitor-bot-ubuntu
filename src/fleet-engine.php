@@ -13,6 +13,11 @@ require_once __DIR__.'/server-telemetry.php';
 final class FleetEngine {
     use FleetSignals, FleetRecovery, FleetFloatingSync, FleetFastEdge, FleetPasarGuard;
     const WORKERS=['mci-thr','mkh-thr','rightel','mtn-mashhad','mtn-asiatech'];
+    public const REBOOT_MESSAGES=[
+        'manual'=>'درخواست دستی ری‌بوت ثبت شد.',
+        'after_rotation'=>'پس از تعویض شناور، قطعی ادامه داشت. درخواست یک ری‌بوت و بازیابی شناورها ثبت شد.',
+        'after_outage_repair'=>'اختلال بعد از ترمیم سرویس ادامه دارد. درخواست ری‌بوت ثبت شد.',
+    ];
     public function __construct(public FleetStore $db,public FleetApi $api) {}
     public static function domainAwaiting(array $n,array $st): bool {
         return !empty($n['domainPending']) && ($st['domain_verified']??null)!==$n['domainPending'];

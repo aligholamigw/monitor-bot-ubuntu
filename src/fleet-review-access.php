@@ -97,10 +97,7 @@ final class FleetReviewAccess
             !$inventoryAt || $now-$inventoryAt>360=>'stale',
             default=>'connected',
         },'at'=>$inventoryAt];
-        $recent=$this->db->sql("SELECT at,node,kind FROM events WHERE kind IN
-            ('rotate','recover','emergency-on','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
-             'rotation-watch-timeout','reboot-request','reboot-restored','reboot-healthy','outage-restart')
-            ORDER BY id DESC LIMIT 20")->fetchAll();
+        $recent=$this->recentEvents($diagnostics);
         $snapshot=['time'=>$now,'workerAt'=>$this->db->get('beat',0),'connections'=>$connections,'nodes'=>$nodes,
             'cdn'=>['lastRun'=>$state['last_run']??0,'maxSampleAge'=>$base['max_sample_age']??300,'domains'=>$cdn],
             'recent'=>$recent];
@@ -109,5 +106,25 @@ final class FleetReviewAccess
             $snapshot['live']=(new FleetReviewDiagnostics($this->db))->liveContext($state);
         }
         return $snapshot;
+    }
+
+    private function recentEvents(bool $diagnostics): array
+    {
+        $kinds=['rotate','recover','emergency-on','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
+            'rotation-watch-timeout','reboot-request','reboot-restored','reboot-healthy','outage-restart'];
+        if ($diagnostics) {
+            $kinds=[...$kinds,'edge-first-warning','edge-first-recovered','outage-reload','outage','repair','reboot-timeout'];
+        }
+        $markers=implode(',',array_fill(0,count($kinds),'?'));
+        $events=$this->db->sql("SELECT at,node,kind,msg FROM events WHERE kind IN ($markers)
+            ORDER BY id DESC LIMIT ?",[...$kinds,$diagnostics?40:20])->fetchAll();
+        foreach ($events as &$event) {
+            if ($diagnostics && $event['kind']==='reboot-request') {
+                $event['trigger']=array_search($event['msg'],FleetEngine::REBOOT_MESSAGES,true)?:'unknown';
+            }
+            unset($event['msg']);
+        }
+        unset($event);
+        return $events;
     }
 }

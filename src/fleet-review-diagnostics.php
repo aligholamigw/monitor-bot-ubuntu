@@ -10,7 +10,8 @@ final class FleetReviewDiagnostics
             'subscription.read_error','subscription.daily_error'],
         'fleet'=>['fleet.round','fleet.event','fleet.scan_approved','fleet.review_error','fleet.float_free_delete',
             'fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error','fleet.local_health',
-            'fleet.local_health_error','fleet.floating_sync','fleet.floating_sync_error','fleet.reboot_wait',
+            'fleet.local_health_error','fleet.outage_probe','fleet.edge_first_error','fleet.outage_reload_error',
+            'fleet.floating_sync','fleet.floating_sync_error','fleet.reboot_wait',
             'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_worker','fleet.review_worker'],
         'cdn'=>['cdn.match','cdn.dns_request','cdn.dns_error','cdn.dns_read_error','cdn.emergency_error',
             'cdn.round','cdn.runner_error'],
@@ -26,7 +27,8 @@ final class FleetReviewDiagnostics
         'await_independent_rounds','automatic_rotation_off','recovery_grace','rotation_retry_delay','rotation_eligible'];
     private const KINDS=['rotate','recover','emergency-on','emergency-off','rotation-haproxy-restart',
         'rotation-haproxy-unconfirmed','rotation-stable','rotation-watch-timeout','reboot-request',
-        'reboot-restored','reboot-healthy','outage-restart','floating-cleanup'];
+        'reboot-restored','reboot-healthy','outage-restart','outage-reload','outage','repair','reboot-timeout',
+        'edge-first-warning','edge-first-recovered','floating-cleanup'];
     private const OPERATIONS=['status','live','live_poll','dns','getUpdates','getFile','answerCallbackQuery',
         'sendMessage','sendRichMessage','editMessageText','other','request','boot_id','haproxy_health',
         'persist_floating','pasarguard_swap','restart_haproxy','configure_ip','check'];
@@ -66,6 +68,9 @@ final class FleetReviewDiagnostics
             $event=$entry['event']??null;
             if (!in_array($event,$events,true)) { return null; }
             $data=$this->fields(is_array($entry['data']??null)?$entry['data']:[]);
+            if ($event==='fleet.event' && ($data['kind']??null)==='reboot-request') {
+                $data['trigger']=array_search($entry['data']['message']??null,FleetEngine::REBOOT_MESSAGES,true)?:'unknown';
+            }
             if ($target!=='' && !in_array($target,[...array_values(array_intersect_key($data,
                 array_flip(['ip','old','new','dns_ip','monitor_ip','tag']))),...($data['ips']??[])],true)) { return null; }
             return ['ts'=>$entry['ts'],'event'=>$event,'data'=>$data];
@@ -120,8 +125,8 @@ final class FleetReviewDiagnostics
                 'status'=>$value==='متصل'?'connected':null,
                 'kind'=>self::choice($value,self::KINDS),
                 'decision'=>self::choice($value,self::DECISIONS),
-                'mode'=>self::choice($value,['live','dry_run','off']),
-                'signal'=>self::choice($value,['normal','healthy','pattern','outage','outage_suspect','degraded','unknown']),
+                'mode'=>self::choice($value,['live','dry_run','off','observe']),
+                'signal'=>self::choice($value,['missing','healthy','pattern','outage','outage_suspect','degraded','partial','mixed']),
                 'stage','phase'=>self::choice($value,self::STAGES),
                 'type'=>self::choice($value,self::ERROR_TYPES),
                 'reason','detail'=>self::reason($value),
@@ -130,7 +135,8 @@ final class FleetReviewDiagnostics
                 'ips'=>is_array($value)?array_values(array_filter(array_slice($value,0,100),
                     static fn($ip)=>self::ip($ip)!==null)):null,
                 'checks'=>self::checks($value),
-                'networks','monitorNetworks','votes'=>self::colors($value),
+                'networks','monitorNetworks'=>self::colors($value),
+                'votes'=>self::votes($value),
                 'probes','metrics'=>self::measurements($key,$value),
                 'local','traffic'=>self::resources($value),
                 'error'=>is_array($value)?$this->fields(array_intersect_key($value,array_flip(['type','http','curl','retry_after']))):self::reason($value),
@@ -208,6 +214,21 @@ final class FleetReviewDiagnostics
         if (!is_array($value)) { return null; }
         return array_filter(array_intersect_key($value,array_flip(FleetEngine::WORKERS)),
             static fn($color)=>self::choice($color,self::COLORS)!==null);
+    }
+
+    private static function votes(mixed $value): ?array
+    {
+        if (!is_array($value)) { return null; }
+        $votes=[];
+        foreach (FleetEngine::WORKERS as $worker) {
+            $vote=$value[$worker]??null;
+            if (!is_array($vote)) { continue; }
+            $numbers=array_intersect_key($vote,array_flip([
+                'ts','red_hosts','up_hosts','degraded_hosts','degraded_at','weak_hosts','weak_at']));
+            $votes[$worker]=['state'=>self::choice($vote['state']??null,['up','red','missing'])]
+                +array_filter($numbers,static fn($number)=>self::number($number)!==null);
+        }
+        return $votes;
     }
 
     private static function measurements(string $type,mixed $value): ?array

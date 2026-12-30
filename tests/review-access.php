@@ -33,6 +33,12 @@ try {
 
     $diagnostics=new FleetReviewDiagnostics($db);
     $secret='fixture-secret-marker';
+    foreach (FleetEngine::REBOOT_MESSAGES as $message) { $db->event('demo','reboot-request',$message); }
+    $db->event('demo','reboot-request',$secret);
+    $recent=$access->snapshot($now,true)['recent'];
+    assertReview(array_column($recent,'trigger')===['unknown','after_outage_repair','after_rotation','manual']
+        && !str_contains(json_encode($recent),$secret),'reboot trigger or safe event projection is incorrect');
+    assertReview(!isset($access->snapshot($now)['recent'][0]['trigger']),'status-only snapshot contains diagnostic trigger');
     $tag='mb-'.str_repeat('b',20);
     $context=$diagnostics->liveContext(['live'=>['observed_used'=>0,'backup'=>['blocked_until'=>$now+20],
         'active'=>['tag'=>$tag,'purpose'=>'floating','phase'=>'running','workers'=>['rightel',$secret],
@@ -41,10 +47,9 @@ try {
     assertReview($context['routes']['primary']['observed_used']===0 && !$context['connections']['status']['ok']
         && $context['jobs'][0]['tag']===$tag,'stored recent context lost zero, false, or test tag');
     assertReview(!str_contains(json_encode($context),$secret),'private job and connection data exposed');
-    assertReview($diagnostics->read([],$now)['entries']===[],'missing log directory is not empty');
+    assertReview($diagnostics->read([],$now)['entries']===[],'empty historical window returned live writes');
 
     $rootLogs=$root.'/diagnostics';
-    mkdir($rootLogs,0700);
     touch($rootLogs.'/write.lock');
     $date=(new DateTimeImmutable('@'.$now))->setTimezone(new DateTimeZone('Asia/Tehran'))->format('Y-m-d');
     $path=$rootLogs.'/'.$date.'.jsonl';
@@ -60,6 +65,8 @@ try {
             'unrecognized'=>str_repeat('x',400)]);
     }
     $lines[]=$line($now-.5,'api.http',['provider'=>'monitor','operation'=>'live','http'=>429,'retry_after'=>60,'url'=>$secret]);
+    $lines[]=$line($now-.48,'fleet.event',['kind'=>'reboot-request','message'=>FleetEngine::REBOOT_MESSAGES['manual']]);
+    $lines[]=$line($now-.47,'fleet.round',['votes'=>['rightel'=>['state'=>'red','ts'=>$now-20,'up_hosts'=>0,'source'=>$secret]]]);
     $lines[]=$line($now-.4,'cdn.alert',['tag'=>$tag,'message'=>$secret]);
     $lines[]=$line($now-.3,'cdn.live_submit',['tag'=>$tag]); // Unterminated record.
     file_put_contents($path,implode("\n",$lines));
@@ -78,6 +85,10 @@ try {
     $connection=$diagnostics->read(['category'=>'connection'],$now);
     assertReview(count($connection['entries'])===1 && $connection['entries'][0]['data']['http']===429
         && $connection['entries'][0]['data']['retry_after']===60,'HTTP observation missing from connection log');
+    $fleet=$diagnostics->read(['category'=>'fleet'],$now);
+    assertReview($fleet['entries'][0]['data']['votes']['rightel']===['state'=>'red','ts'=>$now-20,'up_hosts'=>0]
+        && $fleet['entries'][1]['data']['trigger']==='manual'
+        && !str_contains(json_encode($fleet),$secret),'fleet votes or reboot origin missing or overexposed');
     assertReview($diagnostics->read(['target'=>'1.1.1.2'],$now)['entries']===[],'IP filter returned an unrelated result');
     echo "PASS scoped review, archived log pages, filtering and sensitive-field exclusion\n";
 } finally {
