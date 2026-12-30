@@ -32,7 +32,7 @@ trait FleetBot {
             }
             throw new FleetError('رنج در فهرست نیست.');
         }
-        if (in_array($cmd,['pause','resume','dryrun','live','threshold','scanstop','scanresume','scan','remove'],true)) {
+        if (in_array($cmd,['pause','resume','dryrun','live','threshold','retry','scanstop','scanresume','scan','remove'],true)) {
             return $this->executeCommand('/'.$cmd,[$value]);
         }
         if ($cmd==='check' && in_array($value,$this->config['domains'],true)) { return $this->requestCheck($value); }

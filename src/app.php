@@ -4,6 +4,7 @@ require_once __DIR__ . '/live.php';
 require_once __DIR__ . '/bot-ui.php';
 require_once __DIR__ . '/dashboard.php';
 require_once __DIR__ . '/fleet-bot.php';
+require_once __DIR__ . '/cdn-emergency.php';
 
 interface Gateway
 {
@@ -17,6 +18,12 @@ interface Gateway
     public function liveJob(string $id, bool $backup = false): array;
 }
 
+interface CdnDnsGateway extends Gateway
+{
+    public function replaceCdnRecord(array $record,string $type,string $content): void;
+    public function cdnDestinationIps(string $hostname): array;
+}
+
 final class HttpFailure extends RuntimeException
 {
     public function __construct(public int $status, public int $retryAfter = 0, public int $curlCode = 0, public bool $notModified = false)
@@ -25,7 +32,7 @@ final class HttpFailure extends RuntimeException
     }
 }
 
-final class Network implements Gateway
+final class Network implements CdnDnsGateway
 {
     private float $deadline;
     private ?string $monitorProxy = null;
@@ -159,6 +166,17 @@ final class Network implements Gateway
             throw new RuntimeException('Cloudflare did not confirm requested content.');
         }
     }
+    public function replaceCdnRecord(array $record,string $type,string $content): void
+    {
+        $this->cf('/'.rawurlencode($record['id']),'PATCH',[
+            'type'=>$type,'name'=>$record['name'],'content'=>$content,
+            'ttl'=>(int)($record['ttl']??1),'proxied'=>(bool)($record['proxied']??false),
+        ]);
+    }
+    public function cdnDestinationIps(string $hostname): array
+    {
+        return array_values(array_filter(@gethostbynamel($hostname.'.')?:[],[App::class,'publicIPv4']));
+    }
     public function telegram(string $method, array $data): array
     {
         $response = $this->request('https://api.telegram.org/bot' . $this->config['telegram_token'] . '/' . $method, 'POST', $data);
@@ -227,6 +245,7 @@ final class App
     use BotUi;
     use Dashboard;
     use FleetBot;
+    use CdnEmergency;
     public array $state;
     public function __construct(public array $config, private Store $store, private Gateway $api)
     {
@@ -302,11 +321,12 @@ final class App
                 }
                 break;
             case '/threshold':
-                if (!in_array($parts[0] ?? '', ['2', '3'], true)) { $reply = 'آستانه را از دکمه‌های ۲ یا ۳ نتیجهٔ قرمز انتخاب کنید.'; break; }
+                if (!in_array($parts[0] ?? '', ['1', '2', '3'], true)) { $reply = 'آستانه را از دکمه‌های ۱، ۲ یا ۳ انتخاب کنید.'; break; }
                 $this->state['threshold'] = (int)$parts[0];
                 $this->state['sample_floor'] = time();
                 foreach ($this->state['targets'] as &$target) { $target['samples'] = []; } unset($target);
-                $reply = 'آستانه تنظیم شد؛ شمارش قرمزها از تست‌های بعدی شروع می‌شود.'; break;
+                $reply = $this->state['threshold']===1?'آستانهٔ ۱ فعال شد. هر سه شبکهٔ اصلی باید یک قرمز تازه داشته باشند.'
+                    :'آستانه تنظیم شد. شمارش قرمزها از تست‌های بعدی شروع می‌شود.'; break;
             case '/pause': $this->state['paused'] = true; $reply = '⏸ تعویض متوقف شد؛ بررسی وضعیت ادامه دارد.'; break;
             case '/resume':
                 $this->state['paused'] = false;
@@ -321,7 +341,13 @@ final class App
                 $reply = 'حالت واقعی فعال شد. ' . ($this->state['paused'] ? 'در تنظیمات DNS دکمهٔ «ادامهٔ تعویض» را بزنید.' : 'شمارش از تست بعدی شروع می‌شود.'); break;
             case '/retry':
                 $domain = strtolower($parts[0] ?? '');
-                if (!in_array($domain, $this->config['domains'], true) || empty($this->state['targets'][$domain]['pending'])) { $reply = 'عملیات معلقی برای این دامنه وجود ندارد.'; break; }
+                if (!in_array($domain, $this->config['domains'], true)) { $reply = 'دامنه معتبر نیست.'; break; }
+                if (!empty($this->state['targets'][$domain]['emergency_change'])) {
+                    $this->state['targets'][$domain]['emergency_change']['attempts']=0;
+                    unset($this->state['targets'][$domain]['emergency_probe_at']);
+                    $reply='تلاش دوبارهٔ CNAME پس از خواندن رکورد و تأیید قطعی بررسی می‌شود.'; break;
+                }
+                if (empty($this->state['targets'][$domain]['pending'])) { $reply = 'عملیات معلقی برای این دامنه وجود ندارد.'; break; }
                 $this->state['targets'][$domain]['pending']['attempts'] = 0;
                 $reply = 'در کرون بعدی همان IP رزروشده دوباره بررسی می‌شود.'; break;
             case '/status': return $this->domainStatus();
@@ -344,19 +370,25 @@ final class App
     private function dns(string $domain): array
     {
         $records = $this->api->records($domain);
-        $a = array_values(array_filter($records, fn($r) => ($r['type'] ?? '') === 'A' && strtolower($r['name'] ?? '') === $domain));
-        $other = array_filter($records, fn($r) => in_array($r['type'] ?? '', ['AAAA', 'CNAME'], true));
-        if (count($a) !== 1 || $other || !self::publicIPv4($a[0]['content'] ?? '') || empty($a[0]['id'])) {
-            throw new RuntimeException('Exactly one A record and no AAAA/CNAME is required: ' . $domain);
+        $addresses=array_values(array_filter($records,static fn($r)=>in_array($r['type']??'',['A','AAAA','CNAME'],true)));
+        $record=$addresses[0]??[];
+        if (count($addresses)!==1 || empty($record['id']) || strtolower($record['name']??'')!==$domain) {
+            throw new RuntimeException('Ambiguous DNS record: '.$domain);
         }
-        return $a[0];
+        if ($record['type']==='A' && self::publicIPv4($record['content']??'')) { return $record; }
+        $target=$this->state['targets'][$domain]??[];
+        if (self::matchesEmergencyRecord($record,$target['emergency_change']??$target['emergency_active']??[])) { return $record; }
+        throw new RuntimeException('Unexpected DNS record: '.$domain);
     }
     private function finish(string $domain, array $record, int $now): void
     {
         $t =& $this->state['targets'][$domain]; $p = $t['pending'];
         $this->state['pool'][$p['new']]['status'] = 'used';
         $this->state['pool'][$p['new']]['domain'] = $domain;
-        $this->state['pool'][$p['old']] = ['status' => 'retired', 'domain' => $domain, 'retired_at' => $now];
+        if (self::publicIPv4($p['old'])) {
+            $this->state['pool'][$p['old']] = ['status' => 'retired', 'domain' => $domain, 'retired_at' => $now];
+        }
+        if (!empty($p['from_emergency'])) { unset($t['emergency_active']); }
         unset($t['check_now']);
         $t['current_ip'] = $p['new']; $t['changed_at'] = $now;
         $ttl = (int)($record['ttl'] ?? 1); if ($ttl <= 1) { $ttl = 300; }
@@ -397,15 +429,19 @@ final class App
     private function reconcile(string $domain, array $record, int $now, bool $allowMutation = true): void
     {
         $t =& $this->state['targets'][$domain]; $p = $t['pending'];
-        if ($record['content'] === $p['new']) { $this->finish($domain, $record, $now); return; }
-        if ($record['id'] !== $p['record_id'] || $record['content'] !== $p['old']) {
+        if ($record['id'] === $p['record_id'] && $record['type']==='A' && $record['content'] === $p['new']) {
+            $this->finish($domain, $record, $now); return;
+        }
+        $fromEmergency=!empty($p['from_emergency']);
+        if ($record['id'] !== $p['record_id'] || $record['type']!==($fromEmergency?'CNAME':'A')
+            || ($fromEmergency?self::dnsHost($record['content']):$record['content']) !== $p['old']) {
             $this->alert('conflict-' . $domain, "⛔ DNS دامنه {$domain} خارج از ربات تغییر کرده؛ IP رزروشده نگه داشته شد. بررسی دستی لازم است."); return;
         }
         if (!$allowMutation) { return; }
         if ($p['attempts'] >= 3 || $this->state['paused'] || $this->state['dry_run']) {
             $this->alert('pending-' . $domain, "⚠️ تأیید تغییر DNS برای {$domain} معلق است. IP رزرو باقی مانده و گزینهٔ تلاش دوباره در «تعویض DNS» در دسترس است."); return;
         }
-        if (($this->config['require_live_preflight'] ?? true) && !$this->proofFresh($domain, $now)) { return; }
+        if (($fromEmergency || ($this->config['require_live_preflight'] ?? true)) && !$this->proofFresh($domain, $now)) { return; }
         if ($p['attempts'] === 0 && ($p['proof']['download_group'] ?? '') === 'fallback'
             && $this->poolCandidate(completeOnly: true) !== null) {
             $this->state['pool'][$p['new']]['status'] = 'available';
@@ -417,9 +453,15 @@ final class App
         Diagnostics::write($this->config,'cdn.dns_request',['domain'=>$domain,'old'=>$p['old'],'new'=>$p['new'],
             'attempt'=>$t['pending']['attempts']]);
         try {
-            $this->api->patch($p['record_id'], $p['new']);
+            if ($fromEmergency && $this->api instanceof CdnDnsGateway) {
+                $this->api->replaceCdnRecord($record,'A',$p['new']);
+            } elseif (!$fromEmergency) {
+                $this->api->patch($p['record_id'], $p['new']);
+            }
             $verify = $this->dns($domain);
-            if ($verify['content'] === $p['new']) { $this->finish($domain, $verify, $now); }
+            if ($verify['id']===$p['record_id'] && $verify['type']==='A' && $verify['content'] === $p['new']) {
+                $this->finish($domain, $verify, $now);
+            }
         } catch (Throwable $e) {
             Diagnostics::write($this->config,'cdn.dns_error',['domain'=>$domain,'ip'=>$p['new']]+Diagnostics::error($e));
             $this->alert('patch-' . $domain, "⚠️ پاسخ تغییر DNS برای {$domain} قطعی نیست؛ اجرای بعدی ابتدا وضعیت Cloudflare را تطبیق می‌دهد.");
@@ -442,12 +484,15 @@ final class App
             unset($this->state['targets'][$domain]['rotation_note']);
             try {
                 $dns[$domain] = $this->dns($domain);
+                $this->observeCdnEmergency($domain,$dns[$domain],$now);
+                if ($dns[$domain]['type']==='CNAME') { continue; }
                 $old = $this->state['targets'][$domain]['current_ip'];
                 if ($old !== null && $old !== $dns[$domain]['content'] && empty($this->state['targets'][$domain]['pending'])) {
                     $this->observeManualDnsChange($domain, $dns[$domain], $now);
                 }
                 $this->state['targets'][$domain]['current_ip'] = $dns[$domain]['content'];
             } catch (Throwable $e) {
+                unset($dns[$domain]);
                 Diagnostics::write($this->config,'cdn.dns_read_error',['domain'=>$domain]+Diagnostics::error($e));
                 $this->alert('dns-' . $domain, "⛔ خواندن رکورد DNS ممکن نشد یا رکورد مبهم است: {$domain}. تعویض متوقف می‌ماند.");
             }
@@ -463,10 +508,13 @@ final class App
         foreach ($this->config['domains'] as $domain) {
             if (!empty($this->state['targets'][$domain]['pending']) && isset($dns[$domain])) {
                 $this->reconcile($domain, $dns[$domain], $now, false);
-                // Refresh snapshot after reconciliation, before selecting another IP.
-                $dns[$domain]['content'] = $this->state['targets'][$domain]['current_ip'];
+                $current=$this->state['targets'][$domain]['current_ip'];
+                if ($current && empty($this->state['targets'][$domain]['emergency_active'])) {
+                    $dns[$domain]['type']='A'; $dns[$domain]['content']=$current;
+                }
             }
         }
+        $this->restoreCdnEmergency($dns,$now);
         try { $data = $this->api->monitor(); }
         catch (Throwable $e) {
             foreach ($this->state['targets'] as &$target) { $target['samples'] = []; } unset($target);
@@ -486,6 +534,7 @@ final class App
         $workers = array_column($data['workers'], null, 'id');
         foreach ($this->config['domains'] as $domain) {
             $this->target($domain); $t =& $this->state['targets'][$domain];
+            if (!empty($t['emergency_active']) || ($dns[$domain]['type']??null)==='CNAME') { continue; }
             $matches = array_values(array_filter($data['configs'], fn($c) => ($c['enabled'] ?? false) === true
                 && strtolower($c['address'] ?? '') === $domain
                 && ($sources[$c['source_id'] ?? '']['name'] ?? '') === $this->config['source_name']
@@ -566,7 +615,9 @@ final class App
                 $this->queue("✅ اتصال {$domain} پس از تغییر IP روی شبکه‌های اصلی پاسخ‌گو تأیید شد.");
             }
             $all = $this->config['operator_policy'] === 'all';
-            $shouldRotate = $all ? $responding > 0 && count($trigger) === $responding : count($trigger) > 0;
+            $singleRound=(int)$this->state['threshold']===1;
+            $shouldRotate = $singleRound?count($trigger)===count(LiveResult::PRIMARY)
+                :($all ? $responding > 0 && count($trigger) === $responding : count($trigger) > 0);
             $request = $t['check_now'] ?? null;
             // An immediate check must see a new result for the requested address.
             if ($request && !$shouldRotate && $request['ip'] === $t['current_ip'] && !$freshReplies) {
@@ -576,14 +627,14 @@ final class App
             }
             $urgent = $request && $request['ip'] === $t['current_ip'] && $request['expires'] >= $now
                 && !$this->state['paused'] && !$this->state['dry_run'] && $now >= $t['not_before']
-                && !empty($failures) && (!$all || count($failures) === $responding);
+                && !empty($failures) && ($singleRound?$shouldRotate:(!$all || count($failures) === $responding));
             if ($request && !$urgent) {
                 unset($t['check_now']);
                 $this->queue("ℹ️ {$domain} · تعویض فوری لغو شد. خرابی IP فعلی با دادهٔ تازه و شرایط تعویض تأیید نشد.");
             }
             if ($urgent) {
                 $shouldRotate = true;
-                $trigger = $failures;
+                if (!$singleRound) { $trigger = $failures; }
                 $t['rotation_note'] = 'خرابی تأیید شد. در انتظار تست نهایی جایگزین.';
             }
             if (!$shouldRotate) {
@@ -608,15 +659,23 @@ final class App
                 $dns[$domain]['content'] = $t['current_ip'];
                 continue;
             }
+            $candidate = $this->poolCandidate(array_merge(array_column($dns, 'content'), $simulated));
+            if (!empty($t['emergency_change'])) {
+                $this->activateCdnEmergency($domain,$dns[$domain],$now);
+                continue;
+            }
+            if ($candidate === null) {
+                $t['rotation_note'] = 'IP جایگزین در مخزن آماده نیست.';
+                if (!empty($t['emergency_host'])) {
+                    $this->activateCdnEmergency($domain,$dns[$domain],$now);
+                    continue;
+                }
+                $this->alert('no-ip', "⛔ IP آماده و متفاوت برای {$domain} موجود نیست. از «مخزن IP» یا «اسکن» استفاده کنید.");
+                continue;
+            }
             if (empty($this->config['backup_monitor_url']) && !$this->state['dry_run'] && $now < $this->state['live']['blocked_until']
                 && !($this->state['live']['scan_quota_wait'] ?? false)) {
                 $t['rotation_note'] = 'در انتظار در دسترس شدن تست لایو یا سهمیهٔ API.';
-                continue;
-            }
-            $candidate = $this->poolCandidate(array_merge(array_column($dns, 'content'), $simulated));
-            if ($candidate === null) {
-                $t['rotation_note'] = 'IP جایگزین در مخزن آماده نیست.';
-                $this->alert('no-ip', "⛔ IP آماده و متفاوت برای {$domain} موجود نیست. از «مخزن IP» یا «اسکن» استفاده کنید.");
                 continue;
             }
             $reason = $urgent ? 'بررسی فوری · ' . implode(', ', $trigger) : implode(', ', $trigger) . ' / ' . $this->state['threshold'] . ' قرمز متوالی';

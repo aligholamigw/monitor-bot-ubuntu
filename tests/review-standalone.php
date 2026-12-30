@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 require dirname(__DIR__).'/src/app.php';
-final class FakeAPI implements Gateway
+final class FakeAPI implements CdnDnsGateway
 {
     public array $payload = [];
     public array $dns = [];
@@ -68,6 +68,20 @@ final class FakeAPI implements Gateway
         } unset($records);
         if ($this->patchMode === 'lost-response') { throw new RuntimeException('timeout after applying'); }
     }
+    public array $cdnTypeChanges = [];
+    public array $cdnEmergencyIps = ['4.2.2.2'];
+    public function cdnDestinationIps(string $hostname): array { return $this->cdnEmergencyIps; }
+    public function replaceCdnRecord(array $record,string $type,string $content): void
+    {
+        $this->cdnTypeChanges[]=[$record['id'],$type,$content];
+        if ($this->patchMode==='reject') { throw new RuntimeException('rejected'); }
+        foreach ($this->dns[$record['name']] as &$current) {
+            if ($current['id']!==$record['id']) { continue; }
+            $current['type']=$type;
+            $current['content']=$type==='CNAME'?$content.'.':$content;
+        }
+        if ($this->patchMode==='lost-response') { throw new RuntimeException('timeout after applying'); }
+    }
     public function telegramFile(string $id, int $maxBytes): string
     {
         $this->downloadedFiles[] = $id;
@@ -121,6 +135,7 @@ function check(bool $condition,string $message): void { if (!$condition) { throw
 $tests=[];
 require __DIR__.'/review.php';
 require __DIR__.'/float-scan.php';
+require __DIR__.'/cdn-emergency.php';
 foreach ($tests as $name=>$test) {
     $test();
     echo "PASS $name\n";

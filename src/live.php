@@ -101,6 +101,7 @@ final class LiveResult
         if (count($workers)!==count(self::FLOAT_NETWORKS) || array_diff(self::FLOAT_NETWORKS,$workers)
             || !self::validJob($job,$active,$workers,$requested,$now,$timeout,1)) { return null; }
         $states=array_fill_keys(self::FLOAT_NETWORKS,'unknown');
+        $monitorNetworks=$states;
         $expected=['connect',...$requested];
         $probes=array_fill_keys($expected,$states);
         $seen=[];
@@ -119,6 +120,7 @@ final class LiveResult
                 $checks[$name]=$check;
             }
             $summary=$r['summary']??null;
+            $monitorNetworks[$worker]=self::monitorColor($summary);
             foreach ($expected as $name) {
                 $check=$checks[$name]??[];
                 $status=self::probeState($name,$check);
@@ -150,7 +152,7 @@ final class LiveResult
             in_array('green',$main,true) || in_array('green',array_intersect_key($probes['connect'],array_flip(self::PRIMARY)),true)=>'review',
             default=>'retry',
         };
-        return ['answer'=>$answer,'networks'=>$states,'metrics'=>$metrics,'probes'=>$probes];
+        return ['answer'=>$answer,'networks'=>$states,'monitorNetworks'=>$monitorNetworks,'metrics'=>$metrics,'probes'=>$probes];
     }
 
     private static function probeState(string $name,array $check): string
@@ -165,25 +167,14 @@ final class LiveResult
         return $status==='weak'?'yellow':'green';
     }
 
-    private static function floatNetworkState(mixed $summary,array $checks): string
+    private static function monitorColor(mixed $summary): string
     {
-        $connection=$checks['connect']??[];
-        $upload=$checks['upload']??[];
-        foreach ([$connection,$upload] as $check) {
-            if (preg_match('/\b429\b|rate.limit|quota|worker.offline|limit.exceeded|job.expired/i',(string)($check['detail']??''))) {
-                return 'unknown';
-            }
-        }
-        if (in_array($summary,['down','blocked'],true) && in_array($connection['status']??'',['down','blocked'],true)) {
-            return 'red';
-        }
-        if (!in_array($summary,['ok','weak'],true)) { return 'unknown'; }
-        foreach ([$connection,$upload] as $check) {
-            if (!in_array($check['status']??'',['ok','weak'],true) || !is_numeric($check['value']??null)
-                || !is_finite((float)$check['value'])) { return 'unknown'; }
-        }
-        if ((float)$connection['value']<0 || (float)$upload['value']<=0) { return 'unknown'; }
-        return $summary==='weak' || $connection['status']==='weak' || $upload['status']==='weak'?'yellow':'green';
+        return match($summary) {
+            'ok'=>'green',
+            'weak','mismatch'=>'yellow',
+            'down','blocked','error','timeout'=>'red',
+            default=>'unknown',
+        };
     }
 
     public static function networkIndicators(array $job,array $active,array $checks,int $now,int $timeout): array
@@ -194,12 +185,7 @@ final class LiveResult
         foreach ($job['results']??[] as $row) {
             $worker=$row['worker_id']??null;
             if (!in_array($worker,$workers,true) || isset($states[$worker]) || !self::matchesResult($job,$active,$row)) { return []; }
-            $probes=[];
-            foreach ($row['checks'] as $probe) {
-                if (is_array($probe) && is_string($probe['name']??null)) { $probes[$probe['name']]=$probe; }
-            }
-            $states[$worker]=self::floatNetworkState($row['summary']??null,$probes);
-            if (($probes['download']['status']??null)==='error' && $states[$worker]==='green') { $states[$worker]='yellow'; }
+            $states[$worker]=self::monitorColor($row['summary']??null);
         }
         return $states;
     }
@@ -467,7 +453,8 @@ trait LiveOperations
                 $db=new FleetStore($this->config);
                 $networks=$scan['networks']??null;
                 $db->set('result:'.$active['fid'],['ticket'=>$active['ticket'],'answer'=>$answer,'at'=>$now,
-                    'detail'=>$detail,'route'=>$route,'networks'=>$networks,'metrics'=>$scan['metrics']??null,'probes'=>$scan['probes']??null]);
+                    'detail'=>$detail,'route'=>$route,'networks'=>$networks,'monitorNetworks'=>$scan['monitorNetworks']??null,
+                    'metrics'=>$scan['metrics']??null,'probes'=>$scan['probes']??null]);
                 Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
                     'route'=>$route,'detail'=>$detail,'networks'=>$networks]);
             }
@@ -518,7 +505,7 @@ trait LiveOperations
                 if (in_array($status, ['', 'testing'], true) && !in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => $now, 'verified_at' => $now,
                         'via' => 'live-network-policy', 'download_group' => $group];
-                    if ($networks) { $this->state['pool'][$ip]['networks']=$networks; }
+                    if ($networks) { $this->state['pool'][$ip]['monitorNetworks']=$networks; }
                     $this->queue("💎 IP به مخزن اضافه شد: {$ip}\nتأیید شبکه‌ها · {$downloadLabel}\nموجودی آمادهٔ مخزن: " . $this->readyCount());
                 } elseif ($status === 'testing' && in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip]['status'] = 'used';
@@ -548,7 +535,8 @@ trait LiveOperations
                 $manual['stats'][$outcome] = ($manual['stats'][$outcome] ?? 0) + 1;
                 $manual['results'][$ip] = $outcome;
                 $manual['results'] = array_slice($manual['results'], -1000, null, true);
-                if ($networks) { $manual['proofs'][$ip]=['at'=>$now,'networks'=>$networks]; }
+                unset($manual['proofs'][$ip]);
+                if ($networks) { $manual['proofs'][$ip]=['at'=>$now,'monitorNetworks'=>$networks]; }
                 $manual['proofs']=array_intersect_key($manual['proofs']??[],$manual['results']);
                 if (!$this->manualIPs()) {
                     $manual['paused'] = true;

@@ -232,7 +232,7 @@ function dashboardPulse(issues) {
     !freshAt(data.beat,90)?'پایش سرورها به‌روز نیست':'',
     ...issues.map(([name,reason])=>ltr(name)+' · '+esc(reason)),
     paused?num(paused)+' سرور متوقف':'',
-    ...uncertain.map(([name])=>ltr(name)+' · بررسی شبکه'),
+    ...uncertain.map(([name,target])=>ltr(name)+(target.emergency?.active?' · CNAME اضطراری':' · بررسی شبکه')),
     !domains.length?'هنوز دامنه‌ای ثبت نشده':!freshAt(cdn.last_run,cdn.maxAge||300)?'دادهٔ CDN قدیمی است':'',
     cdn.paused?'تعویض CDN متوقف است':'',
   ].filter(Boolean);
@@ -395,6 +395,7 @@ function floatTestDialog(item) {
     .concat(nodes.map(n=>[n.id,n.name+(n.sid===last?.sid?' · آخرین تست':'')])));
   const records=(item.history||[]).slice(0,4).map(test=>
     '<li><div><b>'+copyValue(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
+    (test.monitorNetworks?floatScanDots(test.monitorNetworks):'')+
     (floatCheckRows(test)||'<small>'+esc(test.detail||'جزئیات این تست موجود نیست.')+'</small>')+'</li>').join('');
   dialog('تست شناور '+ltr(item.ip),'<form class="host-form" id="float-test-form" data-fid="'+esc(item.fid)+'" data-ip="'+
     esc(item.ip)+'" data-assigned="'+(item.assigned?'yes':'no')+'">'+
@@ -434,7 +435,7 @@ function floatingVerificationCard(items) {
       (item.checks||[]).map(key=>floatChecks[key]?.[1]).join('، ')]
       .filter(Boolean).map(esc).join(' · ')+'</small></div>'+tag(phases[item.stage]||item.stage,'warn')+
     (item.stage==='queued' && item.next>data.time && !item.error?'<small class="scan-ip-time">نوبت بررسی '+date(item.next,false)+'</small>':'')+
-    (item.networks?'<div class="scan-network-row">'+floatScanDots(item.networks)+'</div>':'')+
+    (item.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(item.monitorNetworks)+'</div>':'')+
     (item.error?'<small class="scan-ip-time">'+esc(item.error)+'</small>':'')+
     (item.stage==='hold'?'<div class="scan-network-row">'+btn('ادامهٔ بررسی','float-verification-resume',item.fid)+'</div>':'')+
     '</li>').join('')+'</ul>');
@@ -486,7 +487,7 @@ function floatScanCard() {
     return '<li class="scan-ip current '+(item.testPhase==='running'?'testing':'')+'">'+
       '<span class="scan-status-dot"></span><div><strong>'+ltr(item.ip||'در حال دریافت IP')+'</strong>'+
       (metadata?'<small>'+metadata+'</small>':'')+'</div>'+tag(...badge)+
-      (item.networks?'<div class="scan-network-row">'+floatScanDots(item.networks)+'</div>':'')+
+      (item.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(item.monitorNetworks)+'</div>':'')+
       (item.error?'<small class="scan-ip-time telemetry-warning">'+esc(item.error)+'</small>':'')+'</li>';
   }).join('');
   const rows=(current||results.length)?'<ul class="scan-ip-list">'+current+results.map(r=>{
@@ -504,7 +505,7 @@ function floatScanCard() {
     return '<li class="scan-ip '+esc(r.answer)+'"><span class="scan-status-dot"></span><div><strong>'+ltr(r.ip)+
       '</strong><small>'+copyValue(r.nodeName)+' · '+ltr(r.loc)+(routeLabels[r.testRoute]?' · '+routeLabels[r.testRoute]:'')+
       '</small></div><div class="scan-ip-result">'+tag(...kind)+
-      '</div><div class="scan-network-row">'+floatScanDots(r.networks)+floatCheckRows(r)+(actions?'<div class="scan-ip-actions">'+actions+'</div>':'')+'</div>'+
+      '</div><div class="scan-network-row">'+(r.monitorNetworks?floatScanDots(r.monitorNetworks):'<small>رنگ مانیتورینگ برای این تست ثبت نشده</small>')+floatCheckRows(r)+(actions?'<div class="scan-ip-actions">'+actions+'</div>':'')+'</div>'+
       '<small class="scan-ip-time">'+(r.createdAt?'ساخت '+date(r.createdAt,false)+' · ':'')+
       (r.skippedAt?'تست تازه انجام نشد · نتیجهٔ قبلی '+date(r.priorTestedAt):'تست '+date(r.testedAt))+
       (r.deletedAt?' · حذف '+date(r.deletedAt,false):'')+(r.detail && r.answer!=='review'?'<br>'+esc(r.detail):'')+
@@ -623,6 +624,7 @@ function stock(ownersOnly=false) {
         (item && fresh && item.node.mode==='live' && !ip.blocked && !verification[ip.id] &&
           !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
           btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : ''))+
+        (history[ip.id]?.[0]?.monitorNetworks?floatScanDots(history[ip.id][0].monitorNetworks):'')+
         (history[ip.id]?.length?floatProofLabels(history[ip.id]) :'')+
         (item && !ip.blocked?(verification[ip.id]?tag('در صف تست','warn'):btn('تست روی همین سرور','float-test-options',ip.id)):'')))+'</section>';
   }).join('');
@@ -648,7 +650,7 @@ function stock(ownersOnly=false) {
       '<div class="ip-row ip-note"><span>'+(last?.testedAt?date(last.testedAt):'بدون تست')+'</span>'+
       (last?.nodeName?copyValue(last.nodeName):'')+(latency===null?'':ltr(num(latency)+' ms'))+'</div>'+
       (verified?.detail?'<small class="ip-detail">'+esc(verified.detail)+'</small>':'')+
-      '<div class="ip-row ip-footer">'+(verified?.networks?floatScanDots(verified.networks):'<small>بدون جزئیات شبکه</small>')+'<div class="scan-ip-actions">'+controls+'</div></div></li>';
+      '<div class="ip-row ip-footer">'+(last?.monitorNetworks?floatScanDots(last.monitorNetworks):'<small>رنگ مانیتورینگ ثبت نشده</small>')+'<div class="scan-ip-actions">'+controls+'</div></div></li>';
   }).join('');
   return card('شناورهای هتزنر',
     '<div class="float-overview"><button data-do="jump-free">آزاد ↙ <strong>'+num(free.length)+'</strong></button>'+
@@ -808,7 +810,7 @@ function manualQueueCard(c) {
   const labels={queued:'در صف',testing:c.manualPhase==='submitting'?'در حال ارسال به Live':'در حال تست',green:'آماده',fallback:'آمادهٔ ذخیره',failed:'رد شد',unknown:'نتیجه نامشخص',skipped:'در حال استفاده'};
   const renderRow=([ip,status])=>'<li class="scan-ip manual-ip '+esc(status)+' '+(status==='testing'?'testing':status==='green'?'green':status==='failed'?'red':'')+
     '"><span class="scan-status-dot"></span><div>'+copyValue(ip,'ip')+'</div>'+tag(labels[status],status==='green'?'good':status==='failed'?'bad':'warn')+
-    (c.manual?.proofs?.[ip]?'<div class="scan-network-row">'+floatScanDots(c.manual.proofs[ip].networks)+'</div>':'')+'</li>';
+    (c.manual?.proofs?.[ip]?.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(c.manual.proofs[ip].monitorNetworks)+'</div>':'')+'</li>';
   const controls=btn('افزودن فهرست','manual')+
     (queue.length||active?btn(c.manual?.paused?'شروع تست':'توقف پس از تست جاری','manual-run',c.manual?.paused?'start':'stop','primary'):'');
   const total=done+queue.length+Number(Boolean(active));
@@ -830,15 +832,20 @@ function manualQueueCard(c) {
 
 function domainCard([domain,target]) {
   const samples=cdnSamples(target), up=samples.filter(s=>s.state==='ok').length;
+  const emergency=target.emergency||{};
   const row=({worker,state,ts,count})=>{
     const red=['down','blocked'].includes(state);
     const [title,tone]=red?['قطع','bad']:state==='ok'?['وصل','good']:state==='weak'?['کند','warn']:['بدون تست تازه',''];
     return '<li>'+ltr(worker)+tag(title+(red && count?' · '+num(count):''),tone)+'<small>'+date(ts,false)+'</small></li>';
   };
   return '<section class="panel domain-card"><div class="ip-row"><div><h2>'+ltr(domain)+'</h2>'+
-    copyValue(target.current_ip,'ip')+'</div>'+tag(num(up)+' از ۵ وصل',up===5?'good':'warn')+'</div>'+
-    '<ul>'+samples.map(row).join('')+'</ul><div class="ip-row"><small>'+esc(target.rotation_note)+'</small>'+
-    btn('بررسی و تعویض','check',domain)+'</div></section>';
+    (emergency.active?ltr(emergency.host):copyValue(target.current_ip,'ip'))+'</div>'+
+    (emergency.active?tag('CNAME اضطراری فعال','warn'):tag(num(up)+' از ۵ وصل',up===5?'good':'warn'))+'</div>'+
+    (emergency.active?'':'<ul>'+samples.map(row).join('')+'</ul>')+
+    '<div class="ip-row"><small>'+esc(target.rotation_note||'')+'</small></div><div class="row">'+
+    (emergency.active?'':btn('بررسی و تعویض','check',domain))+
+    btn(emergency.host?'پشتیبان اضطراری':'تنظیم حالت اضطراری','cdn-emergency',domain)+
+    (emergency.pending||emergency.restoring?btn('تلاش دوبارهٔ DNS','cdn-retry',domain):'')+'</div></section>';
 }
 function cdn() {
   const c=data.cdn, ranges=c.scan?.ranges||[];
@@ -848,8 +855,9 @@ function cdn() {
   const rangeActive=c.purpose==='scan' && c.active;
   const overview='<div class="cdn-summary"><div>'+tag(c.paused?'متوقف':c.dry_run?'شبیه‌سازی':'تعویض خودکار',c.paused||c.dry_run?'warn':'good')+
     '<small>آخرین دریافت '+date(c.last_run)+'</small></div>'+
-    '<div><small>آستانهٔ قرمز متوالی</small><div class="segmented">'+[2,3].map(n=>
-      '<button data-do="threshold" data-id="'+n+'" aria-pressed="'+(n===c.threshold)+'">'+num(n)+'</button>').join('')+'</div></div>'+
+    '<div><small>آستانهٔ قرمز متوالی</small><div class="segmented">'+[1,2,3].map(n=>
+      '<button data-do="threshold" data-id="'+n+'" aria-pressed="'+(n===c.threshold)+'">'+num(n)+'</button>').join('')+'</div>'+
+    '<small>'+(c.threshold===1?'یک قرمز تازه در هر سه شبکهٔ اصلی':'حالت ۱ به قرمز تازه در هر سه شبکه نیاز دارد')+'</small></div>'+
     '<div><b>'+num(c.ready.length)+' آماده</b><small>'+num(backup)+' مورد در گروه ذخیره</small></div>'+
     '<div><b>'+num(c.manualQueue?.length||0)+' در صف دستی</b><small>سهمیهٔ مصرفی '+num(c.quota)+'</small></div></div>';
   const group=ip=>c.readyProofs?.[ip]?.group==='fallback';
@@ -857,8 +865,8 @@ function cdn() {
     const proof=c.readyProofs?.[ip];
     return '<li class="cdn-ip"><div class="ip-row">'+copyValue(ip,'ip')+
       (group(ip)?tag('ذخیره · خطای دانلود','warn'):tag('آماده','good'))+'</div>'+
-      '<div class="ip-row"><div>'+(proof?.networks?floatScanDots(proof.networks)+'<small>'+date(proof.at)+'</small>':
-        '<small>بدون جزئیات شبکه</small>')+'</div>'+btn('بررسی مجدد','cdn-pool-retest',ip)+'</div></li>';
+      '<div class="ip-row"><div>'+(proof?.monitorNetworks?floatScanDots(proof.monitorNetworks)+'<small>'+date(proof.at)+'</small>':
+        '<small>رنگ مانیتورینگ ثبت نشده</small>')+'</div>'+btn('بررسی مجدد','cdn-pool-retest',ip)+'</div></li>';
   }).join('');
   return card('مدیریت CDN',overview,controls)+
     '<div class="split">'+Object.entries(c.targets).map(domainCard).join('')+'</div>'+
@@ -1409,6 +1417,21 @@ document.addEventListener('click', (e) => {
         if (confirm('پس از تأیید خرابی و تست جایگزین، تعویض انجام شود؟'))
           await act('cdn', { cmd: 'check', value: id });
         break;
+      case 'cdn-emergency': {
+        const state=data.cdn.targets[id].emergency||{};
+        const current=state.host?'<p>پشتیبان '+ltr(state.host)+'</p>':'';
+        const form=state.active?current+
+          '<p>رکورد در حال استفاده یا در انتظار تأیید است. پس از بازگشت به رکورد A می‌تونی مقصد رو تغییر بدی.</p>':
+          '<form id="cdn-emergency-form" class="host-form" data-domain="'+esc(id)+'"><label>دامنهٔ پشتیبان'+
+          '<input name="host" maxlength="254" value="'+esc(state.host||'')+'" placeholder="backup.example.org"></label>'+
+          '<small>هنگام قطعی تأییدشده و خالی بودن مخزن، رکورد به CNAME تغییر می‌کند. پس از تأیید IP تازه به رکورد A برمی‌گردد. برای غیرفعال‌کردن، کادر را خالی ذخیره کنید.</small>'+
+          '<div class="actions"><button class="primary">ذخیرهٔ پشتیبان</button></div></form>';
+        dialog('حالت اضطراری '+ltr(id),form);
+        break;
+      }
+      case 'cdn-retry':
+        await act('cdn',{cmd:'retry',value:id});
+        break;
       case 'cmd':
         if (
           !['live', 'resume'].includes(id) ||
@@ -1483,6 +1506,10 @@ document.addEventListener('submit', (e) => {
       return;
     }
     const formName=form.getAttribute('id')||'';
+    if (formName==='cdn-emergency-form') {
+      await act('cdn',{cmd:'emergency',domain:form.dataset.domain,value:d.host});
+      return;
+    }
     if (formName==='float-scan-form') {
       const checks=formData.getAll('checks');
       if (!checks.length) throw Error('حداقل یکی از تست‌های آپلود، دانلود یا جیتر را انتخاب کنید.');

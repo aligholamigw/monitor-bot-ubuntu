@@ -47,7 +47,8 @@ final class FleetReviewAccess
                 if (!in_array($worker,FleetEngine::WORKERS,true)) { continue; }
                 $samples[$worker]=array_intersect_key($sample,array_flip(['ts','status','count']));
             }
-            $cdn[$domain]=['ip'=>$target['current_ip']??null,'networks'=>$samples];
+            $cdn[$domain]=['ip'=>$target['current_ip']??null,'networks'=>$samples,
+                'emergencyActive'=>!empty($target['emergency_active'])];
         }
         $nodes=[];
         foreach ($cfg['nodes'] as $id=>$node) {
@@ -87,7 +88,7 @@ final class FleetReviewAccess
             default=>'connected',
         },'at'=>$inventoryAt];
         $recent=$this->db->sql("SELECT at,node,kind FROM events WHERE kind IN
-            ('rotate','recover','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
+            ('rotate','recover','emergency-on','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
              'rotation-watch-timeout','reboot-request','reboot-restored','reboot-healthy','outage-restart')
             ORDER BY id DESC LIMIT 20")->fetchAll();
         return ['time'=>$now,'workerAt'=>$this->db->get('beat',0),'connections'=>$connections,'nodes'=>$nodes,

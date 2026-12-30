@@ -10,7 +10,7 @@ return [
     'monitor_socks_proxy' => '', // Optional: socks5h://host:port, or credentials in this private file only.
     'domains' => ['ip1.arvesta.ir', 'ip2.arvesta.ir'],
     'workers' => ['mci-thr', 'mkh-thr', 'rightel'],
-    'failure_threshold' => 3,       // /threshold 2 or /threshold 3
+    'failure_threshold' => 3,       // /threshold 1 requires fresh red on all three primary networks.
     'operator_policy' => 'any',     // any: one primary network, all: every responding primary network
     'red_statuses' => ['down', 'blocked'],
     'max_sample_age' => 300,

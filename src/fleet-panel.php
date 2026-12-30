@@ -174,7 +174,14 @@ final class FleetPanel {
         $cdn['maxAge']=$base['max_sample_age']??300;
         $cdn['targets']=[];
         foreach($base['domains'] as $domain) {
-            $cdn['targets'][$domain]=array_intersect_key($state['targets'][$domain]??[],array_flip(['current_ip','samples','rotation_note','changed_at','not_before']));
+            $target=$state['targets'][$domain]??[];
+            $cdn['targets'][$domain]=array_intersect_key($target,array_flip(['current_ip','samples','rotation_note','changed_at','not_before']));
+            $cdn['targets'][$domain]['emergency']=[
+                'host'=>$target['emergency_host']??null,
+                'active'=>!empty($target['emergency_active']),
+                'pending'=>!empty($target['emergency_change']),
+                'restoring'=>!empty($target['pending']['from_emergency']),
+            ];
         }
         if ($brief) { return $cdn; }
         $cdn+=array_intersect_key($state,array_flip(['scan','manual']));
@@ -183,8 +190,8 @@ final class FleetPanel {
         $cdn['readyProofs']=[];
         foreach ($cdn['ready'] as $ip) {
             $entry=$state['pool'][$ip];
-            if (!empty($entry['networks']) || !empty($entry['download_group'])) {
-                $cdn['readyProofs'][$ip]=['networks'=>$entry['networks']??null,'at'=>$entry['verified_at']??null,
+            if (!empty($entry['monitorNetworks']) || !empty($entry['networks']) || !empty($entry['download_group'])) {
+                $cdn['readyProofs'][$ip]=['monitorNetworks'=>$entry['monitorNetworks']??null,'at'=>$entry['verified_at']??null,
                     'group'=>$entry['download_group']??null];
             }
         }
@@ -208,7 +215,12 @@ final class FleetPanel {
         if ($action==='snapshot') { return $this->snapshot($c,$d); }
         if ($action==='cdn') {
             $app=new App($base,new Store($base['data_dir']),new Network($base));
-            $msg=$app->panelCommand($d['cmd']??'',trim($d['value']??''));
+            if (($d['cmd']??'')==='emergency') {
+                ensureFleet(is_string($d['domain']??null) && is_string($d['value']??null),'مقدار دامنه معتبر نیست.');
+                $msg=$app->configureCdnEmergency($d['domain'],$d['value']);
+            } else {
+                $msg=$app->panelCommand($d['cmd']??'',trim($d['value']??''));
+            }
             $app->save(); $db->event('CDN','control',$msg,false);
             return ['message'=>$msg];
         }

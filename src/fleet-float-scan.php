@@ -13,7 +13,7 @@ final class FleetFloatScan
     public const AVAILABLE_CHECKS=['upload','download','jitter'];
     private const CANDIDATE_FIELDS=['stage','next','deadline','resume','error','fid','ip','name','ticket',
         'digest','answer','testedAt','readyName','evidence','createdAt','detail','skippedAt','priorTestedAt','testRoute',
-        'networks','metrics','probes','manualApprovedAt','retest'];
+        'networks','monitorNetworks','metrics','probes','manualApprovedAt','retest'];
     private ?string $lane=null;
 
     public function __construct(private FleetStore $db,private FleetApi $api) {}
@@ -43,7 +43,7 @@ final class FleetFloatScan
         foreach ($candidates as $candidate) {
             if (!in_array($candidate['stage']??null,['creating','unassigned-new','assigning','live','detaching','hold'],true)
                 || isset($run['endReason'])) { continue; }
-            $row=array_intersect_key($candidate,array_flip(['fid','stage','ip','answer','createdAt','error','networks','retest']));
+            $row=array_intersect_key($candidate,array_flip(['fid','stage','ip','answer','createdAt','error','networks','monitorNetworks','retest']));
             foreach (['active',...self::LIVE_SLOTS] as $slot) {
                 $active=$live[$slot]??[];
                 if (($active['purpose']??null)==='floating' && $active['ticket']===($candidate['ticket']??null)
@@ -663,7 +663,7 @@ final class FleetFloatScan
 
     private function enterLive(array &$run,array $entry,int $now): void
     {
-        unset($run['networks'],$run['probes'],$run['metrics'],$run['detail']);
+        unset($run['networks'],$run['monitorNetworks'],$run['probes'],$run['metrics'],$run['detail']);
         $run['ticket']=bin2hex(random_bytes(12));
         $run['digest']=hash('sha256',$entry['source']);
         $this->db->set('result:'.$run['fid'],[]);
@@ -723,7 +723,7 @@ final class FleetFloatScan
     private function complete(array $run,int $now): void
     {
         $result=array_intersect_key($run,array_flip(['fid','ip','name','loc','node','nodeName','entry','answer','testedAt','evidence','batch','createdAt',
-            'detail','skippedAt','priorTestedAt','testRoute','networks','metrics','probes','checks',
+            'detail','skippedAt','priorTestedAt','testRoute','networks','monitorNetworks','metrics','probes','checks',
             'manualApprovedAt','verification','originName','originSid','deletedAt']));
         $result['sid']=$run['identity'][0];
         $result['retryAt']=($run['testedAt']??$run['skippedAt'])+self::RETEST_DELAY;
@@ -799,7 +799,7 @@ final class FleetFloatScan
     private function clearCurrent(array &$run): void
     {
         foreach (['fid','ip','name','ticket','digest','answer','testedAt','readyName','evidence','createdAt','detail',
-            'skippedAt','priorTestedAt','testRoute','networks','metrics','probes','manualApprovedAt'] as $key) { unset($run[$key]); }
+            'skippedAt','priorTestedAt','testRoute','networks','monitorNetworks','metrics','probes','manualApprovedAt'] as $key) { unset($run[$key]); }
     }
 
     private static function cleanupLead(array $run): int
@@ -1049,6 +1049,7 @@ final class FleetFloatScan
                             && $result['at']<=$run['deadline'];
                         $answer=$fresh && in_array($result['answer'],['green','red','review'],true)?$result['answer']:'retry';
                         if ($fresh && is_array($result['networks']??null)) { $run['networks']=$result['networks']; }
+                        if ($fresh && is_array($result['monitorNetworks']??null)) { $run['monitorNetworks']=$result['monitorNetworks']; }
                         if ($fresh && is_array($result['metrics']??null)) { $run['metrics']=$result['metrics']; }
                         if ($fresh && is_array($result['probes']??null)) { $run['probes']=$result['probes']; }
                         if (!empty($run['autoRetire']) && $answer==='red' && empty($run['firstRedTicket'])) {

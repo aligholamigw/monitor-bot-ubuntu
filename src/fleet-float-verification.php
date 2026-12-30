@@ -80,7 +80,7 @@ trait FleetFloatVerification
         foreach ($db->sql("SELECT fid,payload FROM float_scan_results WHERE fid IN ($placeholders)",$ids) as $row) {
             $item=json_decode($row['payload'],true,16,JSON_THROW_ON_ERROR);
             if (empty($item['deletedAt'])) {
-                $quality[$row['fid']]=array_intersect_key($item,array_flip(['ip','answer','testedAt','networks','metrics',
+                $quality[$row['fid']]=array_intersect_key($item,array_flip(['ip','answer','testedAt','networks','monitorNetworks','metrics',
                     'nodeName','detail','testRoute','verification','originName','manualApprovedAt','checks','probes','sid']));
             }
         }
@@ -119,7 +119,7 @@ trait FleetFloatVerification
     private function recordCheck(array $run,int $now): void
     {
         if (empty($run['ticket'])) { return; }
-        $item=array_intersect_key($run,array_flip(['ip','node','nodeName','answer','detail','testRoute','networks','metrics','probes','inPlace']));
+        $item=array_intersect_key($run,array_flip(['ip','node','nodeName','answer','detail','testRoute','networks','monitorNetworks','metrics','probes','inPlace']));
         $item+=['sid'=>$run['identity'][0],'checks'=>$run['checks']??self::CHECKS,'testedAt'=>$now];
         $this->db->sql('INSERT OR IGNORE INTO float_check_history(fid,ticket,at,payload) VALUES(?,?,?,?)',
             [$run['fid'],$run['ticket'],$now,json_encode($item,JSON_THROW_ON_ERROR)]);
@@ -201,7 +201,7 @@ trait FleetFloatVerification
         $rows=$this->db->get('float-verification-queue')+self::verificationInbox($this->db);
         foreach (self::activeVerifications($this->db) as $active) { $rows[$active['fid']]=$active; }
         foreach ($rows as &$row) {
-            $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks','checks','inPlace']));
+            $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks','monitorNetworks','checks','inPlace']));
             $row['stage']??='queued';
         }
         unset($row);
@@ -340,7 +340,7 @@ trait FleetFloatVerification
         } catch (Throwable $failure) {
             $answer='retry';
             $run['detail']=FleetEngine::error($failure);
-            unset($run['networks'],$run['metrics'],$run['probes']);
+            unset($run['networks'],$run['monitorNetworks'],$run['metrics'],$run['probes']);
         }
         $run['answer']=$answer;
         $run['stage']='done';

@@ -171,7 +171,7 @@ trait BotUi
             'scan-stop' => ['scan', '/scanstop', []], 'scan-resume' => ['scan', '/scanresume', []],
             'dns-pause' => ['dns', '/pause', []], 'dns-resume' => ['dns', '/resume', []],
             'dns-dry' => ['dns', '/dryrun', []], 'dns-confirm-live' => ['dns', '/live', []],
-            'threshold-2' => ['dns', '/threshold', ['2']], 'threshold-3' => ['dns', '/threshold', ['3']],
+            'threshold-1' => ['dns', '/threshold', ['1']], 'threshold-2' => ['dns', '/threshold', ['2']], 'threshold-3' => ['dns', '/threshold', ['3']],
         ];
         if (isset($commands[$action])) {
             [$page, $cmd, $args] = $commands[$action];
@@ -268,12 +268,14 @@ trait BotUi
                 $running = $this->state['paused'] ? 'متوقف' : 'فعال';
                 $threshold = $this->state['threshold'];
                 $text = "⚙️ تنظیمات تعویض DNS\n\n{$mode} · تعویض {$running}\n"
-                    . "آستانه: {$threshold} تست مستقل قرمزِ متوالی\n\n"
+                    . ($threshold===1 ? "آستانهٔ ۱ · یک قرمز تازه در هر سه شبکهٔ اصلی\n\n" : "آستانه: {$threshold} تست مستقل قرمزِ متوالی\n\n")
                     . "🧪 شبیه‌سازی: خرابی و IP پیشنهادی را گزارش می‌دهد. رکورد Cloudflare و موجودی مخزن تغییر نمی‌کنند.\n"
                     . "⚡ واقعی: پس از خرابی تأییدشده، IP جایگزین را روی شبکه‌های آماده تست می‌کند و با نتیجهٔ سبز DNS را تغییر می‌دهد.\n"
                     . "⏸ توقف تعویض: پایش و اسکن ادامه دارند. برای تعویض دوباره «ادامهٔ تعویض» را بزنید.";
                 array_unshift($rows, [
                     $this->state['dry_run'] ? ['⚡ انتخاب حالت واقعی', 'dns-live'] : ['🧪 انتخاب شبیه‌سازی', 'dns-dry'],
+                ], [
+                    [($threshold === 1 ? '✓ ' : '') . '۱ قرمز در هر سه شبکه', 'threshold-1'],
                 ], [
                     $this->state['paused'] ? ['▶️ ادامهٔ تعویض', 'dns-resume'] : ['⏸ توقف تعویض', 'dns-pause'],
                 ], [
@@ -281,7 +283,7 @@ trait BotUi
                     [($threshold === 3 ? '✓ ' : '') . 'آستانهٔ ۳ قرمز', 'threshold-3'],
                 ]);
                 foreach ($this->config['domains'] as $index => $domain) {
-                    if (!empty($this->state['targets'][$domain]['pending'])) {
+                    if (!empty($this->state['targets'][$domain]['pending']) || !empty($this->state['targets'][$domain]['emergency_change'])) {
                         array_unshift($rows, [['تلاش دوبارهٔ ' . $domain, 'retry-' . $index]]);
                     }
                 }
@@ -416,6 +418,7 @@ trait BotUi
         }
         foreach ($this->state['targets'] as $target) {
             if (in_array($ip, [$target['current_ip'] ?? null, $target['pending']['old'] ?? null, $target['pending']['new'] ?? null], true)) { return true; }
+            if (in_array($ip,$target['emergency_active']['ips']??$target['emergency_change']['ips']??[],true)) { return true; }
         }
         return false;
     }

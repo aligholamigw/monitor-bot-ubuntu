@@ -314,6 +314,7 @@ trait Dashboard
     {
         $this->target($domain);
         $t = &$this->state['targets'][$domain];
+        if (!empty($t['emergency_active'])) { return 'CNAME اضطراری فعال است. بعد از تأیید IP تازه، رکورد A خودکار برمی‌گردد.'; }
         if ($this->state['paused'] || $this->state['dry_run']) { return 'برای تعویض، حالت واقعی و پایش فعال را در تنظیمات DNS انتخاب کنید.'; }
         if (!($this->config['require_live_preflight'] ?? true)) { return 'ابتدا تست نهایی جایگزین را در تنظیمات سرور فعال کنید.'; }
         if ($t['pending'] || !empty($t['check_now'])) { return 'درخواست این دامنه در حال بررسی است.'; }

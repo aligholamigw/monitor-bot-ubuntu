@@ -17,7 +17,7 @@ function application(float $networkBudget = 45): array
     }
     if (count($config['domains']) !== 2 || count(array_unique($config['domains'])) !== 2
         || !in_array($config['operator_policy'], ['any', 'all'], true)
-        || !in_array($config['failure_threshold'], [2, 3], true)
+        || !in_array($config['failure_threshold'], [1, 2, 3], true)
         || !$config['admin_user_ids'] || array_filter($config['admin_user_ids'], fn($id) => !ctype_digit((string)$id))) {
         throw new RuntimeException('Invalid domains, operators, threshold or admin IDs.');
     }
