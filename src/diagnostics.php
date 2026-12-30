@@ -74,30 +74,93 @@ final class Diagnostics
         ] : []);
     }
 
+    // Read complete lines newest-first, including the rotated file. The writer stays unlocked while parsing.
+    public static function recent(array $config,float $before,int $from,callable $project,int $limit=100): array
+    {
+        $rows=[];
+        $scannedBytes=0;
+        $last=null;
+        $directory=$config['data_dir'].'/diagnostics';
+        $files=self::snapshotFiles($directory,$from,(int)$before);
+        try {
+            foreach (array_reverse($files) as [$file,$size]) {
+                foreach (self::reverseLines($file,$size) as $line) {
+                    $entry=json_decode($line,true,24);
+                    $at=$entry['ts']??null;
+                    if ((is_int($at) || is_float($at)) && $at<$before) {
+                        if ($at<$from) { return ['entries'=>$rows,'nextBefore'=>null]; }
+                        $scannedBytes+=strlen($line)+1;
+                        $last=(float)$at;
+                        $row=$project($entry);
+                        if ($row!==null) { $rows[]=$row; }
+                        if (count($rows)>=$limit || $scannedBytes>=16*1024*1024) {
+                            return ['entries'=>$rows,'nextBefore'=>$last];
+                        }
+                    }
+                }
+            }
+        } finally {
+            foreach ($files as [$file]) { fclose($file); }
+        }
+        return ['entries'=>$rows,'nextBefore'=>null];
+    }
+
+    private static function reverseLines($file,int $size): Generator
+    {
+        $tail='';
+        $skipTail=true;
+        for ($end=$size;$end>0;$end=$start) {
+            $start=max(0,$end-32768);
+            if (fseek($file,$start)!==0) { return; }
+            $chunk=fread($file,$end-$start);
+            if ($chunk===false || strlen($chunk)!==$end-$start) { return; }
+            $lines=explode("\n",$chunk.$tail);
+            $tail=array_shift($lines);
+            // Skip a trailing partial line and avoid accumulating an oversized invalid row.
+            if ($skipTail && $lines) {
+                array_pop($lines);
+                $skipTail=false;
+            }
+            foreach (array_reverse($lines) as $line) {
+                if ($line!=='' && strlen($line)<=self::MAX_LINE_BYTES) { yield $line; }
+            }
+            if (strlen($tail)>self::MAX_LINE_BYTES) { $tail=str_repeat(' ',self::MAX_LINE_BYTES+1); }
+        }
+        if (!$skipTail && $tail!=='' && strlen($tail)<=self::MAX_LINE_BYTES) { yield $tail; }
+    }
+
+    private static function snapshotFiles(string $root,int $from,int $until): array
+    {
+        if (!is_file($root.'/write.lock')) { return []; }
+        $files=[];
+        $lock=@fopen($root.'/write.lock','rb');
+        if (!$lock || !flock($lock,LOCK_SH)) {
+            if (is_resource($lock)) { fclose($lock); }
+            throw new FleetError('باز کردن فایل گزارش ممکن نیست.');
+        }
+        try {
+            $dates=[self::date($from),self::date($until)];
+            for ($t=$from+86400;$t<$until;$t+=86400) { $dates[]=self::date($t); }
+            $dates=array_unique($dates);
+            sort($dates);
+            foreach ($dates as $date) {
+                foreach (['.jsonl.1','.jsonl'] as $suffix) {
+                    $path=$root.'/'.$date.$suffix;
+                    if (is_file($path) && ($file=@fopen($path,'rb'))) {
+                        $files[]=[$file,(int)fstat($file)['size']];
+                    }
+                }
+            }
+        } finally { fclose($lock); }
+        return $files;
+    }
+
     public static function download(array $config, array $context, int $hours=24): never
     {
         $now = time();
         ensureFleet($hours>=1 && $hours<=144,'بازهٔ گزارش باید بین ۱ تا ۱۴۴ ساعت باشد.');
         $from = $now-$hours*3600;
-        $root = $config['data_dir'].'/diagnostics';
-        $files = [];
-        if (is_dir($root)) {
-            $lock = @fopen($root.'/write.lock', 'c');
-            if (!$lock || !flock($lock, LOCK_SH)) { throw new FleetError('باز کردن فایل گزارش ممکن نیست.'); }
-            try {
-                $dates=[self::date($from)];
-                for ($t=$from+86400;$t<$now;$t+=86400) { $dates[]=self::date($t); }
-                $dates[]=self::date($now);
-                foreach (array_unique($dates) as $date) {
-                    foreach (['.jsonl.1', '.jsonl'] as $suffix) {
-                        $file = $root.'/'.$date.$suffix;
-                        if (is_file($file) && ($fd = @fopen($file, 'rb'))) {
-                            $files[] = [$fd, fstat($fd)['size']];
-                        }
-                    }
-                }
-            } finally { fclose($lock); }
-        }
+        $files=self::snapshotFiles($config['data_dir'].'/diagnostics',$from,$now);
         header('Content-Type: application/x-ndjson; charset=utf-8');
         header('Content-Disposition: attachment; filename="monitor-diagnostics-'.gmdate('Ymd-His', $now).'Z.jsonl"');
         echo self::encode(['event'=>'export', 'format'=>1, 'from_utc'=>gmdate('c',$from),

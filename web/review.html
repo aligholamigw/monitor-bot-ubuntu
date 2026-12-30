@@ -16,6 +16,35 @@
         <p id="review-status" role="status"></p>
         <pre id="review-data" dir="ltr" hidden></pre>
       </section>
+      <section class="panel" id="review-logs" hidden>
+        <h2>لاگ‌های عیب‌یابی</h2>
+        <form id="review-filters" class="review-filters">
+          <label>بازه
+            <select name="hours">
+              <option value="1">۱ ساعت اخیر</option>
+              <option value="6" selected>۶ ساعت اخیر</option>
+              <option value="24">۲۴ ساعت اخیر</option>
+              <option value="72">۷۲ ساعت اخیر</option>
+            </select>
+          </label>
+          <label>دسته
+            <select name="category">
+              <option value="all">همه</option>
+              <option value="live">تست Live</option>
+              <option value="connection">اتصال‌ها</option>
+              <option value="fleet">سرورها و IP شناور</option>
+              <option value="cdn">CDN و DNS</option>
+            </select>
+          </label>
+          <label>IP یا شناسهٔ تست
+            <input name="target" dir="ltr" maxlength="45" autocomplete="off" placeholder="mb-…">
+          </label>
+          <button type="submit" class="primary">خواندن لاگ</button>
+        </form>
+        <p id="review-log-status" role="status"></p>
+        <pre id="review-log-data" dir="ltr" hidden></pre>
+        <button id="review-older" type="button" hidden>صفحهٔ قدیمی‌تر</button>
+      </section>
     </main>
   </body>
 </html>

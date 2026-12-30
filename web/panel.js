@@ -1000,12 +1000,14 @@ function dialog(title, body, form = '') {
   modal.scrollTop = 0;
 }
 function reviewAccessDialog(grant) {
-  const status=grant.expires?'اعتبار تا '+date(grant.expires):'لینک فعالی وجود ندارد.';
+  const status=grant.expires?(grant.diagnostics?'وضعیت و لاگ':'فقط وضعیت')+' · اعتبار تا '+date(grant.expires):
+    'لینک فعالی وجود ندارد.';
   dialog('لینک موقت بررسی',
-    '<p>اعتبار هر لینک دو ساعت است. ساخت لینک تازه، لینک قبلی را باطل می‌کند.</p><p>'+status+'</p>'+
+    '<p>برای بررسی تست Live و خطاهای اتصال، لینک «وضعیت و لاگ» را بسازید. لینک‌ها فقط خواندنی‌اند و دو ساعت اعتبار دارند.</p><p>'+status+'</p>'+
     (grant.url?'<label>لینک خصوصی<input type="text" value="'+esc(grant.url)+'" readonly></label>':'')+
     '<div class="actions">'+(grant.url?btn('کپی لینک','copy',grant.url,'primary'):
-      btn('ساخت لینک دو ساعته','review-access-issue','','primary'))+
+      btn('ساخت لینک وضعیت و لاگ','review-access-issue','diagnostics','primary')+
+      btn('ساخت لینک فقط وضعیت','review-access-issue','status'))+
     (grant.expires?btn('لغو دسترسی','review-access-revoke','','danger'):'')+'</div>');
 }
 async function saveNode(id,node,confirmation=null) {
@@ -1226,6 +1228,8 @@ document.addEventListener('click', (e) => {
         reviewAccessDialog(await api('review-access-status'));
         break;
       case 'review-access-issue':
+        reviewAccessDialog(await api(op,{diagnostics:id==='diagnostics'}));
+        break;
       case 'review-access-revoke':
         reviewAccessDialog(await api(op));
         break;

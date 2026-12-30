@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/fleet-review-diagnostics.php';
+
 final class FleetReviewAccess
 {
     private const KEY='panel-review-access';
@@ -8,12 +10,12 @@ final class FleetReviewAccess
 
     public function __construct(private FleetStore $db) {}
 
-    public function issue(int $now): array
+    public function issue(int $now,bool $diagnostics=false): array
     {
         $token=bin2hex(random_bytes(32));
         $expires=$now+self::LIFETIME;
-        $this->db->set(self::KEY,['hash'=>hash('sha256',$token),'expires'=>$expires]);
-        return compact('token','expires');
+        $this->db->set(self::KEY,['hash'=>hash('sha256',$token),'expires'=>$expires,'diagnostics'=>$diagnostics]);
+        return compact('token','expires','diagnostics');
     }
 
     public function revoke(): void
@@ -21,20 +23,28 @@ final class FleetReviewAccess
         $this->db->set(self::KEY,[]);
     }
 
-    public function expires(int $now): int
+    public function status(int $now): array
     {
-        $expires=$this->db->get(self::KEY)['expires']??0;
-        return $expires>$now?$expires:0;
+        $grant=$this->db->get(self::KEY);
+        $expires=$grant['expires']??0;
+        return $expires>$now?['expires'=>$expires,'diagnostics'=>($grant['diagnostics']??false)===true]:['expires'=>0];
     }
 
     public function allows(string $header,int $now): bool
     {
-        if (!preg_match('/^Bearer ([0-9a-f]{64})$/D',$header,$match)) { return false; }
-        $grant=$this->db->get(self::KEY);
-        return ($grant['expires']??0)>$now && hash_equals($grant['hash'],hash('sha256',$match[1]));
+        return $this->scope($header,$now)!==null;
     }
 
-    public function snapshot(int $now): array
+    public function scope(string $header,int $now): ?string
+    {
+        if (!preg_match('/^Bearer ([0-9a-f]{64})$/D',$header,$match)) { return null; }
+        $grant=$this->db->get(self::KEY);
+        if (($grant['expires']??0)<=$now || !is_string($grant['hash']??null)
+            || !hash_equals($grant['hash'],hash('sha256',$match[1]))) { return null; }
+        return ($grant['diagnostics']??false)===true?'diagnostics':'status';
+    }
+
+    public function snapshot(int $now,bool $diagnostics=false): array
     {
         $cfg=$this->db->settings();
         $base=$this->db->base;
@@ -91,8 +101,13 @@ final class FleetReviewAccess
             ('rotate','recover','emergency-on','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
              'rotation-watch-timeout','reboot-request','reboot-restored','reboot-healthy','outage-restart')
             ORDER BY id DESC LIMIT 20")->fetchAll();
-        return ['time'=>$now,'workerAt'=>$this->db->get('beat',0),'connections'=>$connections,'nodes'=>$nodes,
+        $snapshot=['time'=>$now,'workerAt'=>$this->db->get('beat',0),'connections'=>$connections,'nodes'=>$nodes,
             'cdn'=>['lastRun'=>$state['last_run']??0,'maxSampleAge'=>$base['max_sample_age']??300,'domains'=>$cdn],
             'recent'=>$recent];
+        if ($diagnostics) {
+            $snapshot['diagnostics']=true;
+            $snapshot['live']=(new FleetReviewDiagnostics($this->db))->liveContext($state);
+        }
+        return $snapshot;
     }
 }

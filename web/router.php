@@ -33,7 +33,7 @@ function respond(array $reply,int $code=200): never {
     http_response_code($code);
     echo json_encode($reply,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); exit;
 }
-$review=$path==='/review/status';
+$review=in_array($path,['/review/status','/review/diagnostics'],true);
 if ($review && ($_SERVER['REQUEST_METHOD']!=='GET' || (!$viaHttps && $publicOrigin!==''))) {
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
@@ -55,10 +55,15 @@ try {
     if ($review) {
         $access=new FleetReviewAccess($db);
         $now=time();
-        if (!$access->allows($authorization,$now)) {
+        $scope=$access->scope($authorization,$now);
+        if ($scope===null) {
             respond(['error'=>'لینک بررسی معتبر نیست یا منقضی شده.'],401);
         }
-        respond($access->snapshot($now));
+        if ($path==='/review/diagnostics') {
+            if ($scope!=='diagnostics') { respond(['error'=>'این لینک فقط برای مشاهدهٔ وضعیت است.'],403); }
+            respond((new FleetReviewDiagnostics($db))->read($_GET,$now));
+        }
+        respond($access->snapshot($now,$scope==='diagnostics'));
     }
     $d=json_decode(file_get_contents('php://input',false,null,0,131073),true,24,JSON_THROW_ON_ERROR);
     $action=$d['action']??'';
@@ -95,10 +100,11 @@ try {
         $access=new FleetReviewAccess($db);
         if ($action==='review-access-revoke') { $access->revoke(); }
         if ($action==='review-access-issue') {
-            $grant=$access->issue(time());
-            respond(['expires'=>$grant['expires'],'url'=>$expectedOrigin.'/review#'.$grant['token']]);
+            $grant=$access->issue(time(),($d['diagnostics']??false)===true);
+            respond(['expires'=>$grant['expires'],'diagnostics'=>$grant['diagnostics'],
+                'url'=>$expectedOrigin.'/review#'.$grant['token']]);
         }
-        respond(['expires'=>$access->expires(time())]);
+        respond($access->status(time()));
     }
     if ($action==='inventory-catalog' || $action==='inventory-refresh-sub') {
         $catalog=new FleetCatalog($db);
@@ -143,6 +149,10 @@ try {
     }
     respond((new FleetPanel($db))->run($action,$d));
 } catch(Throwable $e) {
+    if ($review) {
+        if ($e instanceof FleetError) { respond(['error'=>$e->getMessage()],400); }
+        respond(['error'=>'گزارش بررسی در دسترس نیست.'],503);
+    }
     if (isset($config) && in_array($action??'',['inventory-catalog','inventory-refresh-sub','float-profile'],true)) {
         Diagnostics::write($config,'subscription.request_error',['action'=>$action]+Diagnostics::error($e));
     }

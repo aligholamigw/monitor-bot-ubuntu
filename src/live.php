@@ -456,7 +456,8 @@ trait LiveOperations
                     'detail'=>$detail,'route'=>$route,'networks'=>$networks,'monitorNetworks'=>$scan['monitorNetworks']??null,
                     'metrics'=>$scan['metrics']??null,'probes'=>$scan['probes']??null]);
                 Diagnostics::write($this->config,'fleet.live_result',['ip'=>$ip,'answer'=>$answer,'tag'=>$active['tag'],
-                    'route'=>$route,'detail'=>$detail,'networks'=>$networks]);
+                    'route'=>$route,'detail'=>$detail,'networks'=>$networks,'monitorNetworks'=>$scan['monitorNetworks']??null,
+                    'metrics'=>$scan['metrics']??null,'probes'=>$scan['probes']??null]);
             }
             $this->state['live'][$slot]=null;
             $this->save();
@@ -723,26 +724,13 @@ trait LiveOperations
                 } else {
                     $job = $this->api->liveJob($a['job_id'], $a['backup'] ?? false);
                     if (($job['status'] ?? '') === 'done') {
+                        if (isset($this->config['fleet_key'])) { $this->logLiveChecks($job,$a); }
                         if (($a['purpose']??null)==='floating' && isset($a['checks'])) {
                             $scan=LiveResult::floatingScan($job,$a,$now,$this->config['live_job_timeout']);
                             $this->liveFinished(LiveVerdict::Inconclusive,$now,'هویت یا دادهٔ تست Live قابل تأیید نبود.',$job,$slot,$scan);
                             return;
                         }
                         $verdict = LiveResult::verdict($job, $a, $a['workers'] ?? $this->config['live_workers'], $this->config['live_checks'], $now, $this->config['live_job_timeout']);
-                        if (isset($this->config['fleet_key'])) {
-                            $checks = [];
-                            foreach (array_slice(is_array($job['results']??null)?$job['results']:[],0,10) as $result) {
-                                if (!is_array($result) || !in_array($result['worker_id']??null,$this->config['live_workers'],true)) { continue; }
-                                foreach (array_slice(is_array($result['checks']??null)?$result['checks']:[],0,12) as $check) {
-                                    if (!is_array($check) || !in_array($check['name']??null,['connect','upload','download','jitter'],true)) { continue; }
-                                    $checks[] = ['worker'=>$result['worker_id'],'name'=>$check['name'],
-                                        'status'=>in_array($check['status']??null,['ok','weak','down','blocked','error','timeout'],true)?$check['status']:'other',
-                                        'value'=>is_numeric($check['value']??null)?(float)$check['value']:null];
-                                }
-                            }
-                            Diagnostics::write($this->config,'cdn.live_checks',['ip'=>$a['ip'],'tag'=>$a['tag']??null,
-                                'workers'=>$a['workers']??[],'done'=>(int)($job['workers_done']??0),'checks'=>$checks]);
-                        }
                         $reason = $verdict === LiveVerdict::Unsuitable ? 'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.' : 'نتیجهٔ معتبر و کامل دریافت نشد.';
                         $this->liveFinished($verdict, $now, $reason,$job,$slot);
                         return;
@@ -759,6 +747,25 @@ trait LiveOperations
             }
             $this->save(); return;
         }
+    }
+
+    private function logLiveChecks(array $job,array $active): void
+    {
+        $workers=$active['workers']??$this->config['live_workers'];
+        $checks=[];
+        foreach (array_slice(is_array($job['results']??null)?$job['results']:[],0,10) as $result) {
+            if (!is_array($result) || !in_array($result['worker_id']??null,$workers,true)) { continue; }
+            foreach (array_slice(is_array($result['checks']??null)?$result['checks']:[],0,12) as $check) {
+                if (!is_array($check) || !in_array($check['name']??null,['connect','upload','download','jitter'],true)) { continue; }
+                $checks[]=['worker'=>$result['worker_id'],'name'=>$check['name'],
+                    'status'=>in_array($check['status']??null,['ok','weak','down','blocked','error','timeout'],true)?$check['status']:'other',
+                    'value'=>is_numeric($check['value']??null)?(float)$check['value']:null];
+            }
+        }
+        $event=$active['purpose']==='floating'?'fleet.live_checks':'cdn.live_checks';
+        Diagnostics::write($this->config,$event,['ip'=>$active['ip'],'tag'=>$active['tag']??null,'purpose'=>$active['purpose'],
+            'route'=>empty($active['backup'])?'primary':'backup','workers'=>$workers,
+            'done'=>(int)($job['workers_done']??0),'checks'=>$checks]);
     }
 
     private function scheduleRegular(int $now): void
@@ -905,6 +912,7 @@ trait LiveOperations
         // Persist unique tag and spent quota BEFORE POST. Recover a lost response by recent jobs.
         $this->save();
         Diagnostics::write($this->config,'cdn.live_submit',$intent+['tag'=>$tag,'workers'=>$online,
+            'checks'=>$this->config['live_checks'],
             'route'=>$backup?'backup':'primary','used'=>$route['observed_used']??null,'limit'=>$route['limit']??null]);
         try {
             $created = $this->api->liveCreate(['source' => $source, 'workers' => $online, 'rounds' => 1,
