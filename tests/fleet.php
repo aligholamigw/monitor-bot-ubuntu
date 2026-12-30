@@ -421,6 +421,7 @@ $db->set('reboot:demo',[]);
 $probe=new ReflectionMethod(FleetEngine::class,'watchRotatedEdge');
 $watch=['job'=>['old'=>'1.1.1.1','oldName'=>'Monitor-1','previousFid'=>100,'new'=>'1.1.1.4','record'=>'abc','testedGreen'=>true],
     'confirmed'=>$now,'dnsAt'=>$now+60,'checkAt'=>$now+480,'until'=>$now+2400,'stage'=>'waiting'];
+$queuedBeforeWatch=$db->get('float-verification-queue');
 $liveState=['rotationWatch'=>$watch,'signal'=>'pattern','ip'=>'1.1.1.4'];
 $scanWatch=function(int $at,array $colors,string $ip='1.1.1.4') use ($probe,$watchEngine,$watchNode,&$liveState): void {
     $feed=sample($at,$colors);
@@ -452,8 +453,8 @@ $scanWatch($now+690,['ok','ok','ok','weak','ok']);
 checkFleet(empty($liveState['rotationWatch']['healthyAt']),'weak network alone does not start the stable green window');
 $scanWatch($now+700,array_fill(0,5,'ok'));
 $scanWatch($now+821,array_fill(0,5,'ok'));
-checkFleet(!isset($liveState['rotationWatch']) && !empty($db->get('float-verification-queue')[100]['autoRetire']),
-    'only a stable replacement queues cross-server verification of the previous IP');
+checkFleet(!isset($liveState['rotationWatch']) && $db->get('float-verification-queue')===$queuedBeforeWatch,
+    'stability of the replacement does not reschedule the older IP');
 $liveState=['rotationWatch'=>array_replace($watch,['job'=>$watch['job']+['edgeDrop'=>true]]),'ip'=>'1.1.1.1'];
 $watchApi->ip='1.1.1.1';
 $restarts=$watchApi->restarts;

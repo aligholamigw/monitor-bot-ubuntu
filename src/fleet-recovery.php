@@ -56,18 +56,16 @@ trait FleetRecovery
                 $st['rotationWatch']=$watch;
                 $record=$this->api->record($node);
                 ensureFleet($record['id']===$job['record'] && $record['content']===$job['new'],'DNS در بازخوانی سلامت مستقر نیست.');
-                $this->api->checkUnused($job['old']);
                 $db=$this->db;
                 $db->db->beginTransaction();
                 try {
-                    (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,$job+['autoRetire'=>true],$now);
                     if (empty($watch['attempted']) && empty($watch['restartAt'])) {
                         $duration=$watch['healthyAt']-$watch['confirmed'];
                         $db->set('rotation-delays:'.$id,array_slice([...$db->get('rotation-delays:'.$id),$duration],-20));
                     }
                     unset($st['rotationWatch']);
                     $db->set('state:'.$id,$st);
-                    $db->event($node['name'],'rotation-stable','IP جدید پایدار شد. بازآزمایی شناور قبلی روی سرور دیگری در صف است.');
+                    $db->event($node['name'],'rotation-stable','پایداری IP جدید در مانیتورینگ تأیید شد.');
                     $db->db->commit();
                 } catch (Throwable $e) {
                     $db->db->rollBack();

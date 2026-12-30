@@ -189,11 +189,34 @@ trait FleetFloatVerification
     // The rotation transaction queues this only after reading the new authoritative DNS value.
     public function queueRetired(string $id,array $node,array $job,int $when): void
     {
+        $schedule=[];
+        if (isset($job['retiredAt'])) {
+            $policy=self::retiredPolicy($this->db,$id);
+            if (!in_array($policy,['release','delete'],true)) { return; }
+            $fid=$job['previousFid'];
+            $queued=$this->db->get('float-verification-queue')[$fid]??null;
+            if (($queued && (isset($queued['retiredAt']) || ($queued['origin']??null)!==$id || ($queued['ip']??null)!==$job['old']))
+                || in_array($fid,array_column(self::activeVerifications($this->db),'fid'),true)) { return; }
+            $schedule=['retiredAt'=>$job['retiredAt'],'retiredAttempt'=>1,'autoRetire'=>$policy==='delete',
+                'replacement'=>$job['new']];
+            $when=max($when,$job['retiredAt']+3600);
+        }
         $this->enqueueVerification(['fid'=>$job['previousFid'],'ip'=>$job['old'],'name'=>$job['oldName'],
             'origin'=>$id,'originName'=>$node['name'],'excludeSid'=>$node['serverId'],
-            'originIdentity'=>self::identity($node),'next'=>$when]+
+            'originIdentity'=>self::identity($node),'next'=>$when]+$schedule+
             (isset($job['reviewLink'])?['reviewLink'=>$job['reviewLink']]:[])+
             (!empty($job['autoRetire'])?['autoRetire'=>true,'replacement'=>$job['new'],'stableAt'=>$when]:[]));
+    }
+
+    public static function retiredPolicy(FleetStore $db,string $id): string
+    {
+        $policy='delete';
+        foreach (FleetCatalog::reviewLinks($db) as $link) {
+            if (($link['node']??null)!==$id) { continue; }
+            if (in_array($link['policy'],['off','audit'],true)) { return $link['policy']; }
+            if ($link['policy']==='release') { $policy='release'; }
+        }
+        return $policy;
     }
 
     private function enqueueVerification(array $request): void
@@ -215,7 +238,8 @@ trait FleetFloatVerification
         foreach (self::activeVerifications($this->db) as $active) { $rows[$active['fid']]=$active; }
         foreach ($rows as &$row) {
             $canCancel=($row['stage']??'queued')==='queued' && (!empty($row['manual']) || isset($inbox[$row['fid']]));
-            $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks','monitorNetworks','checks','inPlace']));
+            $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks',
+                'monitorNetworks','checks','inPlace','retiredAttempt']));
             $row['stage']??='queued';
             $row['canCancel']=$canCancel;
         }
@@ -388,6 +412,10 @@ trait FleetFloatVerification
             ensureFleet(in_array($run['reviewLink'],FleetCatalog::reviewLinks($this->db),true),
                 'سیاست بازآزمایی سرور قبلی تغییر کرده است.');
         }
+        if ($requirePolicy && isset($run['retiredAt'])) {
+            ensureFleet($node['mode']==='live' && in_array(self::retiredPolicy($this->db,$run['origin']),['release','delete'],true),
+                'سیاست بازآزمایی سرور قبلی تغییر کرده است.');
+        }
         ensureFleet($record['content']!==$run['ip'],'شناور هنوز روی DNS سرور قبلی است.');
         $this->api->checkUnused($run['ip']);
         return [$node,$record['content']];
@@ -460,16 +488,50 @@ trait FleetFloatVerification
         $this->db->set('used',$used);
         if (!$released) { return; }
         $this->db->set('retired:'.$run['ip'],[]);
-        $this->db->event($run['nodeName'],'float-verified',$run['ip'].(!empty($run['deletedAt'])
-            ?' • بعد از دو تست قرمز و تأیید سلامت مقصد، حذف در هتزنر تأیید شد.'
+        if (isset($run['retiredAt'])) {
+            $history=$this->db->get('float-review-history');
+            array_unshift($history,['ip'=>$run['ip'],'node'=>$run['originName'],'action'=>empty($run['deletedAt'])?'released':'deleted',
+                'at'=>$run['deletedAt']??$run['testedAt']]);
+            $this->db->set('float-review-history',array_slice($history,0,12));
+        }
+        $this->db->event($run['originName']??$run['nodeName'],'float-verified',$run['ip'].(!empty($run['deletedAt'])
+            ?' • فیلتری در بازآزمایی تأیید شد و حذف از هتزنر بازخوانی شد.'
             :' • تست سالم بود و شناور به مخزن برگشت.'),false);
+    }
+
+    private function finishRetiredAttempt(array &$run,int $now): void
+    {
+        if ($run['retiredAttempt']===1) {
+            $run['retiredRetryAt']=max($run['retiredAt']+7200,$now+300);
+            $run['detail']='نتیجهٔ دور اول ثبت شد و بازآزمایی دوم در صف است.';
+        } elseif ($run['answer']==='red') {
+            $run['detail']='نتیجهٔ قرمز ثبت شد و شرایط حذف خودکار تأیید نشد.';
+        }
+        $this->complete($run,$now);
     }
 
     private function deleteVerifiedRetired(array &$run,int $now): void
     {
         [$origin,$current]=$this->originContext($run);
         $state=$this->db->get('state:'.$run['origin']);
-        if ($current!==$run['replacement'] || ($state['ip']??null)!==$current || ($state['signal']??'')!=='healthy'
+        if (isset($run['retiredAt'])) {
+            $green=($state['ip']??null)===$current && ($state['at']??0)>=$now-90
+                && FleetEngine::freshRotationGreen($origin,$state,max($now-300,$run['retiredAt'],
+                    $state['lastChange']??0,$state['repairAt']??0))!==null;
+            $secondRed=$run['retiredAttempt']===2 && ($run['firstRetiredAnswer']??null)==='red'
+                && $run['identity'][0]!==$origin['serverId'];
+            $confirmed=self::retiredPolicy($this->db,$run['origin'])==='delete' && ($green || $secondRed)
+                && self::source($this->db,$run,$now)!==null;
+            if (!$confirmed) {
+                $this->finishRetiredAttempt($run,$now);
+                return;
+            }
+            $inventory=$this->api->inventory();
+            $server=$this->api->server($origin,$inventory);
+            $owned=array_filter($inventory['floats'],static fn($float)=>$float['server']===$server['id'] && !$float['blocked']);
+            ensureFleet($current===$server['ip'] || in_array($current,array_column($owned,'ip'),true),
+                'مالکیت IP فعلی سرور مبدأ در هتزنر تأیید نشد.');
+        } elseif ($current!==$run['replacement'] || ($state['ip']??null)!==$current || ($state['signal']??'')!=='healthy'
             || ($state['at']??0)<$now-90
             || FleetEngine::freshRotationGreen($origin,$state,max($now-300,$run['stableAt']-120,$state['repairAt']??0))===null) {
             $run['detail']='دو تست قرمز ثبت شد. سلامت تازهٔ IP جایگزین هنوز برای حذف تأیید نشده است.';
@@ -480,14 +542,30 @@ trait FleetFloatVerification
         ensureFleet(($f['protection']['delete']??true)===false && ($this->db->get('used')[$run['ip']]??null)===self::VERIFY_RESERVATION,
             'مالکیت یا اجازهٔ حذف شناور قبلی تأیید نشد.');
         $this->transition($run,'verify-delete-confirm',$now);
-        $this->api->retireFloat($run['fid'],true);
+        try { $this->api->retireFloat($run['fid'],true); }
+        catch (Throwable $failure) {
+            $run['error']=FleetEngine::error($failure);
+            if (empty($run['retiredDeleteRetried'])) { $run['retiredDeleteRetryAt']=$now+20; }
+            $this->save($run);
+            Diagnostics::write($this->db->base,'fleet.review_error',['ip'=>$run['ip']]+Diagnostics::error($failure));
+        }
     }
 
     private function confirmVerifiedRetired(array &$run,int $now): void
     {
-        if (!self::absent($this->api->inventory(),$run['fid'],$run['ip'])) { $this->wait($run,$now); return; }
-        $run['deletedAt']=$now;
-        $this->complete($run,$now);
+        if (!in_array($run['fid'],array_column($this->api->inventory()['floats'],'id'),true)) {
+            $run['deletedAt']=$now;
+            $this->complete($run,$now);
+            return;
+        }
+        if (isset($run['retiredDeleteRetryAt']) && $run['retiredDeleteRetryAt']<=$now && $now<$run['deadline']) {
+            unset($run['retiredDeleteRetryAt']);
+            $run['retiredDeleteRetried']=true;
+            $this->save($run);
+            $this->deleteVerifiedRetired($run,$now);
+            return;
+        }
+        $this->wait($run,$now);
     }
 
     public function resumeVerification(int $fid,int $now): void

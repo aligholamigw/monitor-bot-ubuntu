@@ -243,12 +243,12 @@ final class FleetEngine {
         try {
             $db->set('state:'.$id,$st); $db->set('job:'.$id,[]);
             $db->set('retired:'.$job['new'],['active'=>true,'id'=>'']);
-            $retired=['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>time(),'dns'=>$n['dns']];
-            if ($edgeWatch) { $retired['cross']=true; }
-            elseif (!empty($job['manual'])) {
+            $retired=['id'=>$id,'sid'=>$server['id'],'fid'=>$job['previousFid']??null,'at'=>$st['lastChange'],'dns'=>$n['dns']];
+            $retired['detectedAt']=empty($job['manual'])?min($retired['at'],(int)($job['at']??$retired['at'])):$retired['at'];
+            if (!empty($job['previousFid']) && isset($job['oldName'])
+                && in_array(FleetFloatScan::retiredPolicy($db,$id),['release','delete'],true)) {
                 $retired['cross']=true;
-                $ttl=(int)($a['ttl']??0);
-                (new FleetFloatScan($db,$api))->queueRetired($id,$n,$job,time()+($ttl>1?max(60,$ttl):300));
+                (new FleetFloatScan($db,$api))->queueRetired($id,$n,$job+['retiredAt'=>$retired['detectedAt']],$retired['at']);
             }
             $db->set('retired:'.$job['old'],$retired);
             $db->event($n['name'],'rotate',$n['dns']."\n".$job['old'].' → '.$job['new'].' • DNS تأیید شد');

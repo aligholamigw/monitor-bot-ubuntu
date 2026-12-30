@@ -436,6 +436,7 @@ function floatingVerificationCard(items) {
   return card('صف بررسی شناورها','<ul class="scan-ip-list">'+items.map(item=>
     '<li class="scan-ip current '+(item.stage==='live'?'testing':'')+'"><span class="scan-status-dot"></span><div><strong>'+
     ltr(item.ip)+'</strong><small>'+[item.originName?'مبدأ '+item.originName:'',item.nodeName?'تست روی '+item.nodeName:'',
+      item.retiredAttempt?'بازآزمایی '+num(item.retiredAttempt):'',
       (item.checks||[]).map(key=>floatChecks[key]?.[1]).join('، ')]
       .filter(Boolean).map(esc).join(' · ')+'</small></div>'+tag(phases[item.stage]||item.stage,'warn')+
     (item.stage==='queued' && item.next>data.time && !item.error?'<small class="scan-ip-time">نوبت بررسی '+date(item.next,false)+'</small>':'')+
@@ -623,17 +624,22 @@ function stock(ownersOnly=false) {
       (item?'<div class="float-profile-strip"><span>'+(profile?.label?esc(profile.label):'کانفیگ تست انتخاب نشده')+
         (profile?.label?' · '+esc({off:'خاموش',audit:'فقط گزارش',release:'بازگشت سالم‌ها',delete:'بازگشت و حذف خودکار'}[profile.policy]||''):'')+
         '</span><div class="row">'+rotateFloatButton(item.id)+btn('کانفیگ تست','float-profile',item.id)+'</div></div>':'')+
-      lines(sorted,(ip)=>line(ip,(fresh && ip.ip===dns.ip?tag('روی دامنه','good'):
+      lines(sorted,(ip)=>{
+        if (fresh && ip.ip===dns.ip) return line(ip,tag('روی دامنه','good'));
+        const check=verification[ip.id];
+        const colors=check?.monitorNetworks||history[ip.id]?.[0]?.monitorNetworks||quality[ip.id]?.monitorNetworks;
+        return line(ip,
         tag(ip.blocked?'مسدود':'اختصاص‌یافته',ip.blocked?'bad':'')+reviewBadge(ip)+
-        (item && fresh && profile?.label && profile.policy!=='off' && !ip.blocked && !verification[ip.id] &&
+        (item && fresh && profile?.label && profile.policy!=='off' && !ip.blocked && !check &&
           ip.name.startsWith(cfg.prefix) && !data.reviews?.[ip.id] ?
           btn('ثبت IP قبلی','float-mark-retired',item.id+'/'+ip.id):'')+
-        (item && fresh && item.node.mode==='live' && !ip.blocked && !verification[ip.id] &&
+        (item && fresh && item.node.mode==='live' && !ip.blocked && !check &&
           !['checking','pending','hold','green'].includes(data.reviews?.[ip.id]?.stage) ?
-          btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : ''))+
-        (history[ip.id]?.[0]?.monitorNetworks?floatScanDots(history[ip.id][0].monitorNetworks):'')+
-        (history[ip.id]?.length?floatProofLabels(history[ip.id]) :'')+
-        (item && !ip.blocked?(verification[ip.id]?tag('در صف تست','warn'):btn('تست روی همین سرور','float-test-options',ip.id)):'')))+'</section>';
+          btn('حذف IP فیلترشده','float-delete',item.id+'/'+ip.id,'danger') : '')+
+        (colors?floatScanDots(colors):'')+
+        (check?tag(check.retiredAttempt?'بازآزمایی '+num(check.retiredAttempt):'در صف تست','warn'):
+          item && fresh && !ip.blocked?btn('تست روی همین سرور','float-test-options',ip.id):''));
+      })+'</section>';
   }).join('');
   if (ownersOnly) return serverCards || '<p class="float-empty">شناور اختصاص‌یافته‌ای پیدا نشد.</p>';
   const orderedFree=[...data.pool,...free.filter(ip=>!eligible.has(ip.id))];

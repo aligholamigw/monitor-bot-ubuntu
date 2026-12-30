@@ -208,6 +208,62 @@ final class FleetReview
         return true;
     }
 
+    private function scheduleRecordedRetirements(array $inventory,array &$reviews,int $now): bool
+    {
+        $db=$this->db;
+        $cfg=$this->api->cfg;
+        $queued=$db->get('float-verification-queue');
+        $active=array_column(FleetFloatScan::activeVerifications($db),null,'fid');
+        $owners=[];
+        foreach ($cfg['nodes'] as $id=>$node) { $owners[$node['serverId']]=[$id,$node]; }
+        foreach ($inventory['floats'] as $float) {
+            $sid=$float['server'];
+            [$id,$node]=$owners[$sid]??[null,null];
+            $fid=$float['id'];
+            $ip=$float['ip'];
+            $row=$reviews[$fid]??[];
+            if (!$node || $node['mode']!=='live' || $node['user']!=='root' || $float['blocked']
+                || isset($active[$fid]) || isset($queued[$fid]['retiredAt']) || FleetFloatScan::isTemporary($float['name'])
+                || in_array($row['stage']??null,['pending','hold'],true)
+                || (($row['stage']??null)==='checking' && ($row['at']??0)>$now-600)) { continue; }
+            $old=$db->get('retired:'.$ip);
+            $at=($old['id']??null)===$id && ($old['sid']??null)===$sid && ($old['dns']??null)===$node['dns']
+                && ($old['fid']??null)===$fid?(int)($old['detectedAt']??$old['at']??0):0;
+            if (!$at && empty($old['active']) && $cfg['prefix']!=='' && str_starts_with($float['name'],$cfg['prefix'])) {
+                $at=(int)$db->sql("SELECT MAX(at) FROM events WHERE node=? AND kind='rotate' AND instr(msg,?)=1",
+                    [$node['name'],$node['dns']."\n".$ip.' → '])->fetchColumn();
+            }
+            if ($at<=0 || $at>$now || !in_array(FleetFloatScan::retiredPolicy($db,$id),['release','delete'],true)
+                || $db->get('job:'.$id) || $db->get('reboot:'.$id)) { continue; }
+            try {
+                $replacement=$this->api->record($node)['content'];
+                if ($replacement===$ip || !App::publicIPv4($replacement)) { continue; }
+                $db->db->beginTransaction();
+                try {
+                    (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,[
+                        'previousFid'=>$fid,'old'=>$ip,'oldName'=>$float['name'],'new'=>$replacement,'retiredAt'=>$at,
+                    ],$now);
+                    $scheduled=isset($db->get('float-verification-queue')[$fid]['retiredAt']);
+                    if ($scheduled) {
+                        unset($reviews[$fid]);
+                        $db->set('reviews',$reviews);
+                        if (($db->get('review-slot')['fid']??null)===$fid) { $db->set('review-slot',[]); }
+                    }
+                    $db->db->commit();
+                } catch (Throwable $failure) {
+                    $db->db->rollBack();
+                    throw $failure;
+                }
+                if (!$scheduled) { continue; }
+                return true;
+            } catch (Throwable $failure) {
+                Diagnostics::write($db->base,'fleet.review_error',['ip'=>$ip]+Diagnostics::error($failure));
+                return true;
+            }
+        }
+        return false;
+    }
+
     public function maintain(int $now): void
     {
         $db=$this->db; $cfg=$this->api->cfg;
@@ -230,7 +286,8 @@ final class FleetReview
             return;
         }
         $inv=$db->get('inventory');
-        if ((!$links && !$reviews) || empty($inv['floats']) || ($inv['at']??0)<$now-600) { return; }
+        if (empty($inv['floats']) || ($inv['at']??0)<$now-600) { return; }
+        if ($this->scheduleRecordedRetirements($inv,$reviews,$now) || (!$links && !$reviews)) { return; }
         $original=$reviews;
         foreach ($reviews as $fid=>$row) {
             if (!in_array($row['stage'],['pending','hold'],true) && ($links[$row['host']]??null)!==$row['link']) {

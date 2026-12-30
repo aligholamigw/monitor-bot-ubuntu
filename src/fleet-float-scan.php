@@ -815,6 +815,11 @@ final class FleetFloatScan
         $assigned=array_column(array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']),'ip');
         $result=$this->api->persistFloating($node,$server,$assigned,[$run['ip']]);
         ensureFleet(!in_array($run['ip'],$result['present'],true),'پاک‌سازی IP روی سرور تأیید نشد.');
+        if (isset($run['retiredAt']) && $run['answer']!=='green') {
+            if (!empty($run['autoRetire']) && $run['answer']==='red') { $this->transition($run,'verify-delete',$now); }
+            else { $this->finishRetiredAttempt($run,$now); }
+            return;
+        }
         if (!empty($run['autoRetire']) && $run['answer']==='red' && !empty($run['firstRedTicket'])) {
             $this->transition($run,'verify-delete',$now);
             return;
@@ -894,6 +899,12 @@ final class FleetFloatScan
                 $run['stage']='done';
                 $this->save($run);
                 if ($verifying) { $this->finishVerification($run,$batchReview); }
+                if (isset($run['retiredRetryAt'])) {
+                    $request=array_intersect_key($run,array_flip(['fid','ip','name','origin','originName','excludeSid',
+                        'originIdentity','retiredAt','autoRetire','replacement','checks']));
+                    $this->enqueueVerification($request+['next'=>$run['retiredRetryAt'],'retiredAttempt'=>2,
+                        'firstRetiredAnswer'=>$run['answer']]);
+                }
                 if ($batchReview) {
                     $batch=$db->get('float-scan');
                     if (($batch['batch']??null)===$prior['batch']) {
@@ -1239,7 +1250,7 @@ final class FleetFloatScan
                         if ($fresh && is_array($result['monitorNetworks']??null)) { $run['monitorNetworks']=$result['monitorNetworks']; }
                         if ($fresh && is_array($result['metrics']??null)) { $run['metrics']=$result['metrics']; }
                         if ($fresh && is_array($result['probes']??null)) { $run['probes']=$result['probes']; }
-                        if (!empty($run['autoRetire']) && $answer==='red' && empty($run['firstRedTicket'])) {
+                        if (!isset($run['retiredAt']) && !empty($run['autoRetire']) && $answer==='red' && empty($run['firstRedTicket'])) {
                             $this->recordCheck($run+['answer'=>'red'],$now);
                             $run['firstRedTicket']=$run['ticket'];
                             $this->transition($run,'assigning',$now);
