@@ -181,6 +181,7 @@ trait FleetFloatVerification
         $this->enqueueVerification(['fid'=>$job['previousFid'],'ip'=>$job['old'],'name'=>$job['oldName'],
             'origin'=>$id,'originName'=>$node['name'],'excludeSid'=>$node['serverId'],
             'originIdentity'=>self::identity($node),'next'=>$when]+
+            (isset($job['reviewLink'])?['reviewLink'=>$job['reviewLink']]:[])+
             (!empty($job['autoRetire'])?['autoRetire'=>true,'replacement'=>$job['new'],'stableAt'=>$when]:[]));
     }
 
@@ -267,14 +268,29 @@ trait FleetFloatVerification
         $raw=$api->hc('floating_ips/'.$request['fid'])['floating_ip']??[];
         $loc=$raw['home_location']['name']??'';
         ensureFleet($loc!=='' && ($raw['ip']??null)===$request['ip'],'لوکیشن شناور قابل تأیید نیست.');
+        $target=$this->selectTestTarget($request,$inv,$f['zone'],$now);
+        return array_replace($request,$target,[
+            'stage'=>$inPlace!==null?'attached-check':(isset($request['origin'])?'origin-release':'unassigned-new'),
+            'verification'=>true,'originSid'=>$request['excludeSid']??null,'loc'=>$loc,
+            'next'=>$now,'deadline'=>$now+180,'done'=>0,'total'=>1,'remaining'=>1,
+            'retest'=>$request['fid'],'error'=>null,
+        ]);
+    }
+
+    private function selectTestTarget(array $request,array $inv,string $zone,int $now): array
+    {
+        $api=$this->api;
+        $inPlace=$request['inPlace']??null;
+        $explicit=$request['testNode']??'';
         $catalog=(new FleetCatalog($this->db))->view()['entries'];
         $links=FleetCatalog::reviewLinks($this->db);
         $servers=array_column($inv['servers'],null,'id');
         foreach ($api->cfg['nodes'] as $id=>$node) {
             if (($inPlace===null && ($node['mode']!=='live' || $node['user']!=='root'))
                 || ($inPlace!==null && $node['serverId']!==$inPlace)
-                || (!empty($request['testNode']) && $request['testNode']!==$id) || $node['serverId']===($request['excludeSid']??null)
-                || ($servers[$node['serverId']]['zone']??null)!==$f['zone']) { continue; }
+                || ($explicit!=='' && $explicit!==$id) || $node['serverId']===($request['excludeSid']??null)
+                || ($inPlace===null && $explicit==='' && !self::automaticTestHost($node))
+                || ($servers[$node['serverId']]['zone']??null)!==$zone) { continue; }
             $recordIp=$inPlace!==null?$api->record($node)['content']:null;
             $refs=[];
             foreach ($links as $link) {
@@ -284,11 +300,9 @@ trait FleetFloatVerification
                 if (in_array($entry['panel'].':'.$entry['host'],$node['hosts'],true)) { $refs[]=$entry['id']; }
             }
             foreach (array_unique($refs) as $ref) {
-                $run=array_replace($request,['stage'=>$inPlace!==null?'attached-check':(isset($request['origin'])?'origin-release':'unassigned-new'),
-                    'verification'=>true,'originSid'=>$request['excludeSid']??null,'node'=>$id,'nodeName'=>$node['name'],
-                    'loc'=>$loc,'zone'=>$f['zone'],'identity'=>self::identity($node),'entry'=>$ref,
-                    'prefix'=>$api->cfg['prefix'],'next'=>$now,'deadline'=>$now+180,'done'=>0,'total'=>1,'remaining'=>1,
-                    'retest'=>$request['fid'],'recordIp'=>$recordIp]);
+                $run=['node'=>$id,'nodeName'=>$node['name'],'zone'=>$zone,'identity'=>self::identity($node),
+                    'entry'=>$ref,'prefix'=>$api->cfg['prefix'],'recordIp'=>$recordIp,'inPlace'=>$inPlace,
+                    'directOnly'=>$inPlace===null && $explicit===''];
                 if (!self::source($this->db,$run,$now)) { continue; }
                 try {
                     if ($inPlace===null) {
@@ -300,22 +314,28 @@ trait FleetFloatVerification
                         Diagnostics::error($failure)+['node'=>$node['name']]);
                     continue;
                 }
-                unset($run['error']);
                 return $run;
             }
         }
-        throw new FleetError(isset($request['excludeSid'])
-            ?'در انتظار سرور سالم دیگری در همین منطقه با کانفیگ منطبق هستیم.'
-            :($inPlace!==null?'منتظر کانفیگ منطبق با DNS سرور فعلی هستیم.':'در انتظار سرور سالم در همین منطقه با کانفیگ منطبق هستیم.'));
+        throw new FleetError(match(true) {
+            $inPlace!==null=>'منتظر کانفیگ منطبق با DNS سرور فعلی هستیم.',
+            $explicit!==''=>'سرور انتخاب‌شده یا کانفیگ تست آن در این منطقه آماده نیست.',
+            isset($request['excludeSid'])=>'در انتظار سرور مستقیم دیگری در همین منطقه با کانفیگ منطبق هستیم.',
+            default=>'در انتظار سرور مستقیم سالم در همین منطقه با کانفیگ منطبق هستیم.',
+        });
     }
 
-    private function originContext(array $run): array
+    private function originContext(array $run,bool $requirePolicy=true): array
     {
         $node=$this->api->cfg['nodes'][$run['origin']]??null;
         ensureFleet($node && self::identity($node)===$run['originIdentity'] && $node['user']==='root'
             && !$this->db->get('job:'.$run['origin']) && !$this->db->get('reboot:'.$run['origin']),
             'هویت سرور قبلی تغییر کرده یا عملیات دیگری روی آن فعال است.');
         $record=$this->api->record($node);
+        if ($requirePolicy && isset($run['reviewLink'])) {
+            ensureFleet(in_array($run['reviewLink'],FleetCatalog::reviewLinks($this->db),true),
+                'سیاست بازآزمایی سرور قبلی تغییر کرده است.');
+        }
         ensureFleet($record['content']!==$run['ip'],'شناور هنوز روی DNS سرور قبلی است.');
         $this->api->checkUnused($run['ip']);
         return [$node,$record['content']];
@@ -368,7 +388,7 @@ trait FleetFloatVerification
 
     private function cleanupOrigin(array &$run,int $now): void
     {
-        [$origin,$ip]=$this->originContext($run);
+        [$origin,$ip]=$this->originContext($run,false);
         if ($this->floating($run)['server']!==null) { $this->wait($run,$now); return; }
         $inv=$this->api->inventory();
         $server=$this->api->server($origin,$inv);

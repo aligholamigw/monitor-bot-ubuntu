@@ -326,6 +326,7 @@ function reviewBadge(ip) {
   const review=data.reviews?.[ip.id];
   if (!review) return '';
   const label={wait:'نوبت تست',recorded:'در صف بازآزمایی',retry:'تلاش بعدی',red:'در انتظار تست دوم',green:'سالم',blocked:'فیلتری تأیید شد',checking:'در حال تست لایو',hold:'نیازمند بررسی',cleanup:'پاکسازی',
+    'direct-only':'تست خودکار به سرور مستقیم نیاز دارد',
     pending:review.operation==='delete'?'در انتظار تأیید حذف':'در انتظار لغو تخصیص'};
   const tone=review.stage==='green'?'good':review.stage==='hold'||review.stage==='blocked'?'bad':'warn';
   return tag(label[review.stage]||'بازآزمایی',tone)+(review.next?'<small>'+date(review.next)+'</small>':'');
@@ -390,9 +391,12 @@ function floatTestDialog(item) {
   const selected=['upload','download'];
   const nodes=item.nodes||[];
   const last=item.last;
-  const alternatives=last?.sid && nodes.some(n=>n.sid!==last.sid);
-  const choices=Object.fromEntries((item.assigned?[]:[['','انتخاب خودکار'],...(alternatives?[['alternate','سروری غیر از آخرین تست']]:[])])
-    .concat(nodes.map(n=>[n.id,n.name+(n.sid===last?.sid?' · آخرین تست':'')])));
+  const direct=nodes.filter(n=>n.automatic!==false);
+  const alternatives=last?.sid && direct.some(n=>n.sid!==last.sid);
+  const modeChoices=item.assigned?[]:[['',direct.length?'انتخاب خودکار · سرورهای مستقیم':'یک سرور را انتخاب کنید']];
+  if (!item.assigned && alternatives) modeChoices.push(['alternate','یک سرور مستقیم دیگر']);
+  const choices=Object.fromEntries(modeChoices.concat(nodes.map(n=>
+    [n.id,n.name+(n.automatic===false && !item.assigned?' · فقط انتخاب دستی':'')+(n.sid===last?.sid?' · آخرین تست':'')])));
   const records=(item.history||[]).slice(0,4).map(test=>
     '<li><div><b>'+copyValue(test.nodeName)+'</b><small>'+date(test.testedAt)+'</small></div>'+
     (test.monitorNetworks?floatScanDots(test.monitorNetworks):'')+
@@ -403,10 +407,17 @@ function floatTestDialog(item) {
     (!item.assigned && last?.nodeName?'<small>آخرین تست روی '+copyValue(last.nodeName)+' · '+date(last.testedAt)+'</small>':'')+
     '<label>سرور تست'+select('target',choices,item.assigned?nodes[0]?.id:'')+'</label>'+
     floatCheckFields(selected)+'<small>اتصال در هر تست بررسی می‌شود. هر درخواست یک دور اجرا می‌شود.</small>'+
-    (nodes.length?'':'<p class="telemetry-warning">سرور سازگار برای این شناور پیدا نشد.</p>')+
+    (nodes.length?(item.assigned||direct.length?'':'<small>سرور مستقیم سازگار پیدا نشد. برای این تست می‌توانید یک سرور را دستی انتخاب کنید.</small>'):
+      '<p class="telemetry-warning">سرور سازگار برای این شناور پیدا نشد.</p>')+
     '<div class="actions"><button class="primary" '+(nodes.length?'':'disabled')+'>ثبت تست</button>'+
     btn('بستن','close')+'</div></form>'+
     (records?'<h3>تست‌های اخیر</h3><ul class="float-test-log">'+records+'</ul>':''));
+  if (!item.assigned && !direct.length && nodes.length) {
+    const form=$('#float-test-form');
+    const requireServer=()=>{ form.querySelector('button.primary').disabled=form.elements.target.value===''; };
+    form.elements.target.onchange=requireServer;
+    requireServer();
+  }
 }
 
 function floatRotateDialog(id,preview) {
@@ -483,10 +494,10 @@ function floatScanCard() {
       item.testPhase==='running'?['در حال تست','good']:item.testPhase==='submitting'?['در حال ارسال تست','warn']:
       [item.stage==='live'?'در صف Live':stage[item.stage]||'تست نشده','warn'];
     const routeName=routeLabels[item.testRoute];
-    const metadata=[item.createdAt?'ساخت '+date(item.createdAt,false):'',routeName].filter(Boolean).join(' · ');
+    const metadata=[item.nodeName,item.createdAt?'ساخت '+date(item.createdAt,false):'',routeName].filter(Boolean).join(' · ');
     return '<li class="scan-ip current '+(item.testPhase==='running'?'testing':'')+'">'+
       '<span class="scan-status-dot"></span><div><strong>'+ltr(item.ip||'در حال دریافت IP')+'</strong>'+
-      (metadata?'<small>'+metadata+'</small>':'')+'</div>'+tag(...badge)+
+      (metadata?'<small>'+esc(metadata)+'</small>':'')+'</div>'+tag(...badge)+
       (item.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(item.monitorNetworks)+'</div>':'')+
       (item.error?'<small class="scan-ip-time telemetry-warning">'+esc(item.error)+'</small>':'')+'</li>';
   }).join('');
@@ -539,6 +550,7 @@ function floatScanForm(options) {
   const configs=options.entries||[];
   const targets=entries().filter(([,node])=>node.mode==='live' && node.user==='root' && configs.some(x=>node.hosts.includes(x.panel+':'+x.host)));
   const servers=new Map((options.servers||[]).map(s=>[s.id,s]));
+  const directZones=new Set(targets.filter(([,node])=>!node.edge).map(([,node])=>servers.get(node.serverId)?.zone).filter(Boolean));
   const slots=options.slots||0;
   if (slots===0) {
     dialog('اسکن شناور','<p>از سقف ۱۰۰ شناور، ظرفیت آزادی برای ساخت IP جدید وجود ندارد.</p>');
@@ -550,7 +562,8 @@ function floatScanForm(options) {
     return;
   }
   dialog('اسکن IPv4 شناور','<form id="float-scan-form" class="host-form"><label>سرور تست'+
-    select('id',Object.fromEntries(targets.map(([id,node])=>[id,node.name])),targets[0][0])+'</label>'+
+    select('id',Object.fromEntries([['',directZones.size?'انتخاب خودکار · سرورهای مستقیم':'یک سرور را انتخاب کنید'],
+      ...targets.map(([id,node])=>[id,node.name+(node.edge?' · فقط انتخاب دستی':'')])]),'')+'</label>'+
     '<div id="float-scan-target"></div><div class="fields">'+
     '<label>هدف IP سالم<input name="count" type="number" min="1" max="'+slots+'" value="1" required></label>'+
     '<label>سقف ساخت<input name="budget" type="number" min="1" max="'+slots+'" value="'+Math.min(20,slots)+'" required></label></div>'+
@@ -560,14 +573,15 @@ function floatScanForm(options) {
   form.elements.count.oninput=()=>{ form.elements.budget.min=form.elements.count.value||1; };
   const update=()=>{
     const node=cfg.nodes[form.elements.id.value];
-    const available=configs.filter(x=>node.hosts.includes(x.panel+':'+x.host));
-    const locations=(options.locations||[]).filter(l=>l.network_zone===servers.get(node.serverId)?.zone);
+    const available=node?configs.filter(x=>node.hosts.includes(x.panel+':'+x.host)):[];
+    const locations=(options.locations||[]).filter(l=>node?l.network_zone===servers.get(node.serverId)?.zone:directZones.has(l.network_zone));
     const preferred=data.floatProfiles?.[form.elements.id.value]?.entry;
-    $('#float-scan-target').innerHTML='<label>کانفیگ تست'+select('entry',Object.fromEntries(available.map(x=>
-      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),preferred||available[0]?.id)+'</label>'+
+    $('#float-scan-target').innerHTML=(node?'<label>کانفیگ تست'+select('entry',Object.fromEntries(available.map(x=>
+      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),preferred||available[0]?.id)+'</label>':
+      '<small>ربات برای لوکیشن انتخابی، یک سرور مستقیم سالم و کانفیگ منطبق رو انتخاب می‌کنه.</small>')+
       '<label>لوکیشن IPv4'+select('loc',Object.fromEntries(locations.map(l=>
       [l.name,[l.name,l.city,l.country].filter(Boolean).join(' · ')])),locations[0]?.name)+'</label>'+
-      (locations.length?'':'<small>مخزن هتزنر را بازخوانی کن تا منطقهٔ شبکهٔ این سرور مشخص شود.</small>');
+      (locations.length?'':'<small>لوکیشن سازگار پیدا نشد. فهرست هتزنر یا سرور انتخابی رو بررسی کن.</small>');
     form.querySelector('button.primary').disabled=!locations.length;
   };
   form.elements.id.onchange=update;

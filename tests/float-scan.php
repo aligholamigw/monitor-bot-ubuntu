@@ -96,7 +96,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
     'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','free-delete',
     'verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
-    'verify-pool-double','selectable-checks','assigned-readonly','alternate-checks','manual-selection'] as $case) {
+    'verify-pool-double','selectable-checks','assigned-readonly','alternate-checks','manual-selection',
+    'automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct','new-scan-direct',
+    'retired-edge-direct','retired-edge-audit','batch-retest-direct'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
         if (in_array($case,['parallel-cdn','live-fallback','two-monitors','verify-pool-double'],true)) {
@@ -130,6 +132,107 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if (in_array($case,['automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct',
+                'new-scan-direct','retired-edge-direct','retired-edge-audit','batch-retest-direct'],true)) {
+                $cfg['nodes']['x']['edge']=true;
+                $extra=['y'=>['name'=>'direct','serverId'=>8,'ip'=>'8.8.4.4'],
+                    'z'=>['name'=>'another-direct','serverId'=>9,'ip'=>'4.2.2.2']];
+                foreach ($extra as $id=>$server) {
+                    $host=$server['name'].'.example.org';
+                    $cfg['nodes'][$id]=array_replace($cfg['nodes']['x'],[
+                        'name'=>$server['name'],'serverId'=>$server['serverId'],'edge'=>false,'dns'=>$host,'hosts'=>['p1:'.$host],
+                    ]);
+                    $provider->additionalServers[]=['id'=>$server['serverId'],'name'=>$server['name'],'ip'=>$server['ip'],
+                        'zone'=>'eu','status'=>'running'];
+                    $provider->records[$host]=['content'=>$server['ip']];
+                    $entries+=FleetCatalog::parse('vless://fixture@'.$host.':2053?type=ws#'.$server['name'],'p1');
+                }
+                $db->saveSettings($cfg);
+                $provider->cfg=$db->settings();
+                $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>$now]));
+                $feed=$db->get('feed:p1');
+                if ($case!=='only-edge-available') {
+                    foreach ($extra as $id=>$server) {
+                        $db->set('state:'.$id,['at'=>$now,'ip'=>$server['ip'],'signal'=>'healthy']);
+                        $feed['data']['configs'][]=['address'=>$server['name'].'.example.org','port'=>2053,'id'=>$id,
+                            'name'=>$server['name'],'source_id'=>1,'enabled'=>true,'entry_ip'=>$server['ip']];
+                    }
+                }
+                $db->set('feed:p1',$feed);
+                if ($case==='new-scan-direct') {
+                    $scanner->start('','','fsn1',1,0,$now);
+                    check($scanner->view()['run']['nodeName']==='direct','automatic provisioning selected HAProxy');
+                    return;
+                }
+                $name=in_array($case,['history-direct','batch-retest-direct'],true)?'mbscan-'.str_repeat('a',24):'Monitor-Ready';
+                $provider->floating[55]=['id'=>55,'ip'=>'1.1.1.2','name'=>$name,'server'=>null,'blocked'=>false,
+                    'home_location'=>['name'=>'fsn1'],'type'=>'ipv4','protection'=>['delete'=>false]];
+                if (str_starts_with($case,'retired-edge-')) {
+                    $provider->floating[55]['server']=7;
+                    $provider->records['relay.example.org']=['content'=>'1.1.1.1'];
+                    $db->set('used',['1.1.1.2'=>'x']);
+                    $db->set('inventory',$provider->inventory());
+                    $db->set('retired:1.1.1.2',['id'=>'x','sid'=>7,'dns'=>'relay.example.org','fid'=>55,'at'=>$now-4000]);
+                    $link=['node'=>'x','entry'=>array_key_first($entries),'policy'=>$case==='retired-edge-audit'?'audit':'release',
+                        'sid'=>7,'dns'=>'relay.example.org','hostPin'=>hash('sha256','pin')];
+                    $db->set('float-profiles',['x'=>$link]);
+                    (new FleetReview($db,$provider))->maintain($now);
+                    if ($case==='retired-edge-audit') {
+                        check(!$provider->steps && !$db->get('float-verification-queue') && !$db->get('review-slot')
+                            && ($db->get('reviews')[55]['stage']??'')==='direct-only','audit moved or tested an address on HAProxy');
+                    } else {
+                        check(($db->get('float-verification-queue')[55]['excludeSid']??0)===7,'retired HAProxy address was not routed cross-server');
+                        foreach ([0,5,10,15] as $delay) { $scanner->advance($now+$delay); }
+                        check($provider->assignments===[[55,8]] && !$db->get('review-slot')
+                            && !$provider->dnsChanges,'retired HAProxy address was not tested on a direct server');
+                    }
+                    return;
+                }
+                if (in_array($case,['history-direct','batch-retest-direct'],true)) {
+                    $result=['fid'=>55,'ip'=>'1.1.1.2','name'=>$name,'loc'=>'fsn1','node'=>'x','sid'=>7,
+                        'entry'=>array_key_first($entries),'answer'=>'retry','testedAt'=>$now-60];
+                    if ($case==='batch-retest-direct') {
+                        $scanner->start('x',array_key_first($entries),'fsn1',1,0,$now,1);
+                        $batch=array_replace($db->get('float-scan'),['remaining'=>0,'done'=>1,'built'=>1,'unknown'=>1]);
+                        $db->set('float-scan',$batch);
+                        $result['batch']=$batch['batch'];
+                    }
+                    $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[55,$now-60,json_encode($result,JSON_THROW_ON_ERROR)]);
+                    $scanner->request(55,'retest',$now);
+                    $scanner->advance($now);
+                    if ($case==='batch-retest-direct') {
+                        $scanner->advance($now+5);
+                        step($app,$live,$now+6);
+                        step($app,$live,$now+25);
+                        foreach ([26,32,38,44,50] as $delay) { $scanner->advance($now+$delay); }
+                        $view=$scanner->view();
+                        check($provider->assignments===[[55,8]] && $view['run']['published']===1
+                            && $view['results'][0]['sid']===8 && !$live->patches,
+                            'retesting on a direct server lost batch ownership or publication');
+                    } else {
+                        check($scanner->view()['run']['nodeName']==='direct' && !$provider->steps,'history reused the previous HAProxy');
+                    }
+                    return;
+                }
+                if ($case==='alternate-direct') {
+                    $prior=['sid'=>8,'ip'=>'1.1.1.2','testedAt'=>$now-60];
+                    $db->sql('INSERT INTO float_check_history VALUES(?,?,?,?)',[55,'prior',$now-60,json_encode($prior,JSON_THROW_ON_ERROR)]);
+                }
+                $db->set('inventory',$provider->inventory());
+                $options=(new FleetPanel($db,$provider))->run('float-test-options',['fid'=>55]);
+                check(array_column($options['nodes'],'automatic','id')===['x'=>false,'y'=>true,'z'=>true],
+                    'popup must distinguish manual-only HAProxy from direct targets');
+                $target=match($case) {'explicit-edge'=>'x','alternate-direct'=>'alternate',default=>''};
+                $scanner->submitPoolCheck(55,'1.1.1.2',$now,['upload'],$target);
+                $scanner->advance($now);
+                $scanner->advance($now+5);
+                $destination=match($case) {'explicit-edge'=>7,'alternate-direct'=>9,'only-edge-available'=>null,default=>8};
+                check($provider->assignments===($destination===null?[]:[[55,$destination]]),'unexpected floating test destination');
+                if ($destination===null) {
+                    check(!empty($scanner->view()['verification'][55]['error']),'request is not visibly waiting for a direct server');
+                }
+                return;
+            }
             if ($case==='selectable-checks') {
                 $scanner->start('x',array_key_first($entries),'fsn1',1,0,$now,1,['download','jitter']);
                 foreach ([0,16,32,48] as $offset) { $advance($now+$offset); }

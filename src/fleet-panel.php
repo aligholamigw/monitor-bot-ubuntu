@@ -240,7 +240,8 @@ final class FleetPanel {
                 } elseif ($node['mode']!=='live' || $node['user']!=='root' || ($servers[$node['serverId']]['zone']??null)!==$f['zone']) {
                     continue;
                 }
-                $nodes[]=['id'=>$nodeId,'sid'=>$node['serverId'],'name'=>$node['name']];
+                $nodes[]=['id'=>$nodeId,'sid'=>$node['serverId'],'name'=>$node['name'],
+                    'automatic'=>FleetFloatScan::automaticTestHost($node)];
             }
             $history=FleetFloatScan::testHistory($db,['floats'=>[$f]])[$fid]??[];
             $last=$history[0]??(FleetFloatScan::quality($db,['floats'=>[$f]])[$fid]??null);

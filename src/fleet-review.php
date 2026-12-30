@@ -37,7 +37,7 @@ final class FleetReview
         $link=FleetCatalog::reviewLinks($db)[$row['host']]??[];
         $node=$db->settings()['nodes'][$row['id']]??null;
         $state=$db->get('state:'.$row['id']);
-        if (!$node || ($state['ip']??'')!==$row['active'] || ($state['signal']??'')!=='healthy'
+        if (!$node || !FleetFloatScan::automaticTestHost($node) || ($state['ip']??'')!==$row['active'] || ($state['signal']??'')!=='healthy'
             || ($state['at']??0)<$now-90 || $node['mode']!=='live' || $db->get('job:'.$row['id']) || $db->get('reboot:'.$row['id'])
             || $slot['revision']!==$db->settings()['revision'] || $link!==$row['link']) { return null; }
         $entry=(new FleetCatalog($db))->read($row['panel'])['entries'][$link['entry']]??null;
@@ -275,6 +275,38 @@ final class FleetReview
                     $row=$identity+['stage'=>'wait','next'=>$old['at']+($fast?180:3600),'at'=>$now];
                 }
                 if ($fast && $row['stage']==='wait') { $row['next']=min($row['next'],max($now,$old['at']+180)); }
+                if (!FleetFloatScan::automaticTestHost($node) && $row['next']<=$now) {
+                    if ($link['policy']==='audit') {
+                        // A read-only policy cannot move the address to a different server.
+                        $row['stage']='direct-only';
+                        $reviews[$fid]=$row;
+                    } else {
+                        try {
+                            $this->unused($row,$node,$state);
+                            $db->db->beginTransaction();
+                            try {
+                                (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,[
+                                    'previousFid'=>$fid,'old'=>$ip,'oldName'=>$f['name'],'new'=>$state['ip'],
+                                    'autoRetire'=>$link['policy']==='delete','reviewLink'=>$link,
+                                ],$now);
+                                $db->db->commit();
+                            } catch (Throwable $failure) {
+                                $db->db->rollBack();
+                                throw $failure;
+                            }
+                            unset($reviews[$fid]);
+                        } catch (Throwable $failure) {
+                            $row['next']=$now+30;
+                            $reviews[$fid]=$row;
+                            Diagnostics::write($db->base,'fleet.review_error',['ip'=>$ip]+Diagnostics::error($failure));
+                        }
+                    }
+                    if (($slot['fid']??null)===$fid) {
+                        $db->set('review-slot',[]);
+                        $slot=[];
+                    }
+                    continue;
+                }
                 if ($fast && $row['stage']==='blocked' && $row['next']<=$now && $link['policy']==='delete' && !empty($row['evidence'])) {
                     try { $this->beginUnassign($row,$node,$state,$now); }
                     catch (Throwable $error) {
