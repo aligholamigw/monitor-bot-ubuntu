@@ -1,0 +1,97 @@
+<?php
+declare(strict_types=1);
+
+final class FleetReviewAccess
+{
+    private const KEY='panel-review-access';
+    private const LIFETIME=7200;
+
+    public function __construct(private FleetStore $db) {}
+
+    public function issue(int $now): array
+    {
+        $token=bin2hex(random_bytes(32));
+        $expires=$now+self::LIFETIME;
+        $this->db->set(self::KEY,['hash'=>hash('sha256',$token),'expires'=>$expires]);
+        return compact('token','expires');
+    }
+
+    public function revoke(): void
+    {
+        $this->db->set(self::KEY,[]);
+    }
+
+    public function expires(int $now): int
+    {
+        $expires=$this->db->get(self::KEY)['expires']??0;
+        return $expires>$now?$expires:0;
+    }
+
+    public function allows(string $header,int $now): bool
+    {
+        if (!preg_match('/^Bearer ([0-9a-f]{64})$/D',$header,$match)) { return false; }
+        $grant=$this->db->get(self::KEY);
+        return ($grant['expires']??0)>$now && hash_equals($grant['hash'],hash('sha256',$match[1]));
+    }
+
+    public function snapshot(int $now): array
+    {
+        $cfg=$this->db->settings();
+        $base=$this->db->base;
+        $state=(new Store($base['data_dir']))->read($base);
+        $cdn=[];
+        foreach ($base['domains'] as $domain) {
+            $target=$state['targets'][$domain]??[];
+            $samples=[];
+            foreach ($target['samples']??[] as $worker=>$sample) {
+                if (!in_array($worker,FleetEngine::WORKERS,true)) { continue; }
+                $samples[$worker]=array_intersect_key($sample,array_flip(['ts','status','count']));
+            }
+            $cdn[$domain]=['ip'=>$target['current_ip']??null,'networks'=>$samples];
+        }
+        $nodes=[];
+        foreach ($cfg['nodes'] as $id=>$node) {
+            $status=$this->db->get('state:'.$id);
+            $edges=$status['edge']??[];
+            $watch=$status['rotationWatch']??[];
+            $nodes[$node['name']]=[
+                'mode'=>$node['mode'],'threshold'=>$node['threshold'],
+                'observedIp'=>$status['ip']??null,'at'=>$status['at']??null,
+                'signal'=>$status['signal']??null,'streak'=>$status['streak']??0,
+                'networks'=>$status['votes']??[],
+                'traffic'=>array_intersect_key($edges,array_flip(['at','mbps','base','connections','load','memory'])),
+                'recovery'=>array_intersect_key($watch,array_flip(['stage','confirmed','dnsAt','restartAt','restartConfirmed','checkAt'])),
+                'lastRecoveryHealth'=>array_intersect_key($status['rotationLocal']??[],
+                    array_flip(['at','afterRestart','service','mem_available_pct','load_per_cpu','service_memory_bytes'])),
+            ];
+        }
+        $connections=[];
+        $health=$this->db->get('health');
+        foreach (['p1','p2'] as $key) {
+            $fallback=$key==='p1'?'backup_monitor_url':'monitor_url';
+            $feed=$this->db->get('feed:'.$key);
+            $checked=$feed['at']??0;
+            $status=match(true) {
+                !$cfg[$key] && empty($base[$fallback])=>'unconfigured',
+                !$checked || ($feed['revision']??null)!==$cfg['revision'] || $now-$checked>65=>'stale',
+                ($feed['status']??null)==='متصل'=>'connected',
+                default=>'unavailable',
+            };
+            $connections[$key]=['status'=>$status,'at'=>$checked];
+        }
+        $inventoryAt=$this->db->get('inventory')['at']??0;
+        $connections['hetzner']=['status'=>match(true) {
+            !$cfg['hetzner']=>'unconfigured',
+            isset($health['hetzner']) && $health['hetzner']!=='متصل'=>'unavailable',
+            !$inventoryAt || $now-$inventoryAt>360=>'stale',
+            default=>'connected',
+        },'at'=>$inventoryAt];
+        $recent=$this->db->sql("SELECT at,node,kind FROM events WHERE kind IN
+            ('rotate','recover','rotation-haproxy-restart','rotation-haproxy-unconfirmed','rotation-stable',
+             'rotation-watch-timeout','reboot-request','reboot-restored','reboot-healthy','outage-restart')
+            ORDER BY id DESC LIMIT 20")->fetchAll();
+        return ['time'=>$now,'workerAt'=>$this->db->get('beat',0),'connections'=>$connections,'nodes'=>$nodes,
+            'cdn'=>['lastRun'=>$state['last_run']??0,'maxSampleAge'=>$base['max_sample_age']??300,'domains'=>$cdn],
+            'recent'=>$recent];
+    }
+}

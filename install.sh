@@ -148,7 +148,7 @@ install -m 0644 "$source_dir/deploy/server-check.php" "$app_dir/deploy/"
 install -m 0644 "$source_dir/deploy/monitor-bot-poll.service" "$unit_file"
 if ((panel)); then
     install -d -m 0755 "$app_dir/web" "$app_dir/web/vendor"
-    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,telemetry.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
+    install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,telemetry.js,review.html,review.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
     install -m 0644 "$source_dir"/web/vendor/{xterm.js,xterm.css,xterm-LICENSE} "$app_dir/web/vendor/"
     install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,pg-observer.php,inventory-terminal.py,refresh-subscriptions.php} "$app_dir/bin/"
     install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"

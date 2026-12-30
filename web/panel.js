@@ -182,6 +182,7 @@ function rotateFloatButton(id) {
 }
 function rotationWatchLabel(watch) {
   return ({waiting:'پیگیری سلامت پس از تعویض',stabilizing:'در حال تأیید پایداری IP جدید',
+    'after-restart':'بررسی سلامت بعد از ری‌استارت HAProxy',
     reboot:'بازیابی پس از ری‌بوت',expired:'سلامت بعد از تعویض تأیید نشد'})[watch?.stage]||'';
 }
 const events = (list) =>
@@ -892,6 +893,9 @@ const secret = (k, title, c = cfg) =>
 function settings() {
   const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
   return (
+    card('دسترسی موقت برای بررسی',
+      '<p>نمای فقط‌خواندنی شبکه‌ها، ترافیک و آخرین بازیابی‌ها را برای بررسی قبل از آپدیت به اشتراک بگذارید.</p>',
+      btn('مدیریت لینک بررسی','review-access'))+
     subscriptionSettings(data.subscriptionsView) +
     card('آمار نودهای پاسارگارد','<p>اتصال مستقل پنل ۱ و پنل ۲ برای فهرست نودها و تاریخچهٔ سه‌روزه.</p>',btn('تنظیم اتصال‌ها','telemetry-open','','primary')) +
     '<form id="connections" class="stack">' +
@@ -972,6 +976,15 @@ function dialog(title, body, form = '') {
       : body);
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
+}
+function reviewAccessDialog(grant) {
+  const status=grant.expires?'اعتبار تا '+date(grant.expires):'لینک فعالی وجود ندارد.';
+  dialog('لینک موقت بررسی',
+    '<p>اعتبار هر لینک دو ساعت است. ساخت لینک تازه، لینک قبلی را باطل می‌کند.</p><p>'+status+'</p>'+
+    (grant.url?'<label>لینک خصوصی<input type="text" value="'+esc(grant.url)+'" readonly></label>':'')+
+    '<div class="actions">'+(grant.url?btn('کپی لینک','copy',grant.url,'primary'):
+      btn('ساخت لینک دو ساعته','review-access-issue','','primary'))+
+    (grant.expires?btn('لغو دسترسی','review-access-revoke','','danger'):'')+'</div>');
 }
 async function saveNode(id,node,confirmation=null) {
   const payload={id,node,revision:editRevision};
@@ -1187,6 +1200,13 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'review-access':
+        reviewAccessDialog(await api('review-access-status'));
+        break;
+      case 'review-access-issue':
+      case 'review-access-revoke':
+        reviewAccessDialog(await api(op));
+        break;
       case 'jump-free':
       case 'jump-assigned': {
         const section=op==='jump-free'?$('.free-list')?.closest('.panel'):$('.float-section');

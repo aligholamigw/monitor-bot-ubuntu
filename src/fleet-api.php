@@ -158,9 +158,9 @@ class FleetApi {
     public function ssh(array $n,array $s,?string $ip=null): bool {
         return $this->runSsh($n,$s,$ip,false);
     }
-    public function restartHaproxy(array $n,array $s): void {
+    public function restartHaproxy(array $n,array $s,?string $requiredIp=null): void {
         ensureFleet($n['edge'],'این سرور برای HAProxy تعریف نشده است.');
-        $this->runSsh($n,$s,null,true);
+        $this->runSsh($n,$s,null,true,restartIp:$requiredIp);
     }
     public function restoreFloating(array $n,array $s,array $ips): bool {
         if (!$ips) { return false; }
@@ -201,9 +201,10 @@ class FleetApi {
     public function haproxyHealth(array $n,array $server): array {
         ensureFleet($n['edge'],'این مقصد HAProxy ندارد.');
         $out=$this->runSsh($n,$server,null,false,[],false,null,true);
-        ensureFleet(is_string($out) && preg_match('/^(active|inactive|failed|activating|deactivating|reloading) ([0-9.]+) ([0-9.]+) ([1-9][0-9]*)$/D',$out,$m)===1,
+        ensureFleet(is_string($out) && preg_match('/^(active|inactive|failed|activating|deactivating|reloading) ([0-9.]+) ([0-9.]+) ([1-9][0-9]*) (-|[0-9]+)$/D',$out,$m)===1,
             'وضعیت محلی HAProxy قابل تأیید نیست.');
-        return ['service'=>$m[1],'mem_available_pct'=>(float)$m[2],'load_per_cpu'=>(float)$m[3]/(int)$m[4]];
+        return ['service'=>$m[1],'mem_available_pct'=>(float)$m[2],'load_per_cpu'=>(float)$m[3]/(int)$m[4],
+            'service_memory_bytes'=>$m[5]==='-'?null:(int)$m[5]];
     }
     public function persistFloating(array $n,array $server,array $assigned,array $remove): array {
         ensureFleet($n['user']==='root','ثبت شناورها در زمان بوت به SSH با کاربر root نیاز دارد.');
@@ -221,7 +222,7 @@ class FleetApi {
         return ['removed'=>$deleted,'present'=>array_values(array_unique($present))];
     }
     private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false,
-        ?string $bootPlan=null,bool $health=false,string $scriptOperation='persist_floating'): bool|string
+        ?string $bootPlan=null,bool $health=false,string $scriptOperation='persist_floating',?string $restartIp=null): bool|string
     {
         ensureFleet(App::publicIPv4($s['ip']) && ($ip===null || App::publicIPv4($ip)),'نشانی SSH معتبر نیست.');
         ensureFleet(preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$n['hostKey'])===1,'کلید عمومی میزبان SSH را ثبت کنید.');
@@ -251,13 +252,19 @@ class FleetApi {
             if ($health) {
                 $cmd.=<<<'SH'
 ; service=$(systemctl is-active haproxy.service);
-mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0 && a>0) printf "%.3f", 100*a/t; else exit 1}' /proc/meminfo) || exit 29;
+mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2;seen=1} END{if(t>0 && seen) printf "%.3f", 100*a/t; else exit 1}' /proc/meminfo) || exit 29;
 read -r load rest < /proc/loadavg;
 cpus=$(getconf _NPROCESSORS_ONLN) || exit 29;
-printf '%s %s %s %s\n' "$service" "$mem" "$load" "$cpus"
+service_mem=$(systemctl show -p MemoryCurrent --value haproxy.service);
+case "$service_mem" in ''|*[!0-9]*|18446744073709551615) service_mem=-;; esac;
+printf '%s %s %s %s %s\n' "$service" "$mem" "$load" "$cpus" "$service_mem"
 SH;
             }
             if ($restart) {
+                if ($restartIp!==null) {
+                    ensureFleet(App::publicIPv4($restartIp) && $restartIp!==$s['ip'],'شناور بازیابی معتبر نیست.');
+                    $cmd.="; ip -4 -o addr show dev $dev | grep -Fq ' $restartIp/32 ' || exit 30";
+                }
                 $cmd.="; ".$sudo."/usr/bin/systemctl restart haproxy.service || exit 27"
                     ."; /usr/bin/systemctl is-active --quiet haproxy.service || exit 28";
             }
@@ -302,6 +309,7 @@ SH;
                 $message=match($code) {
                     27=>'systemctl نتوانست HAProxy را ری‌استارت کند.',
                     28=>'بعد از ری‌استارت، فعال بودن HAProxy تأیید نشد.',
+                    30=>'شناور جدید روی رابط شبکه حاضر نیست. HAProxy ری‌استارت نشد.',
                     124,255=>'پاسخ نهایی ری‌استارت تأیید نشد. وضعیت HAProxy را بررسی کنید.',
                     default=>'دسترسی SSH یا تطبیق کارت شبکه ناموفق بود • کد '.$code
                 };

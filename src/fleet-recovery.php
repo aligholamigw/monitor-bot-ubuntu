@@ -39,8 +39,7 @@ trait FleetRecovery
         }
         if ($this->db->get('reboot:'.$id)) { return true; }
         $job=$watch['job'];
-        $floor=max($watch['dnsAt'],$st['repairAt']??0);
-        $votes=$st['votes']??[];
+        $floor=max($watch['dnsAt'],$st['repairAt']??0,$watch['restartAt']??0);
         $same=($st['ip']??null)===$job['new'];
         $sample=$same?self::freshRotationGreen($node,$st,$floor):null;
         if ($sample!==null) {
@@ -62,7 +61,7 @@ trait FleetRecovery
                 $db->db->beginTransaction();
                 try {
                     (new FleetFloatScan($db,$this->api))->queueRetired($id,$node,$job+['autoRetire'=>true],$now);
-                    if (empty($watch['attempted'])) {
+                    if (empty($watch['attempted']) && empty($watch['restartAt'])) {
                         $duration=$watch['healthyAt']-$watch['confirmed'];
                         $db->set('rotation-delays:'.$id,array_slice([...$db->get('rotation-delays:'.$id),$duration],-20));
                     }
@@ -79,34 +78,95 @@ trait FleetRecovery
             return true;
         }
         unset($watch['healthyAt'],$watch['healthySample']);
-        if ($expired || $watch['stage']==='stabilizing') {
-            $watch['stage']=$expired?'expired':(empty($watch['attempted'])?'waiting':'reboot');
+        if ($expired) { $watch['stage']='expired'; }
+        elseif ($watch['stage']==='stabilizing') {
+            $watch['stage']=!empty($watch['attempted'])?'reboot':(!empty($watch['restartAt'])?'after-restart':'waiting');
         }
         $st['rotationWatch']=$watch;
         if ($expired) { return false; }
-        if (!$same || !empty($watch['attempted']) || empty($node['rebootOnOutage']) || $now<$watch['checkAt']
-            || $now-($st['last_reboot']??0)<1800 || !empty($this->db->get('pg:'.$id)['job'])) { return true; }
-        $primary=array_slice($votes,0,3);
-        if (count(array_filter($primary,static fn($vote)=>$vote['state']==='red' && $vote['ts']>$floor
-            && $vote['ts']>=$now-180))!==3) { unset($st['rotationWatch']['redSample']); return true; }
-        $sample=min(array_column($primary,'ts'));
-        if (!isset($watch['redSample'])) {
+        if (!empty($watch['attempted']) || !empty($this->db->get('pg:'.$id)['job'])) { return true; }
+
+        $restarted=!empty($watch['restartAt']);
+        // A confirmed automatic swap after a measured drop can use local health immediately.
+        // Other cases need two independent monitor samples on the replacement IP.
+        $early=!$restarted && $now<$watch['confirmed']+120 && !empty($job['edgeDrop']);
+        $sample=$same?self::rotationFailureSample($st,max($floor,$now-180)):null;
+        if ($sample===null) {
+            unset($st['rotationWatch']['redSample']);
+        } elseif (!isset($watch['redSample'])) {
             $st['rotationWatch']['redSample']=$sample;
-            return true;
         }
-        if ($sample<$watch['redSample']+45 || $now<($watch['lastProbe']??0)+20) { return true; }
+        $persistent=$sample!==null && isset($watch['redSample']) && $sample>=$watch['redSample']+45;
+        if ((!$early && !$persistent) || $now<($watch['lastProbe']??0)+20) { return true; }
+        if ($restarted && (empty($node['rebootOnOutage']) || $now<max($watch['checkAt'],$watch['restartAt']+90)
+            || $now-($st['last_reboot']??0)<1800)) { return true; }
+
         $st['rotationWatch']['lastProbe']=$now;
         $inventory=$this->api->inventory();
         $server=$this->api->server($node,$inventory);
         $record=$this->api->record($node);
-        ensureFleet($record['id']===$job['record'] && $record['content']===$job['new']
+        ensureFleet(($job['sid']??$server['id'])===$server['id'] && ($job['dns']??$node['dns'])===$node['dns']
+            && $record['id']===$job['record'] && $record['content']===$job['new']
             && in_array($job['new'],self::assignedIps($inventory,$server),true),'هویت DNS یا شناور جدید تأیید نشد.');
         $local=$this->api->haproxyHealth($node,$server);
+        $st['rotationLocal']=['at'=>$now,'afterRestart'=>$restarted]+$local;
         $critical=self::serviceUnhealthy($local) || $local['mem_available_pct']<5;
-        $broad=in_array($st['signal'],['outage','degraded'],true) && $st['outage_ts']>$floor;
+        $broad=in_array($st['signal'],['outage','outage_suspect','degraded'],true) && ($st['outage_ts']??0)>$floor;
+        Diagnostics::write($this->db->base,'fleet.rotation_health',[
+            'node'=>$node['name'],'before_restart'=>!$restarted,'local'=>$local,
+            'critical'=>$critical,'persistent'=>$persistent,'broad'=>$broad,
+        ]);
+        if (!$persistent && !$critical) { return true; }
         if (!$critical && !(!empty($job['testedGreen']) && $broad)) { return true; }
+        if (!$restarted) {
+            $this->restartAfterRotation($id,$node,$server,$st,$job['new'],$now);
+            return true;
+        }
         $this->startReboot($id,$node,$server,$st,$now,false,true);
         return true;
+    }
+
+    private static function rotationFailureSample(array $st,int $floor): ?int
+    {
+        $times=[];
+        foreach (array_slice($st['votes']??[],0,3) as $vote) {
+            if ($vote['state']==='red' && $vote['ts']>$floor) { $times[]=$vote['ts']; }
+        }
+        if (count($times)===3) { return min($times); }
+        $outage=$st['outage_ts']??0;
+        return count($times)>=2 && $outage>$floor
+            && in_array($st['signal'],['outage','outage_suspect','degraded'],true)
+            ?min($outage,min($times)):null;
+    }
+
+    private function restartAfterRotation(string $id,array $node,array $server,array &$st,string $ip,int $now): void
+    {
+        $st['rotationWatch']['restartAt']=$now;
+        $st['rotationWatch']['stage']='after-restart';
+        unset($st['rotationWatch']['redSample']);
+        // An interrupted SSH response may mean the restart already happened.
+        $this->db->set('state:'.$id,$st);
+        try {
+            $this->api->restartHaproxy($node,$server,$ip);
+            $st['rotationWatch']['restartConfirmed']=true;
+            $this->db->event($node['name'],'rotation-haproxy-restart',
+                'پس از تعویض شناور، HAProxy برای آزادسازی اتصال‌های مانده ری‌استارت شد. سرویس فعال است و منتظر تست تازه هستیم.');
+        } catch (Throwable $error) {
+            Diagnostics::write($this->db->base,'fleet.rotation_restart_error',['node'=>$node['name']]+Diagnostics::error($error));
+            $this->db->event($node['name'],'rotation-haproxy-unconfirmed',
+                'ری‌استارت HAProxy تأیید نشد. وضعیت حافظه و شبکه دوباره بررسی می‌شود.');
+        }
+        $st['rotationWatch']['restartAt']=max($now,time());
+        $this->db->set('state:'.$id,$st);
+        if (!empty($st['rotationWatch']['restartConfirmed'])) {
+            try {
+                $health=$this->api->haproxyHealth($node,$server);
+                $st['rotationLocal']=['at'=>max($now,time()),'afterRestart'=>true]+$health;
+                Diagnostics::write($this->db->base,'fleet.rotation_health',['node'=>$node['name'],'before_restart'=>false,'local'=>$health]);
+            } catch (Throwable $error) {
+                Diagnostics::write($this->db->base,'fleet.rotation_health_error',['node'=>$node['name']]+Diagnostics::error($error));
+            }
+        }
     }
 
     private static function assignedIps(array $inventory, array $server, string $current=''): array

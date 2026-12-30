@@ -61,8 +61,10 @@ class DemoApi extends FleetApi {
         $this->persisted=['assigned'=>$assigned,'remove'=>$remove];
         return ['removed'=>$remove,'present'=>$assigned];
     }
-    public function restartHaproxy(array $n,array $s): void {
+    public ?string $restartIp=null;
+    public function restartHaproxy(array $n,array $s,?string $requiredIp=null): void {
         $this->restarts++;
+        $this->restartIp=$requiredIp;
         if ($this->breakSSH) { throw new FleetError('mock restart error'); }
     }
     public function patch(array $n,string $id,string $ip): void {
@@ -433,18 +435,45 @@ $scanWatch($now+515,$red);
 checkFleet($watchApi->reboots===0,'post-rotation requires the DNS wait and independent red samples');
 $scanWatch($now+535,$red);
 $scanWatch($now+585,$red);
-checkFleet($watchApi->reboots===1 && $liveState['rotationWatch']['attempted'],'persistent red after DNS and low memory reboots the edge once');
+checkFleet($watchApi->restarts===1 && $watchApi->restartIp==='1.1.1.4' && !$watchApi->reboots,
+    'restart HAProxy on the confirmed replacement IP before rebooting the server');
+checkFleet(!$watchApi->reboots,'a repeat or early red on the replacement does not immediately reboot');
+$scanWatch($now+625,$red);
+$scanWatch($now+649,$red);
+$scanWatch($now+680,$red);
+checkFleet($watchApi->reboots===1 && $liveState['rotationWatch']['attempted'] && $watchApi->restarts===1,
+    'continued red and low memory after service restart use the opt-in reboot once');
 $watchApi->boot='cccccccc-cccc-cccc-cccc-cccccccccccc';
 $watchConfig=$c; $watchConfig['nodes']['demo']=$watchNode; $watchApi->cfg=$watchConfig;
-$watchEngine->watchReboots($now+590);
+$watchEngine->watchReboots($now+685);
 $liveState=$db->get('state:demo');
 checkFleet($watchApi->restored===['1.1.1.1','1.1.1.4'],'post-rotation reboot restores old and new assigned floating IPs');
-$scanWatch($now+595,['ok','ok','ok','weak','ok']);
+$scanWatch($now+690,['ok','ok','ok','weak','ok']);
 checkFleet(empty($liveState['rotationWatch']['healthyAt']),'weak network alone does not start the stable green window');
-$scanWatch($now+600,array_fill(0,5,'ok'));
-$scanWatch($now+721,array_fill(0,5,'ok'));
+$scanWatch($now+700,array_fill(0,5,'ok'));
+$scanWatch($now+821,array_fill(0,5,'ok'));
 checkFleet(!isset($liveState['rotationWatch']) && !empty($db->get('float-verification-queue')[100]['autoRetire']),
     'only a stable replacement queues cross-server verification of the previous IP');
+$liveState=['rotationWatch'=>array_replace($watch,['job'=>$watch['job']+['edgeDrop'=>true]]),'ip'=>'1.1.1.1'];
+$watchApi->ip='1.1.1.1';
+$restarts=$watchApi->restarts;
+try {
+    $scanWatch($now+5,['down','blocked','down','weak','weak'],'1.1.1.1');
+    throw new Exception('mismatched DNS was accepted');
+} catch (FleetError) {}
+checkFleet($watchApi->restarts===$restarts,'mismatched DNS blocks the post-rotation restart');
+$liveState['rotationWatch']['lastProbe']=0;
+$watchApi->ip='1.1.1.4';
+$watchApi->health['mem_available_pct']=22;
+$scanWatch($now+30,['down','blocked','down','weak','weak'],'1.1.1.1');
+checkFleet($watchApi->restarts===$restarts,'traffic drop and amber MTN without local pressure do not restart after the swap');
+$watchApi->health['mem_available_pct']=2;
+$scanWatch($now+55,['down','blocked','down','weak','weak'],'1.1.1.1');
+checkFleet($watchApi->restarts===$restarts+1 && $watchApi->reboots===1,
+    'confirmed DNS plus traffic drop and low local memory restart HAProxy before DNS cache expiry');
+$scanWatch($now+86,array_fill(0,5,'ok'));
+checkFleet(!empty($liveState['rotationWatch']['healthyAt']) && $watchApi->reboots===1,
+    'fresh green evidence after service restart enters stabilization without reboot');
 $db->base['domains']=['cdn.example.org'];
 $midnight=(new DateTimeImmutable('today',new DateTimeZone('Asia/Tehran')))->getTimestamp();
 $before=$db->dashboardReport()['rotations'];

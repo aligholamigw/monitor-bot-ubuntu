@@ -22,24 +22,44 @@ $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
 $assets=['/'=>'text/html; charset=utf-8','/panel.js'=>'application/javascript','/panel.css'=>'text/css','/vazirmatn.woff2'=>'font/woff2'];
 $assets+=['/inventory.js'=>'application/javascript','/vendor/xterm.js'=>'application/javascript','/vendor/xterm.css'=>'text/css'];
 $assets['/telemetry.js']='application/javascript';
+$assets['/review']='text/html; charset=utf-8';
+$assets['/review.js']='application/javascript';
 if (isset($assets[$path])) {
-    header('Content-Type: '.$assets[$path]); readfile(__DIR__.($path==='/'?'/index.html':$path)); exit;
+    $asset=match($path) {'/'=>'/index.html','/review'=>'/review.html',default=>$path};
+    header('Content-Type: '.$assets[$path]); readfile(__DIR__.$asset); exit;
 }
 header('Content-Type: application/json; charset=utf-8');
 function respond(array $reply,int $code=200): never {
     http_response_code($code);
     echo json_encode($reply,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); exit;
 }
-if ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!==$expectedOrigin
-    || ($_SERVER['CONTENT_TYPE']??'')!=='application/json' || (int)($_SERVER['CONTENT_LENGTH']??0)>131072) {
+$review=$path==='/review/status';
+if ($review && ($_SERVER['REQUEST_METHOD']!=='GET' || (!$viaHttps && $publicOrigin!==''))) {
+    respond(['error'=>'درخواست مجاز نیست.'],403);
+}
+if (!$review && ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!==$expectedOrigin
+    || ($_SERVER['CONTENT_TYPE']??'')!=='application/json' || (int)($_SERVER['CONTENT_LENGTH']??0)>131072)) {
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
 require dirname(__DIR__).'/src/bootstrap.php';
 require dirname(__DIR__).'/src/server-inventory.php';
 require dirname(__DIR__).'/src/pasarguard-observer.php';
+require dirname(__DIR__).'/src/fleet-review-access.php';
 try {
+    $authorization=$_SERVER['HTTP_AUTHORIZATION']??'';
+    if ($review && !preg_match('/^Bearer [0-9a-f]{64}$/D',$authorization)) {
+        respond(['error'=>'لینک بررسی معتبر نیست یا منقضی شده.'],401);
+    }
     [$config]=application();
     $db=new FleetStore($config);
+    if ($review) {
+        $access=new FleetReviewAccess($db);
+        $now=time();
+        if (!$access->allows($authorization,$now)) {
+            respond(['error'=>'لینک بررسی معتبر نیست یا منقضی شده.'],401);
+        }
+        respond($access->snapshot($now));
+    }
     $d=json_decode(file_get_contents('php://input',false,null,0,131073),true,24,JSON_THROW_ON_ERROR);
     $action=$d['action']??'';
     session_name($viaHttps?'__Host-monitor_fleet':'monitor_fleet');
@@ -71,6 +91,15 @@ try {
         respond(['ok'=>true]);
     }
     session_write_close();
+    if (in_array($action,['review-access-status','review-access-issue','review-access-revoke'],true)) {
+        $access=new FleetReviewAccess($db);
+        if ($action==='review-access-revoke') { $access->revoke(); }
+        if ($action==='review-access-issue') {
+            $grant=$access->issue(time());
+            respond(['expires'=>$grant['expires'],'url'=>$expectedOrigin.'/review#'.$grant['token']]);
+        }
+        respond(['expires'=>$access->expires(time())]);
+    }
     if ($action==='inventory-catalog' || $action==='inventory-refresh-sub') {
         $catalog=new FleetCatalog($db);
         if ($action==='inventory-refresh-sub') { $catalog->refresh($d['panel']??'',$d['url']??''); }

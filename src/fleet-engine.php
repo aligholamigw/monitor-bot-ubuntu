@@ -179,6 +179,13 @@ final class FleetEngine {
         $job=['old'=>$old,'previousFid'=>$assigned[0]['id']??null,'new'=>$new,'fid'=>$fid,'sid'=>$server['id'],'record'=>$record['id'],'dns'=>$n['dns'],'stage'=>'assign','at'=>time()];
         if ($assigned) { $job['oldName']=$assigned[0]['name']; }
         if ($manualIp!==null) { $job['manual']=true; }
+        if ($manualIp===null && !empty($n['edge'])) {
+            $traffic=$st['edge']??[];
+            $baseline=$st['incident']['base']??$st['traffic_baseline']??$traffic['base']??0;
+            $drop=($traffic['at']??0)>=time()-45 && $baseline>=10
+                && ($traffic['mbps']??INF)<=$baseline*(1-($n['drop']??50)/100);
+            if ($drop) { $job['edgeDrop']=true; }
+        }
         $proof=$quality[$fid]??[];
         if (($proof['ip']??null)===$new && count(array_keys($proof['networks']??[],'green',true))===5) { $job['testedGreen']=true; }
         $used=$db->get('used');
