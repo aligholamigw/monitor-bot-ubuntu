@@ -65,7 +65,11 @@ trait FleetFastEdge
         try {
             $inventory=$this->db->get('inventory');
             $server=$this->api->server($node,($inventory['at']??0)>=$now-300?$inventory:$this->api->inventory());
-            if ($panelError || ($this->api->haproxyHealth($node,$server)['service']??'')!=='active') {
+            $health=$panelError?null:$this->api->haproxyHealth($node,$server);
+            if ($health!==null) {
+                Diagnostics::write($this->db->base,'fleet.edge_first_health',['node'=>$node['name'],'local'=>$health]);
+            }
+            if (($health['service']??'')!=='active') {
                 $this->api->restartHaproxy($node,$server);
                 $method='ssh_restart';
             } else {

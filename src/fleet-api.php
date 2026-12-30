@@ -201,10 +201,30 @@ class FleetApi {
     public function haproxyHealth(array $n,array $server): array {
         ensureFleet($n['edge'],'این مقصد HAProxy ندارد.');
         $out=$this->runSsh($n,$server,null,false,[],false,null,true);
-        ensureFleet(is_string($out) && preg_match('/^(active|inactive|failed|activating|deactivating|reloading) ([0-9.]+) ([0-9.]+) ([1-9][0-9]*) (-|[0-9]+)$/D',$out,$m)===1,
+        ensureFleet(is_string($out) && preg_match('/^(active|inactive|failed|activating|deactivating|reloading) ([0-9.]+) ([0-9.]+) ([1-9][0-9]*) (-|[0-9]+)(?: (-|[0-9]+) (-|[0-9]+) (-|[0-9]+) (-|[0-9]+))?$/D',$out,$m)===1,
             'وضعیت محلی HAProxy قابل تأیید نیست.');
-        return ['service'=>$m[1],'mem_available_pct'=>(float)$m[2],'load_per_cpu'=>(float)$m[3]/(int)$m[4],
+        $health=['service'=>$m[1],'mem_available_pct'=>(float)$m[2],'load_per_cpu'=>(float)$m[3]/(int)$m[4],
             'service_memory_bytes'=>$m[5]==='-'?null:(int)$m[5]];
+        foreach (['syn_recv_host','syn_sent_host','listen_overflows_host','listen_drops_host'] as $index=>$key) {
+            $number=$m[$index+6]??'-';
+            if ($number!=='-') { $health[$key]=(int)$number; }
+        }
+        return $health;
+    }
+    public function haproxyFirstData(array $n,array $server,string $action,string $frontend): string {
+        ensureFleet(!empty($n['edge']) && $n['user']==='root','این عملیات به SSH کاربر root روی مقصد HAProxy نیاز دارد.');
+        ensureFleet(($action==='inspect' && $frontend==='') || (in_array($action,['plan','apply'],true)
+            && preg_match('/^[A-Za-z0-9_.:-]{1,80}$/D',$frontend)===1),'عملیات یا نام ورودی HAProxy معتبر نیست.');
+        $body=file_get_contents(dirname(__DIR__).'/deploy/haproxy-first-data.sh');
+        ensureFleet($body!==false,'اسکریپت پیکربندی HAProxy نصب نشده است.');
+        $marker='MONITOR_BOT_HAPROXY_FIRST_DATA';
+        $script="/bin/bash -s -- $action '$frontend' 2>&1 <<'$marker'\n".rtrim($body)."\n$marker\n"
+            ."printf '\\nfirst-data-exit:%s\\n' \"\$?\"\n";
+        $output=$this->runSsh($n,$server,null,false,[],false,$script,false,'haproxy_first_data');
+        ensureFleet(is_string($output) && preg_match('/\A(.*)\nfirst-data-exit:(\d+)\z/s',$output,$parts)===1,
+            'پاسخ نهایی پیکربندی تأیید نشد. وضعیت سرور را دوباره بررسی کنید.');
+        ensureFleet($parts[2]==='0',trim($parts[1])?:'پیکربندی روی سرور انجام نشد.');
+        return trim($parts[1]);
     }
     public function persistFloating(array $n,array $server,array $assigned,array $remove): array {
         ensureFleet($n['user']==='root','ثبت شناورها در زمان بوت به SSH با کاربر root نیاز دارد.');
@@ -257,7 +277,14 @@ read -r load rest < /proc/loadavg;
 cpus=$(getconf _NPROCESSORS_ONLN) || exit 29;
 service_mem=$(systemctl show -p MemoryCurrent --value haproxy.service);
 case "$service_mem" in ''|*[!0-9]*|18446744073709551615) service_mem=-;; esac;
-printf '%s %s %s %s %s\n' "$service" "$mem" "$load" "$cpus" "$service_mem"
+syn_recv=$(timeout 0.75 /bin/bash -o pipefail -c 'ss -Htn state syn-recv | wc -l' 2>/dev/null) || syn_recv=-;
+syn_sent=$(timeout 0.75 /bin/bash -o pipefail -c 'ss -Htn state syn-sent | wc -l' 2>/dev/null) || syn_sent=-;
+listen=$(awk '
+    /^TcpExt:/ && !header { for(i=2;i<=NF;i++) column[$i]=i; header=1; next }
+    /^TcpExt:/ { o=column["ListenOverflows"]; d=column["ListenDrops"];
+        print (o && $o ~ /^[0-9]+$/ ? $o : "-"), (d && $d ~ /^[0-9]+$/ ? $d : "-"); exit }
+' /proc/net/netstat 2>/dev/null);
+printf '%s %s %s %s %s %s %s %s\n' "$service" "$mem" "$load" "$cpus" "$service_mem" "$syn_recv" "$syn_sent" "${listen:-- -}"
 SH;
             }
             if ($restart) {

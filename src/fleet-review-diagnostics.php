@@ -10,7 +10,7 @@ final class FleetReviewDiagnostics
             'subscription.read_error','subscription.daily_error'],
         'fleet'=>['fleet.round','fleet.event','fleet.scan_approved','fleet.review_error','fleet.float_free_delete',
             'fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error','fleet.local_health',
-            'fleet.local_health_error','fleet.outage_probe','fleet.edge_first_error','fleet.outage_reload_error',
+            'fleet.local_health_error','fleet.outage_probe','fleet.edge_first_health','fleet.edge_first_error','fleet.outage_reload_error',
             'fleet.floating_sync','fleet.floating_sync_error','fleet.reboot_wait',
             'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_delete_error','fleet.scan_worker','fleet.review_worker'],
         'cdn'=>['cdn.match','cdn.dns_request','cdn.dns_error','cdn.dns_read_error','cdn.emergency_error',
@@ -31,7 +31,7 @@ final class FleetReviewDiagnostics
         'edge-first-warning','edge-first-recovered','floating-cleanup'];
     private const OPERATIONS=['status','live','live_poll','dns','getUpdates','getFile','answerCallbackQuery',
         'sendMessage','sendRichMessage','editMessageText','other','request','boot_id','haproxy_health',
-        'persist_floating','pasarguard_swap','restart_haproxy','configure_ip','check'];
+        'persist_floating','pasarguard_swap','restart_haproxy','haproxy_first_data','configure_ip','check'];
     private const NUMBERS=['http','curl','retry_after','duration_ms','used','limit','done','attempt','generated_at',
         'configs','servers','free','assigned','exit_code','threshold','streak','streak_before','drop_percent','low_reads',
         'grace_until','retry_at','capacity','observed_at','observed_used','scan_ceiling','blocked_until',
@@ -249,7 +249,8 @@ final class FleetReviewDiagnostics
     {
         if (!is_array($value)) { return null; }
         $data=array_filter(array_intersect_key($value,array_flip(['at','mbps','base','connections','load',
-            'memory','mem_available_pct','load_per_cpu','service_memory_bytes'])),
+            'memory','mem_available_pct','load_per_cpu','service_memory_bytes','syn_recv_host','syn_sent_host',
+            'listen_overflows_host','listen_drops_host'])),
             static fn($metric)=>self::number($metric)!==null);
         $service=self::choice($value['service']??null,self::SERVICE);
         return $service===null?$data:$data+['service'=>$service];
