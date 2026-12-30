@@ -12,6 +12,7 @@ final class FloatScanProvider extends FleetApi
     public bool $loseCreateResponse=false;
     public bool $lostBeforeCreate=false;
     public bool $deferDelete=false;
+    public bool $failDeleteOnce=false;
     public int $existingCount=10;
     private int $nextId=55;
 
@@ -71,6 +72,11 @@ final class FloatScanProvider extends FleetApi
         check(isset($this->floating[$id]),'unknown allocation');
         if ($delete) {
             check($this->floating[$id]['server']===null,'deleted an assigned address');
+            if ($this->failDeleteOnce) {
+                $this->failDeleteOnce=false;
+                $this->steps[]='delete-failed';
+                throw new FleetError('خطای API • HTTP 429');
+            }
             $this->steps[]='delete';
             if (!$this->deferDelete) { unset($this->floating[$id]); }
             return;
@@ -92,16 +98,16 @@ final class FloatScanProvider extends FleetApi
 }
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
-    'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
-    'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
-    'stop-continue','manual-finish','manual-finish-active','free-delete','free-approve',
+    'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','parallel-stop','known-deleted','known-not-deleted',
+    'mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result',
+    'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
     'verify-pool-double','selectable-checks','assigned-readonly','alternate-checks','manual-selection',
     'automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct','new-scan-direct',
     'retired-edge-direct','retired-edge-audit','batch-retest-direct'] as $case) {
     $tests['floating scan '.$case]=function() use ($case): void {
         [$app,$live,$base,$dir]=liveContext();
-        if (in_array($case,['parallel-cdn','live-fallback','two-monitors','verify-pool-double'],true)) {
+        if (in_array($case,['parallel-cdn','live-fallback','two-monitors','parallel-stop','verify-pool-double'],true)) {
             $app->config['backup_monitor_url']='https://backup.example.org/api/u/test/status';
         }
         $app->config['data_dir']=$dir;
@@ -127,7 +133,10 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         $advance=function(int $t) use ($fresh,$scanner,$app,$live): void {
             $fresh($t);
-            if (in_array($scanner->view()['run']['stage']??null,['ready','scanning'],true)) { step($app,$live,$t); }
+            $view=$scanner->view();
+            if (in_array($view['run']['stage']??null,['ready','scanning'],true) || $view['current']) {
+                step($app,$live,$t);
+            }
             $scanner->advance($t);
         };
         try {
@@ -576,14 +585,19 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 catch (FleetError) { check(!$provider->steps,'budget above free slots caused mutation'); return; }
                 throw new RuntimeException('account capacity was ignored');
             }
-            $goal=in_array($case,['two-monitors','manual-finish'],true)?2:1;
+            $goal=in_array($case,['two-monitors','parallel-stop','manual-finish'],true)?2:1;
             $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors',
                 'mixed-approve','mixed-retest','stop-continue','manual-finish','manual-finish-active'],true)?3:$goal;
             if (in_array($case,['known-deleted','known-not-deleted'],true)) {
                 $db->recordFilteredFloat('prior','1.1.1.2',51,'test','review',$now-7200);
                 if ($case==='known-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
             }
+            if ($case==='manual-finish') {
+                $old=['fid'=>44,'batch'=>'older-batch','ip'=>'1.1.1.44','answer'=>'red'];
+                $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[44,$now-500,json_encode($old,JSON_THROW_ON_ERROR)]);
+            }
             $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,$budget);
+            check($scanner->view()['results']===[],'new scan included results from another round');
             if ($case==='no-live-capacity') { $live->liveOverrides['used_last_hour']=50; }
             if ($case==='live-fallback') {
                 $live->liveOverrides['used_last_hour']=50;
@@ -605,7 +619,19 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             }
             $advance($now+32);
             $advance($now+48);
-            if ($case==='two-monitors') {
+            if ($case==='close-live') {
+                $batch=$db->get('float-scan');
+                $batch['stage']='batch-publish';
+                $batch['endReason']='stopped';
+                $batch['remaining']=0;
+                $db->set('float-scan',$batch);
+                $fresh($now+55);
+                step($app,$live,$now+55);
+                check($live->createRoutes===[false] && count(array_keys($provider->steps,'create',true))===1,
+                    'closing skipped a test already reserved for a paid IP');
+                return;
+            }
+            if (in_array($case,['two-monitors','parallel-stop'],true)) {
                 check($provider->steps===['create','create','assign','assign','attach','attach'],'two candidates were not provisioned together');
                 $fresh($now+55);
                 step($app,$live,$now+55);
@@ -624,11 +650,19 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $advance($now+86);
                 $run=$scanner->view()['run'];
                 check($run['green']===1 && $run['stage']==='scanning' && $run['built']===2,'out-of-order completion created another paid IP');
+                if ($case==='parallel-stop') {
+                    $scanner->stop($now+87);
+                    foreach ([92,97] as $delay) { $advance($now+$delay); }
+                    check($scanner->view()['run']['published']===1
+                        && str_starts_with($provider->floating[56]['name'],'Monitor-')
+                        && $live->jobs['job-1']['status']==='running',
+                        'stop waited for an unfinished test before publishing an already healthy IP');
+                }
                 $live->jobs['job-1']['status']='done';
                 foreach ([98,106,114,122,130,138,146,154] as $delay) { $advance($now+$delay); }
                 $run=$scanner->view()['run'];
                 check($run['stage']==='done' && $run['published']===2 && $run['built']===2
-                    && array_slice($live->pollRoutes,0,2)===[false,true],'two valid candidates were not independently published');
+                    && array_slice($live->pollRoutes,0,2)===[false,true],'two valid candidates were not independently published '.json_encode($run));
                 return;
             }
             if ($case==='known-deleted') {
@@ -642,8 +676,12 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 check(str_contains($live->jobs['job-1']['_source'],'@1.1.1.3:2053'),'next IP did not reach Live');
                 foreach ([84,92,100,108,116,124,132,140] as $delay) { $advance($now+$delay); }
                 $run=$scanner->view()['run'];
-                check($run['stage']==='done' && $run['skipped']===1 && $run['published']===1 && $run['deleted']===1,
-                    'history match was not kept until final cleanup');
+                check($run['stage']==='done' && $run['skipped']===1 && $run['published']===1 && $run['deleted']===0
+                    && $run['awaitingReview'],'history match was deleted before confirmation');
+                $scanner->finalize($run['batch'],$now+145);
+                foreach ([150,158,166,174,182] as $delay) { $advance($now+$delay); }
+                check($scanner->view()['run']['deleted']===1 && !isset($provider->floating[55]),
+                    'explicit cleanup did not remove the history match');
                 return;
             }
             check($provider->steps===['create','assign','attach'],'incorrect provisioning sequence');
@@ -698,8 +736,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     $drain($now+4040);
                     $run=$scanner->view()['run'];
                     check($run['stage']==='done' && $run['batch']===$batch && $run['budget']===3 && $run['built']===2
-                        && $run['published']===1 && $run['deleted']===1 && $run['windowEnds']>$now+7000,
-                        'continuation lost the original target, budget, history or cleanup');
+                        && $run['published']===1 && $run['deleted']===0 && $run['windowEnds']>$now+7000
+                        && $run['canFinish'] && isset($provider->floating[55]),
+                        'continuation lost the original scope, or deleted a result without confirmation');
                     return;
                 }
                 $scanLive($now+55,'unknown',1);
@@ -710,12 +749,16 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $run=$scanner->view()['run'];
                 check($run['endReason']==='stopped' && $run['published']===1 && $run['canFinish'] && isset($provider->floating[55]),
                     'stopping did not preserve the unresolved allocation while publishing the healthy one');
+                $provider->failDeleteOnce=true;
                 $scanner->finalize($batch,$now+209);
                 $drain($now+209);
+                foreach ([295,303,311] as $delay) { $advance($now+$delay); }
                 $view=$scanner->view();
                 $old=array_column($view['results'],null,'fid')[55];
                 check($view['run']['stage']==='done' && $view['run']['published']===1 && $view['run']['deleted']===1
                     && !$view['run']['canContinue'] && !$view['run']['canFinish'] && !isset($provider->floating[55])
+                    && !in_array(44,array_column($view['results'],'fid'),true)
+                    && count(array_keys($provider->steps,'delete-failed',true))===1
                     && str_starts_with($provider->floating[56]['name'],'Monitor-')
                     && $old['answer']==='retry' && !empty($old['deletedAt'])
                     && !(int)$db->sql('SELECT COUNT(*) FROM float_filter_history')->fetchColumn(),
@@ -738,7 +781,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     'scan profile changed the emergency CDN checks');
                 return;
             }
-            if (in_array($case,['mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result'],true)) {
+            if (in_array($case,['mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result'],true)) {
                 $fresh($now+55);
                 step($app,$live,$now+55);
                 $job=&$live->jobs['job-1'];
@@ -773,8 +816,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     && $item['canApprove'] && $item['canRetest'] && !$item['busy'],
                     'mixed Live results lost verified network states or manual actions');
                 if ($case==='partial-primary') { return; }
-                if ($case==='mixed-approve-idle') { $drain($now+77); }
-                $action=$case==='mixed-retest'?'retest':'approve';
+                $batch=$scanner->view()['run']['batch'];
+                if (in_array($case,['mixed-approve-idle','mixed-retest-idle'],true)) { $drain($now+77); }
+                $action=in_array($case,['mixed-retest','mixed-retest-idle'],true)?'retest':'approve';
                 if ($action==='approve') {
                     $staleRejected=false;
                     try { $scanner->request(55,$action,$now+160,$item['testedAt']-1); }
@@ -784,7 +828,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $scanner->request(55,$action,$now+160,$item['testedAt']);
                 $scanner->request(55,$action,$now+160);
                 check($scanner->view()['queued']===1,'duplicate action was not idempotent');
-                if ($case==='mixed-retest') {
+                try { $scanner->finalize($batch,$now+160); throw new RuntimeException('cleanup started with pending review'); }
+                catch (FleetError) {}
+                if ($action==='retest') {
                     $live->liveOverrides['used_last_hour']=9;
                     $advance($now+161);
                     $advance($now+169);
@@ -798,6 +844,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $view=$scanner->view();
                 $item=$view['results'][0];
                 check($view['run']['stage']==='done' && $view['run']['published']===1 && $view['queued']===0
+                    && $view['run']['batch']===$batch
                     && (bool)($item['manualApprovedAt']??0)===($action==='approve')
                     && ($action!=='retest' || ($view['run']['done']===1 && $view['run']['review']===0))
                     && $item['answer']==='green' && str_starts_with($provider->floating[55]['name'],'Monitor-')
@@ -824,9 +871,9 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $advance($now+3361);
                 $drain($now+3361);
                 $run=$scanner->view()['run'];
-                check($run['stage']==='done' && $run['endReason']==='time' && $run['deleted']===1 &&
-                    !isset($provider->floating[55]) && count(array_keys($provider->steps,'create',true))===1,
-                    'first-hour deadline failed to stop buying and delete confirmed red');
+                check($run['stage']==='done' && $run['endReason']==='time' && $run['deleted']===0 &&
+                    isset($provider->floating[55]) && $run['canFinish'] && count(array_keys($provider->steps,'create',true))===1,
+                    'first-hour deadline failed to stop buying or deleted an IP before review');
                 return;
             }
             if (in_array($case,['target-with-red','live-fallback'],true)) {
@@ -845,6 +892,11 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     check(!in_array('delete',$provider->steps,true) && !in_array('rename',$provider->steps,true),'batch finalized early');
                     $drain($now+125);
                 }
+                $run=$scanner->view()['run'];
+                check($run['stage']==='done' && $run['published']===1 && $run['deleted']===0
+                    && $run['awaitingReview'] && isset($provider->floating[55]),'normal completion skipped review');
+                $scanner->finalize($run['batch'],$now+252);
+                $drain($now+252);
                 $run=$scanner->view()['run'];
                 $archive=$db->sql("SELECT deleted_at FROM float_filter_history WHERE ip='1.1.1.2'")->fetchColumn();
                 check($run['stage']==='done' && $run['green']===1 && $run['published']===1 && $run['deleted']===1

@@ -831,7 +831,9 @@ trait LiveOperations
         $run=$db->get('float-scan');
         $stage=$run['stage']??'';
         $verificationLive=array_filter(FleetFloatScan::activeVerifications($db),static fn($run)=>$run['stage']==='live');
-        if (!$verificationLive && !in_array($stage,['ready','live','scanning'],true)) { return; }
+        $scanLive=in_array($stage,['live','scanning'],true)
+            || (in_array($stage,['batch-publish','batch-publishing'],true) && in_array('live',array_column($run['lanes']??[],'stage'),true));
+        if (!$verificationLive && !$scanLive && $stage!=='ready') { return; }
         $slots=FleetFloatScan::LIVE_SLOTS;
         $excluded=[];
         $tickets=[];
@@ -841,7 +843,7 @@ trait LiveOperations
             $excluded[]=(bool)$job['backup'];
             if (($job['purpose']??null)==='floating') { $tickets[]=$job['ticket']; }
         }
-        if ($verificationLive || $stage==='live' || $stage==='scanning') {
+        if ($verificationLive || $scanLive) {
             foreach ($slots as $slot) {
                 if (!empty($this->state['live'][$slot])) { continue; }
                 $review=FleetFloatScan::intent($db,$now,$tickets);

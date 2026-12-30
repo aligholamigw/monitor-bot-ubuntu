@@ -150,8 +150,6 @@ final class FleetPanel {
         $floatScan=$stockView?(new FleetFloatScan($db,new FleetApi($c,$base)))
             ->view((int)($input['scanOffset']??0),$state['live']??[],$inventory,$quality):null;
         $subscriptionsView=$view==='settings'?(new FleetCatalog($db))->view():null;
-        $filterHistory=$stockView?$db->sql('SELECT ip,node,source,detected_at,deleted_at
-            FROM float_filter_history ORDER BY detected_at DESC LIMIT 20')->fetchAll():[];
         $floatProfiles=$stockView?(new FleetCatalog($db))->profiles():[];
         if ($floatProfiles) {
             foreach ($inventory['floats'] as $float) {
@@ -164,7 +162,7 @@ final class FleetPanel {
                 $reviews[$float['id']]=['stage'=>$due>time()?'wait':'recorded','next'=>$due>time()?$due:0];
             }
         }
-        return compact('reviews','reviewHistory','filterHistory','floatProfiles','subscriptionsView','floatScan','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+        return compact('reviews','reviewHistory','floatProfiles','subscriptionsView','floatScan','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -271,8 +269,9 @@ final class FleetPanel {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
                 if ($action==='float-scan-stop') {
-                    $scan->stop(time());
-                    return ['message'=>'ساخت IP جدید متوقف شد. پس از جمع‌بندی تست‌های جاری، ادامه یا تکمیل همین دور در دسترس است.'];
+                    ensureFleet(!isset($d['batch']) || is_string($d['batch']),'شناسهٔ دور اسکن نامعتبر است.');
+                    $scan->stop(time(),$d['batch']??null);
+                    return ['message'=>'ساخت IP جدید متوقف شد. IPهای سالم به مخزن منتقل می‌شوند و بقیه برای بررسی می‌مانند.'];
                 }
                 if ($action==='float-scan-resume') {
                     $scan->resume(time());
