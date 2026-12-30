@@ -80,9 +80,10 @@ final class FleetFloatScan
         $visible['canContinue']=self::canContinue($run);
         $visible['continueFreshWindow']=$visible['canContinue'] && self::nearEnd($run,time());
         $requests=$this->db->get('float-scan-requests');
+        $verification=$this->verificationView();
         $leftovers=$batch!==null && !empty($run['endReason'])?count($this->leftovers($run)):0;
         $visible['awaitingReview']=$leftovers>0;
-        $visible['canFinish']=$this->canFinish($run) && !$this->hasBatchRequests($run,$requests);
+        $visible['canFinish']=$this->canFinish($run) && !$this->hasBatchRequests($run,$requests+$verification);
         $deleting=$this->db->get('float-free-deletes');
         $busy=$run && $run['stage']!=='done'?array_column($candidates,'fid'):[];
         $results=array_map(function (array $row) use ($requests,$busy,$deleting,$run): array {
@@ -99,7 +100,7 @@ final class FleetFloatScan
             $item['canRetest']=self::canRetest($item,time());
             return $item;
         },$results);
-        return ['run'=>$visible,'current'=>$current,'verification'=>$this->verificationView(),
+        return ['run'=>$visible,'current'=>$current,'verification'=>$verification,
             'quality'=>$quality??self::quality($this->db,$inventory),'testHistory'=>self::testHistory($this->db,$inventory,true),
             'results'=>$results,'freeDeletable'=>$this->freeDeletable($inventory,$run,$requests+$deleting+self::verificationInbox($this->db)),
             'freeDeleting'=>array_keys($deleting),
@@ -244,6 +245,7 @@ final class FleetFloatScan
         ensureFleet($testedAt===null || ($item['testedAt']??null)===$testedAt,
             'نتیجهٔ تست تغییر کرده است. کارت IP را دوباره بررسی کنید.');
         ensureFleet(!isset($this->db->get('float-free-deletes')[$fid]),'حذف این IP در انتظار تأیید است.');
+        ensureFleet(!isset($this->verificationView()[$fid]),'بازآزمایی این IP در صف بررسی شناورهاست.');
         if (($requests[$fid]['kind']??null)===$kind) { return; }
         ensureFleet(!isset($requests[$fid]) && (($run['stage']??'')==='done'
             || (($run['fid']??null)!==$fid && !in_array($fid,array_column($run['lanes']??[],'fid'),true))),
@@ -380,8 +382,9 @@ final class FleetFloatScan
     private function hasBatchRequests(array $run,array $requests): bool
     {
         if (!isset($run['batch'])) { return false; }
+        $activeFids=array_column($run['lanes']??[],'fid');
         foreach (array_keys($requests) as $fid) {
-            if (($this->result((int)$fid)['batch']??null)===$run['batch']) { return true; }
+            if (in_array((int)$fid,$activeFids,true) || ($this->result((int)$fid)['batch']??null)===$run['batch']) { return true; }
         }
         return false;
     }
@@ -403,7 +406,7 @@ final class FleetFloatScan
     {
         $run=$this->selectedBatch($batch);
         ensureFleet($this->canFinish($run),'این دور برای تکمیل آماده نیست.');
-        ensureFleet(!$this->hasBatchRequests($run,$this->db->get('float-scan-requests')),
+        ensureFleet(!$this->hasBatchRequests($run,$this->db->get('float-scan-requests')+$this->verificationView()),
             'ابتدا منتظر نتیجهٔ بررسی یا تأییدهای در صف همین دور بمانید.');
         $run['finishRequested']=true;
         $run['remaining']=0;
@@ -717,10 +720,10 @@ final class FleetFloatScan
         $this->api->hc('floating_ips',['type'=>'ipv4','home_location'=>$run['loc'],'name'=>$run['name']]);
     }
 
-    private function approveProvisioning(array $run,array $node,int $now): void
+    private function approveProvisioning(array $run,array $node,int $now,?array $server=null): void
     {
         ensureFleet(self::source($this->db,$run,$now)!==null,'در انتظار کانفیگ منطبق و وضعیت سالم سرور تست هستیم.');
-        $server=$this->api->server($node,$this->api->inventory());
+        $server??=$this->api->server($node,$this->api->inventory());
         $active=$this->db->get('state:'.$run['node'])['ip']??'';
         ensureFleet($this->api->record($node)['content']===$active && $server['zone']===$run['zone']
             && $this->api->cfg['prefix']===$run['prefix'],'DNS، منطقه یا پیشوند مخزن تغییر کرده است.');
@@ -847,7 +850,15 @@ final class FleetFloatScan
         $db=$this->db;
         $db->db->beginTransaction();
         try {
-            $prior=$this->lane!==null && !empty($run['retest'])?$this->result($run['fid']):[];
+            $verifying=!empty($run['verification']);
+            $prior=$verifying || ($this->lane!==null && !empty($run['retest']))?$this->result($run['fid']):[];
+            $batchReview=$verifying && isset($prior['batch']) && !isset($run['origin']) && empty($prior['deletedAt'])
+                && ($prior['ip']??null)===$run['ip'] && ($prior['name']??null)===$run['name'] && self::isTemporary($run['name']);
+            if ($batchReview) {
+                $result+=['batch'=>$prior['batch'],'provisionedSid'=>$prior['provisionedSid']??$prior['sid']];
+                if (isset($prior['createdAt'])) { $result['createdAt']=$prior['createdAt']; }
+                unset($result['verification']);
+            }
             $db->sql('INSERT OR REPLACE INTO float_scan_results(fid,at,payload) VALUES(?,?,?)',
                 [$run['fid'],$now,json_encode($result,JSON_THROW_ON_ERROR)]);
             $this->recordCheck($run,$now);
@@ -882,7 +893,18 @@ final class FleetFloatScan
                 $run['done']++;
                 $run['stage']='done';
                 $this->save($run);
-                if (!empty($run['verification'])) { $this->finishVerification($run); }
+                if ($verifying) { $this->finishVerification($run,$batchReview); }
+                if ($batchReview) {
+                    $batch=$db->get('float-scan');
+                    if (($batch['batch']??null)===$prior['batch']) {
+                        $this->countResult($batch,$run,$prior);
+                        if ($run['answer']==='green') {
+                            $batch['published']++;
+                            $batch['greenIds']=array_values(array_diff($batch['greenIds'],[$run['fid']]));
+                        }
+                        $db->set('float-scan',$batch);
+                    }
+                }
             }
             $db->db->commit();
         } catch (Throwable $failure) {

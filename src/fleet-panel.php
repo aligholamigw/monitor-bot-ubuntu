@@ -254,6 +254,12 @@ final class FleetPanel {
                 $d['target']??'',($d['assigned']??false)===true);
             return ['message'=>'IP در صف بررسی قرار گرفت. نتیجه روی کارت آن نمایش داده می‌شود.'];
         }
+        if ($action==='float-pool-test-cancel') {
+            $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
+            ensureFleet($fid!==false && $fid>0 && is_string($d['ip']??null),'شناسهٔ شناور معتبر نیست.');
+            $db->locked(fn()=>(new FleetFloatScan($db,$api))->cancelPoolCheck($fid,$d['ip']));
+            return ['message'=>'درخواست بررسی از صف خارج شد.'];
+        }
         if ($action==='float-rotate-preview') {
             ensureFleet((bool)$n,'سرور در پایش ثبت نشده است.');
             return (new FleetEngine($db,$api))->manualChoices($id,$n);

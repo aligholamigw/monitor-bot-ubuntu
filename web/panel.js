@@ -393,7 +393,7 @@ function floatTestDialog(item) {
   const last=item.last;
   const direct=nodes.filter(n=>n.automatic!==false);
   const alternatives=last?.sid && direct.some(n=>n.sid!==last.sid);
-  const modeChoices=item.assigned?[]:[['',direct.length?'انتخاب خودکار · سرورهای مستقیم':'یک سرور را انتخاب کنید']];
+  const modeChoices=item.assigned?[]:[['',direct.length?'انتخاب خودکار · سرورهای مستقیم':'انتخاب خودکار · در انتظار سرور مستقیم']];
   if (!item.assigned && alternatives) modeChoices.push(['alternate','یک سرور مستقیم دیگر']);
   const choices=Object.fromEntries(modeChoices.concat(nodes.map(n=>
     [n.id,n.name+(n.automatic===false && !item.assigned?' · فقط انتخاب دستی':'')+(n.sid===last?.sid?' · آخرین تست':'')])));
@@ -407,17 +407,10 @@ function floatTestDialog(item) {
     (!item.assigned && last?.nodeName?'<small>آخرین تست روی '+copyValue(last.nodeName)+' · '+date(last.testedAt)+'</small>':'')+
     '<label>سرور تست'+select('target',choices,item.assigned?nodes[0]?.id:'')+'</label>'+
     floatCheckFields(selected)+'<small>اتصال در هر تست بررسی می‌شود. هر درخواست یک دور اجرا می‌شود.</small>'+
-    (nodes.length?(item.assigned||direct.length?'':'<small>سرور مستقیم سازگار پیدا نشد. برای این تست می‌توانید یک سرور را دستی انتخاب کنید.</small>'):
-      '<p class="telemetry-warning">سرور سازگار برای این شناور پیدا نشد.</p>')+
-    '<div class="actions"><button class="primary" '+(nodes.length?'':'disabled')+'>ثبت تست</button>'+
+    (!item.assigned && !direct.length?'<small>در حالت خودکار، درخواست تا آماده شدن سرور مستقیم سازگار در صف می‌ماند.</small>':'')+
+    '<div class="actions"><button class="primary" '+(!item.assigned||nodes.length?'':'disabled')+'>ثبت تست</button>'+
     btn('بستن','close')+'</div></form>'+
     (records?'<h3>تست‌های اخیر</h3><ul class="float-test-log">'+records+'</ul>':''));
-  if (!item.assigned && !direct.length && nodes.length) {
-    const form=$('#float-test-form');
-    const requireServer=()=>{ form.querySelector('button.primary').disabled=form.elements.target.value===''; };
-    form.elements.target.onchange=requireServer;
-    requireServer();
-  }
 }
 
 function floatRotateDialog(id,preview) {
@@ -448,6 +441,7 @@ function floatingVerificationCard(items) {
     (item.stage==='queued' && item.next>data.time && !item.error?'<small class="scan-ip-time">نوبت بررسی '+date(item.next,false)+'</small>':'')+
     (item.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(item.monitorNetworks)+'</div>':'')+
     (item.error?'<small class="scan-ip-time">'+esc(item.error)+'</small>':'')+
+    (item.canCancel?'<div class="scan-network-row">'+btn('لغو از صف','float-pool-test-cancel',item.fid)+'</div>':'')+
     (item.stage==='hold'?'<div class="scan-network-row">'+btn('ادامهٔ بررسی','float-verification-resume',item.fid)+'</div>':'')+
     '</li>').join('')+'</ul>');
 }
@@ -648,7 +642,7 @@ function stock(ownersOnly=false) {
     const pending=verification[ip.id];
     const ready=eligible.has(ip.id);
     const quarantined=verified?.verification && verified.answer!=='green';
-    const status=pending?tag('رزرو برای تست','warn'):ready?tag('آمادهٔ تحویل','good'):
+    const status=pending?tag(pending.stage==='queued'?'در صف تست':'رزرو برای تست','warn'):ready?tag('آمادهٔ تحویل','good'):
       quarantined?tag('قرنطینهٔ تست','warn'):tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن');
     const recheck=pending||deleting.has(ip.id)?'<button type="button" class="recheck" disabled>بررسی مجدد</button>':
       btn('بررسی مجدد','float-test-options',ip.id,'recheck');
@@ -1245,6 +1239,11 @@ document.addEventListener('click', (e) => {
       }
       case 'float-test-options': {
         floatTestDialog(await api(op,{fid:Number(id)}));
+        break;
+      }
+      case 'float-pool-test-cancel': {
+        const item=data.floatScan?.verification?.[id];
+        if (item?.canCancel) await act(op,{fid:item.fid,ip:item.ip});
         break;
       }
       case 'float-verification-resume':

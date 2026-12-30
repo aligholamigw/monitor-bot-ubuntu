@@ -20,7 +20,7 @@ trait FleetFloatVerification
     public static function verificationInbox(FleetStore $db): array
     {
         $rows=[];
-        foreach ($db->sql("SELECT v FROM kv WHERE k LIKE 'float-verify-input:%'") as $row) {
+        foreach ($db->sql("SELECT v FROM kv WHERE k LIKE 'float-verify-input:%' ORDER BY rowid") as $row) {
             $request=json_decode($row['v'],true,12,JSON_THROW_ON_ERROR);
             $rows[$request['fid']]=$request;
         }
@@ -36,11 +36,10 @@ trait FleetFloatVerification
             ensureFleet($f['server']>0 && in_array($f['server'],array_column($this->api->cfg['nodes'],'serverId'),true),
                 'سرور فعلی شناور در پایش ثبت نشده است.');
         } else {
-            $this->assertFreeTest($f,$db->get('float-scan'),$db->get('used'));
             ensureFleet($target==='' || $target==='alternate' || isset($this->api->cfg['nodes'][$target]),'سرور تست نامعتبر است.');
         }
         // Inbox writes are independent of the fleet lock. The worker rechecks live ownership before reservation.
-        $item=['fid'=>$fid,'ip'=>$ip,'next'=>$now,'checks'=>self::checks($checks),'testNode'=>$target];
+        $item=['fid'=>$fid,'ip'=>$ip,'next'=>$now,'checks'=>self::checks($checks),'testNode'=>$target,'manual'=>true];
         if ($inPlace) { $item['inPlace']=$f['server']; }
         $db->sql('INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)',['float-verify-input:'.$fid,json_encode($item,JSON_THROW_ON_ERROR)]);
     }
@@ -49,32 +48,35 @@ trait FleetFloatVerification
     {
         $inventory=['floats'=>[$float]];
         $fid=$float['id'];
-        ensureFleet($float['zone']!=='' && (FleetEngine::pool($inventory,$this->api->cfg['prefix'],$used)
+        ensureFleet($float['server']===null,'در انتظار آزاد شدن شناور در هتزنر.');
+        ensureFleet($float['zone']!=='','در انتظار بازخوانی منطقهٔ شناور از هتزنر.');
+        ensureFleet(FleetEngine::pool($inventory,$this->api->cfg['prefix'],$used)
             || in_array($fid,$this->freeDeletable($inventory,$scan,
-                $this->db->get('float-scan-requests')+$this->db->get('float-free-deletes')),true)),
-            'شناور آزاد نیست، منطقهٔ آن مشخص نیست یا برای عملیات دیگری رزرو شده است.');
+                $this->db->get('float-scan-requests')+$this->db->get('float-free-deletes')),true),
+            'در انتظار پایان عملیات دیگری روی همین IP.');
     }
 
-    private function drainVerificationInbox(int $now): void
+    private function drainVerificationInbox(int $now,int $limit,?array &$inventory): void
     {
         foreach (self::verificationInbox($this->db) as $fid=>$item) {
             if ($item['next']>$now) { continue; }
+            if ($limit--<=0) { break; }
             $key='float-verify-input:'.$fid;
             try {
-                $this->queuePoolCheck($fid,$item['ip'],$now,$item);
+                $inventory??=$this->api->inventory();
+                $float=array_column($inventory['floats'],null,'id')[$fid]??[];
+                if (($float['ip']??null)!==$item['ip'] || $float['blocked']) {
+                    $this->db->sql('DELETE FROM kv WHERE k=?',[$key]);
+                    $this->db->event('Hetzner','float-verify-inbox',$item['ip'].' • شناور دیگر در دسترس نیست.',false);
+                    continue;
+                }
+                $this->queuePoolCheck($fid,$item['ip'],$now,$item+['manual'=>true],$inventory);
                 $this->db->sql('DELETE FROM kv WHERE k=?',[$key]);
             } catch (Throwable $failure) {
                 $item['error']=FleetEngine::error($failure);
                 $item['next']=$now+30;
-                if (($item['failedAt']??$now)+300<=$now) {
-                    $this->db->sql('DELETE FROM kv WHERE k=?',[$key]);
-                    $this->db->event('Hetzner','float-verify-inbox',$item['ip'].' • '.$item['error'],false);
-                } else {
-                    $item['failedAt']??=$now;
-                    $this->db->set($key,$item);
-                }
+                $this->db->set($key,$item);
             }
-            break;
         }
     }
 
@@ -134,7 +136,7 @@ trait FleetFloatVerification
             (SELECT rowid FROM float_check_history WHERE fid=? ORDER BY at DESC,rowid DESC LIMIT 12)',[$run['fid'],$run['fid']]);
     }
 
-    public function queuePoolCheck(int $fid,string $ip,int $now,array $options=[]): void
+    public function queuePoolCheck(int $fid,string $ip,int $now,array $options=[],?array $inventory=null): void
     {
         $db=$this->db;
         $used=$db->get('used');
@@ -145,8 +147,8 @@ trait FleetFloatVerification
         if (($queue[$fid]['ip']??null)===$ip || (($active['fid']??null)===$fid && $active['stage']!=='done' && $active['ip']===$ip)) { return; }
         ensureFleet(!isset($db->get('float-free-deletes')[$fid]) && !isset($db->get('float-scan-requests')[$fid])
             && (($scan['stage']??'done')==='done' || empty($scan['batch']) || ($item['batch']??null)!==$scan['batch']),
-            'ابتدا عملیات جاری این IP را تکمیل کنید.');
-        $inv=$this->api->inventory();
+            'در انتظار پایان اسکن یا عملیات دیگری روی همین IP.');
+        $inv=$inventory??$this->api->inventory();
         $f=array_column($inv['floats'],null,'id')[$fid]??[];
         $quarantined=($used[$ip]??null)===self::VERIFY_RESERVATION && !empty($item['verification'])
             && ($item['ip']??null)===$ip && empty($item['deletedAt']);
@@ -160,6 +162,9 @@ trait FleetFloatVerification
         }
         $request=['fid'=>$fid,'ip'=>$ip,'name'=>$f['name'],'zone'=>$f['zone'],'next'=>$now,
             'checks'=>self::checks($options['checks']??null),'testNode'=>$options['testNode']??''];
+        if (!empty($options['manual'])) {
+            $request+=['manual'=>true,'keepReservation'=>isset($used[$ip])];
+        }
         if ($inPlace!==null) { $request['inPlace']=$inPlace; }
         if ($inPlace===null && $request['testNode']==='alternate') {
             $last=self::testHistory($db,['floats'=>[$f]])[$fid][0]??$item;
@@ -205,14 +210,44 @@ trait FleetFloatVerification
 
     private function verificationView(): array
     {
-        $rows=$this->db->get('float-verification-queue')+self::verificationInbox($this->db);
+        $inbox=self::verificationInbox($this->db);
+        $rows=$this->db->get('float-verification-queue')+$inbox;
         foreach (self::activeVerifications($this->db) as $active) { $rows[$active['fid']]=$active; }
         foreach ($rows as &$row) {
+            $canCancel=($row['stage']??'queued')==='queued' && (!empty($row['manual']) || isset($inbox[$row['fid']]));
             $row=array_intersect_key($row,array_flip(['fid','ip','name','nodeName','originName','stage','next','error','networks','monitorNetworks','checks','inPlace']));
             $row['stage']??='queued';
+            $row['canCancel']=$canCancel;
         }
         unset($row);
         return $rows;
+    }
+
+    public function cancelPoolCheck(int $fid,string $ip): void
+    {
+        $db=$this->db;
+        $queue=$db->get('float-verification-queue');
+        $input=self::verificationInbox($db)[$fid]??[];
+        $request=$queue[$fid]??[];
+        ensureFleet(($input['ip']??null)===$ip || (!empty($request['manual']) && ($request['ip']??null)===$ip),
+            'این تست شروع شده یا دیگر در صف نیست.');
+        $db->db->beginTransaction();
+        try {
+            if (($input['ip']??null)===$ip) { $db->sql('DELETE FROM kv WHERE k=?',['float-verify-input:'.$fid]); }
+            if (!empty($request['manual']) && ($request['ip']??null)===$ip) {
+                unset($queue[$fid]);
+                $db->set('float-verification-queue',$queue);
+                $used=$db->get('used');
+                if (empty($request['keepReservation']) && empty($request['inPlace']) && ($used[$ip]??null)===self::VERIFY_RESERVATION) {
+                    unset($used[$ip]);
+                    $db->set('used',$used);
+                }
+            }
+            $db->db->commit();
+        } catch (Throwable $failure) {
+            $db->db->rollBack();
+            throw $failure;
+        }
     }
 
     private function releaseQuarantineAllowed(int $fid,string $ip): bool
@@ -226,24 +261,30 @@ trait FleetFloatVerification
     private function advanceVerification(int $now): void
     {
         $db=$this->db;
-        $this->drainVerificationInbox($now);
+        $keys=empty($this->api->base['backup_monitor_url'])?[self::VERIFY_KEYS[0]]:self::VERIFY_KEYS;
         $active=self::activeVerifications($db);
         foreach ($active as $key=>$run) {
             $this->verification=$key;
             try { $this->advanceItem($run,$now); }
             finally { $this->verification=null; }
         }
-        $keys=empty($this->api->base['backup_monitor_url'])?[self::VERIFY_KEYS[0]]:self::VERIFY_KEYS;
-        $available=array_values(array_diff($keys,array_keys(self::activeVerifications($db))))[0]??null;
-        if ($available===null) { return; }
+        $active=self::activeVerifications($db);
+        $available=array_values(array_diff($keys,array_keys($active)));
+        $inventory=null;
+        $this->drainVerificationInbox($now,count($keys)+1,$inventory);
+        if (!$available) { return; }
         $queue=$db->get('float-verification-queue');
+        $attempts=count($keys)+1;
         foreach ($queue as $fid=>$request) {
             if ($request['next']>$now) { continue; }
+            if (!$available || $attempts--<=0) { break; }
             try {
-                $r=$this->prepareVerification($request,$now);
+                $inventory??=$this->api->inventory();
+                $r=$this->prepareVerification($request,$now,$inventory,array_column(array_column($active,'identity'),0));
                 $db->db->beginTransaction();
                 try {
-                    $db->set($available,$r);
+                    $slot=$available[0];
+                    $db->set($slot,$r);
                     unset($queue[$fid]);
                     $db->set('float-verification-queue',$queue);
                     $db->db->commit();
@@ -251,20 +292,19 @@ trait FleetFloatVerification
                     $db->db->rollBack();
                     throw $failure;
                 }
-                return;
+                array_shift($available);
+                $active[$slot]=$r;
             } catch (Throwable $failure) {
                 $queue[$fid]['next']=$now+30;
                 $queue[$fid]['error']=FleetEngine::error($failure);
                 $db->set('float-verification-queue',$queue);
-                return;
             }
         }
     }
 
-    private function prepareVerification(array $request,int $now): array
+    private function prepareVerification(array $request,int $now,array $inv,array $occupied): array
     {
         $api=$this->api;
-        $inv=$api->inventory();
         $f=array_column($inv['floats'],null,'id')[$request['fid']]??[];
         $inPlace=$request['inPlace']??null;
         ensureFleet(($f['ip']??null)===$request['ip'] && ($f['name']??null)===$request['name'] && !$f['blocked']
@@ -274,7 +314,7 @@ trait FleetFloatVerification
         $raw=$api->hc('floating_ips/'.$request['fid'])['floating_ip']??[];
         $loc=$raw['home_location']['name']??'';
         ensureFleet($loc!=='' && ($raw['ip']??null)===$request['ip'],'لوکیشن شناور قابل تأیید نیست.');
-        $target=$this->selectTestTarget($request,$inv,$f['zone'],$now);
+        $target=$this->selectTestTarget($request,$inv,$f['zone'],$now,$occupied);
         return array_replace($request,$target,[
             'stage'=>$inPlace!==null?'attached-check':(isset($request['origin'])?'origin-release':'unassigned-new'),
             'verification'=>true,'originSid'=>$request['excludeSid']??null,'loc'=>$loc,
@@ -283,7 +323,7 @@ trait FleetFloatVerification
         ]);
     }
 
-    private function selectTestTarget(array $request,array $inv,string $zone,int $now): array
+    private function selectTestTarget(array $request,array $inv,string $zone,int $now,array $occupied=[]): array
     {
         $api=$this->api;
         $inPlace=$request['inPlace']??null;
@@ -291,7 +331,12 @@ trait FleetFloatVerification
         $catalog=(new FleetCatalog($this->db))->view()['entries'];
         $links=FleetCatalog::reviewLinks($this->db);
         $servers=array_column($inv['servers'],null,'id');
-        foreach ($api->cfg['nodes'] as $id=>$node) {
+        $nodes=$api->cfg['nodes'];
+        if ($inPlace===null && $explicit==='' && $occupied) {
+            $load=array_count_values($occupied);
+            uasort($nodes,static fn($a,$b)=>($load[$a['serverId']]??0)<=>($load[$b['serverId']]??0));
+        }
+        foreach ($nodes as $id=>$node) {
             if (($inPlace===null && ($node['mode']!=='live' || $node['user']!=='root'))
                 || ($inPlace!==null && $node['serverId']!==$inPlace)
                 || ($explicit!=='' && $explicit!==$id) || $node['serverId']===($request['excludeSid']??null)
@@ -312,8 +357,9 @@ trait FleetFloatVerification
                 if (!self::source($this->db,$run,$now)) { continue; }
                 try {
                     if ($inPlace===null) {
-                        $this->approveProvisioning($run,$node,$now);
-                        $api->ssh($node,$api->server($node,$inv));
+                        $server=$api->server($node,$inv);
+                        $this->approveProvisioning($run,$node,$now,$server);
+                        $api->ssh($node,$server);
                     }
                 } catch (Throwable $failure) {
                     Diagnostics::write($this->db->base,'fleet.verification_target_wait',
@@ -405,12 +451,14 @@ trait FleetFloatVerification
         $this->transition($run,'unassigned-new',$now);
     }
 
-    private function finishVerification(array $run): void
+    private function finishVerification(array $run,bool $batchReview=false): void
     {
-        if ($run['answer']!=='green' && empty($run['deletedAt'])) { return; }
+        $released=$run['answer']==='green' || !empty($run['deletedAt']);
+        if (!$released && !$batchReview) { return; }
         $used=$this->db->get('used');
         if (($used[$run['ip']]??null)===self::VERIFY_RESERVATION) { unset($used[$run['ip']]); }
         $this->db->set('used',$used);
+        if (!$released) { return; }
         $this->db->set('retired:'.$run['ip'],[]);
         $this->db->event($run['nodeName'],'float-verified',$run['ip'].(!empty($run['deletedAt'])
             ?' • بعد از دو تست قرمز و تأیید سلامت مقصد، حذف در هتزنر تأیید شد.'
