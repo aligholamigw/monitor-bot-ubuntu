@@ -649,11 +649,13 @@ function stock(ownersOnly=false) {
     const pending=verification[ip.id];
     const ready=eligible.has(ip.id);
     const quarantined=verified?.verification && verified.answer!=='green';
-    const status=pending?tag('رزرو برای تست','warn'):ready?tag('آمادهٔ تعویض','good'):
+    const status=pending?tag('رزرو برای تست','warn'):ready?tag('آمادهٔ تحویل','good'):
       quarantined?tag('قرنطینهٔ تست','warn'):tag(ip.name.startsWith(cfg.prefix)?'خارج از گردش':'خارج از مخزن');
-    const controls=deleting.has(ip.id)?tag('در انتظار تأیید حذف','warn'):
-      ((!pending && (ready || quarantined)?btn('بررسی مجدد','float-test-options',ip.id,'recheck'):'')+
-      (deletable.has(ip.id)?btn('حذف IP','float-free-delete',ip.id,'danger'):''));
+    const recheck=pending||deleting.has(ip.id)?'<button type="button" class="recheck" disabled>بررسی مجدد</button>':
+      btn('بررسی مجدد','float-test-options',ip.id,'recheck');
+    const controls=recheck+(deleting.has(ip.id)?tag('در انتظار تأیید حذف','warn'):
+      deletable.has(ip.id)?btn('تأیید دستی','float-free-approve',ip.id,'recheck')+
+        btn('حذف IP','float-free-delete',ip.id,'danger'):'');
     const samples=Object.values(verified?.metrics||{}).map(item=>item.latency).filter(Number.isFinite);
     const latency=samples.length?Math.round(samples.reduce((sum,value)=>sum+value,0)/samples.length):null;
     const last=history[ip.id]?.[0]||verified;
@@ -668,7 +670,7 @@ function stock(ownersOnly=false) {
   }).join('');
   return card('شناورهای هتزنر',
     '<div class="float-overview"><button data-do="jump-free">آزاد ↙ <strong>'+num(free.length)+'</strong></button>'+
-    '<span>آمادهٔ تعویض <strong>'+num(eligible.size)+'</strong></span>'+
+    '<span>آمادهٔ تحویل <strong>'+num(eligible.size)+'</strong></span>'+
     '<button data-do="jump-assigned">متصل ↙ <strong>'+num(floats.length-free.length-restricted.length)+
     '</strong></button><span>آخرین دریافت <strong>'+date(data.inventory.at)+'</strong></span></div>',
     btn('بازخوانی هتزنر و DNS','inventory','','primary')+btn('اشتراک‌های گوداپنل','inventory-subs'))+
@@ -1281,6 +1283,13 @@ document.addEventListener('click', (e) => {
       case 'float-free-delete': {
         const item=data.inventory.floats.find(f=>String(f.id)===id);
         if (item && confirm('IP آزاد '+item.ip+' برای همیشه از هتزنر حذف شود؟')) {
+          await act(op,{fid:item.id,ip:item.ip,confirm:true});
+        }
+        break;
+      }
+      case 'float-free-approve': {
+        const item=data.inventory.floats.find(f=>String(f.id)===id);
+        if (item && confirm('IP آزاد '+item.ip+' با تأیید شما به فهرست آمادهٔ تحویل و تعویض خودکار اضافه شود؟ این تأیید، نتیجهٔ آخرین تست را تغییر نمی‌دهد.')) {
           await act(op,{fid:item.id,ip:item.ip,confirm:true});
         }
         break;

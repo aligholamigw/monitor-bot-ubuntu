@@ -31,21 +31,28 @@ trait FleetFloatVerification
     {
         $db=$this->db;
         $f=array_column($db->get('inventory')['floats']??[],null,'id')[$fid]??[];
-        $used=$db->get('used')[$ip]??null;
         ensureFleet(App::publicIPv4($ip) && ($f['ip']??null)===$ip && !$f['blocked'],'شناور تأیید نشد. فهرست هتزنر را بازخوانی کنید.');
         if ($inPlace) {
             ensureFleet($f['server']>0 && in_array($f['server'],array_column($this->api->cfg['nodes'],'serverId'),true),
                 'سرور فعلی شناور در پایش ثبت نشده است.');
         } else {
-            ensureFleet($f['server']===null && (($used===null && (bool)FleetEngine::pool(['floats'=>[$f]],$this->api->cfg['prefix'],[]))
-                || ($used===self::VERIFY_RESERVATION && $this->releaseQuarantineAllowed($fid,$ip))),
-                'شناور آزاد در مخزن یا قرنطینه تأیید نشد.');
+            $this->assertFreeTest($f,$db->get('float-scan'),$db->get('used'));
             ensureFleet($target==='' || $target==='alternate' || isset($this->api->cfg['nodes'][$target]),'سرور تست نامعتبر است.');
         }
         // Inbox writes are independent of the fleet lock. The worker rechecks live ownership before reservation.
         $item=['fid'=>$fid,'ip'=>$ip,'next'=>$now,'checks'=>self::checks($checks),'testNode'=>$target];
         if ($inPlace) { $item['inPlace']=$f['server']; }
         $db->sql('INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)',['float-verify-input:'.$fid,json_encode($item,JSON_THROW_ON_ERROR)]);
+    }
+
+    private function assertFreeTest(array $float,array $scan,array $used): void
+    {
+        $inventory=['floats'=>[$float]];
+        $fid=$float['id'];
+        ensureFleet($float['zone']!=='' && (FleetEngine::pool($inventory,$this->api->cfg['prefix'],$used)
+            || in_array($fid,$this->freeDeletable($inventory,$scan,
+                $this->db->get('float-scan-requests')+$this->db->get('float-free-deletes')),true)),
+            'شناور آزاد نیست، منطقهٔ آن مشخص نیست یا برای عملیات دیگری رزرو شده است.');
     }
 
     private function drainVerificationInbox(int $now): void
@@ -140,7 +147,6 @@ trait FleetFloatVerification
             && (($scan['stage']??'done')==='done' || empty($scan['batch']) || ($item['batch']??null)!==$scan['batch']),
             'ابتدا عملیات جاری این IP را تکمیل کنید.');
         $inv=$this->api->inventory();
-        $pool=array_column(FleetEngine::pool($inv,$this->api->cfg['prefix'],$used),null,'id');
         $f=array_column($inv['floats'],null,'id')[$fid]??[];
         $quarantined=($used[$ip]??null)===self::VERIFY_RESERVATION && !empty($item['verification'])
             && ($item['ip']??null)===$ip && empty($item['deletedAt']);
@@ -149,7 +155,7 @@ trait FleetFloatVerification
         if ($inPlace!==null) {
             ensureFleet($inPlace>0 && $f['server']===$inPlace,'تخصیص شناور از زمان درخواست تغییر کرده است.');
         } else {
-            ensureFleet($f['server']===null && (isset($pool[$fid]) || $quarantined),'IP باید آزاد و عضو مخزن یا قرنطینهٔ بازآزمایی باشد.');
+            $this->assertFreeTest($f,$scan,$used);
             $this->api->checkUnused($ip);
         }
         $request=['fid'=>$fid,'ip'=>$ip,'name'=>$f['name'],'zone'=>$f['zone'],'next'=>$now,

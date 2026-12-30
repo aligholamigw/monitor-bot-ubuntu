@@ -94,8 +94,8 @@ final class FloatScanProvider extends FleetApi
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','known-deleted','known-not-deleted',
     'mixed-approve','mixed-approve-idle','mixed-retest','partial-primary','foreign-result',
-    'stop-continue','manual-finish','manual-finish-active','free-delete',
-    'verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
+    'stop-continue','manual-finish','manual-finish-active','free-delete','free-approve',
+    'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable',
     'verify-pool-double','selectable-checks','assigned-readonly','alternate-checks','manual-selection',
     'automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct','new-scan-direct',
     'retired-edge-direct','retired-edge-audit','batch-retest-direct'] as $case) {
@@ -355,7 +355,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     'back-to-back pool requests were blocked or did not use independent routes');
                 return;
             }
-            if (in_array($case,['verify-ready','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable'],true)) {
+            if (in_array($case,['verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete','verify-retired-unstable'],true)) {
                 $retirement=in_array($case,['verify-retired-delete','verify-retired-unstable'],true);
                 $alternate=$case==='verify-previous' || $retirement;
                 $cross=$alternate || $case==='verify-no-alternate';
@@ -364,6 +364,11 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 }
                 foreach ($provider->floating as $fid=>&$f) { $f['name']='Monitor-'.$fid; }
                 unset($f);
+                if ($case==='verify-outside') {
+                    $provider->floating[55]['name']='Outside';
+                    $db->set('inventory',$provider->inventory());
+                    check(!FleetEngine::pool($db->get('inventory'),'Monitor-',[]),'fixture was already in the pool');
+                }
                 if ($cross) {
                     $provider->floating[55]['server']=7;
                     $provider->records['relay.example.org']=['id'=>'old','content'=>'1.1.1.2','ttl'=>60];
@@ -397,7 +402,12 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                         $db->set('float-verification-queue',$requests);
                     }
                 } else {
-                    $scanner->queuePoolCheck(55,'1.1.1.2',$now);
+                    if ($case==='verify-outside') {
+                        (new FleetPanel($db,$provider))->run('float-pool-test',['fid'=>55,'ip'=>'1.1.1.2','confirm'=>true]);
+                        check(isset(FleetFloatScan::verificationInbox($db)[55]),'outside IP was not queued from the panel');
+                    } else {
+                        $scanner->queuePoolCheck(55,'1.1.1.2',$now);
+                    }
                     check(FleetEngine::pool($provider->inventory(),'Monitor-',$db->get('used'))===[],
                         'queued verification IP was still eligible for rotation');
                     $next=$now;
@@ -490,6 +500,40 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     && $provider->floating[55]['server']===null && $db->get('float-scan')===$stopped
                     && $provider->assignments[array_key_last($provider->assignments)]===[55,$cross?8:7],
                     'verification did not return the same healthy IP or modified the stopped scan');
+                if ($case==='verify-outside') {
+                    check(str_starts_with($provider->floating[55]['name'],'Monitor-'),'healthy outside IP was not published');
+                }
+                return;
+            }
+            if ($case==='free-approve') {
+                for ($i=0;$i<4;$i++) {
+                    $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                }
+                $provider->floating[55]['name']='External';
+                $provider->floating[55]['protection']['delete']=true;
+                $provider->floating[56]['name']='Monitor-Quarantined';
+                $provider->floating[57]['server']=7;
+                $provider->records['still-in-use.example.org']=['content'=>'1.1.1.5'];
+                $db->set('used',['1.1.1.3'=>FleetFloatScan::VERIFY_RESERVATION]);
+                $db->set('retired:1.1.1.3',['fid'=>56]);
+                $proof=['fid'=>56,'ip'=>'1.1.1.3','name'=>'Monitor-Quarantined','answer'=>'red','verification'=>true];
+                $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[56,$now,json_encode($proof,JSON_THROW_ON_ERROR)]);
+                $panel=new FleetPanel($db,$provider);
+                foreach ([[55,'1.1.1.2',false],[55,'1.1.1.99',true],[57,'1.1.1.4',true],[58,'1.1.1.5',true]] as [$fid,$ip,$confirm]) {
+                    try { $panel->run('float-free-approve',compact('fid','ip','confirm')); }
+                    catch (FleetError) { continue; }
+                    throw new RuntimeException('unsafe manual approval allowed');
+                }
+                foreach ([55=>'1.1.1.2',56=>'1.1.1.3'] as $fid=>$ip) {
+                    $panel->run('float-free-approve',['fid'=>$fid,'ip'=>$ip,'confirm'=>true]);
+                }
+                $panel->run('float-free-approve',['fid'=>55,'ip'=>'1.1.1.2','confirm'=>true]);
+                $pool=FleetEngine::pool($db->get('inventory'),'Monitor-',$db->get('used'));
+                check(array_column($pool,'id')===[55,56] && !$db->get('retired:1.1.1.3')
+                    && !isset(FleetFloatScan::quality($db,$db->get('inventory'))[55])
+                    && FleetFloatScan::quality($db,$db->get('inventory'))[56]['answer']==='red'
+                    && count(array_keys($provider->steps,'rename',true))===1 && !$provider->assignments && !$provider->dnsChanges,
+                    'manual approval did not publish, preserve proof, or remain idempotent');
                 return;
             }
             if ($case==='free-delete') {

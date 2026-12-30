@@ -266,7 +266,7 @@ final class FleetPanel {
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
         if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
-            'float-scan-continue','float-scan-finalize','float-free-delete'],true)) {
+            'float-scan-continue','float-scan-finalize','float-free-delete','float-free-approve'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
@@ -288,12 +288,16 @@ final class FleetPanel {
                     $scan->finalize($d['batch'],time());
                     return ['message'=>'تکمیل دور ثبت شد. بعد از انتقال سالم‌ها، IPهای ردشده و تأییدنشدهٔ همین دور حذف می‌شوند.'];
                 }
-                if ($action==='float-free-delete') {
+                if ($action==='float-free-delete' || $action==='float-free-approve') {
                     $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
                     ensureFleet($fid!==false && $fid>0 && is_string($d['ip']??null),'شناسه یا آدرس IP نامعتبر است.');
                     $effective=FleetStore::applyCdn($db->base,$c);
-                    $deleteApi=$this->providedApi??new FleetApi($c,$effective);
-                    $deleted=(new FleetFloatScan($db,$deleteApi))->deleteFree($fid,$d['ip'],time());
+                    $scan=new FleetFloatScan($db,$this->providedApi??new FleetApi($c,$effective));
+                    if ($action==='float-free-approve') {
+                        $scan->approveFree($fid,$d['ip'],time());
+                        return ['message'=>'IP با تأیید شما به فهرست آمادهٔ تحویل اضافه شد.'];
+                    }
+                    $deleted=$scan->deleteFree($fid,$d['ip'],time());
                     return ['message'=>$deleted?'حذف IP آزاد در هتزنر تأیید شد.':'درخواست حذف ثبت شد. نتیجه از هتزنر بازخوانی می‌شود.'];
                 }
                 if ($action==='float-scan-retest' || $action==='float-scan-approve') {

@@ -441,6 +441,65 @@ final class FleetFloatScan
         return true;
     }
 
+    public function approveFree(int $fid,string $ip,int $now): void
+    {
+        $db=$this->db;
+        $inventory=$this->api->inventory();
+        $float=array_column($inventory['floats'],null,'id')[$fid]??[];
+        $prefix=$this->api->cfg['prefix'];
+        ensureFleet(App::publicIPv4($ip) && ($float['ip']??null)===$ip && $float['server']===null
+            && !$float['blocked'] && $float['zone']!=='' && $prefix!=='','شناور آزاد یا پیشوند مخزن تأیید نشد.');
+        $used=$db->get('used');
+        $ready=(bool)FleetEngine::pool(['floats'=>[$float]],$prefix,$used);
+        if (!$ready) {
+            $requests=$db->get('float-scan-requests')+$db->get('float-free-deletes')+self::verificationInbox($db);
+            ensureFleet(in_array($fid,$this->freeDeletable($inventory,$db->get('float-scan'),$requests),true),
+                'ابتدا عملیات جاری این IP را تکمیل کنید.');
+        }
+        $this->api->checkUnused($ip);
+        $remote=$this->api->hc('floating_ips/'.$fid)['floating_ip']??[];
+        $name=$float['name'];
+        $location=$remote['home_location']['name']??'';
+        ensureFleet(($remote['id']??null)===$fid && ($remote['ip']??null)===$ip && ($remote['name']??null)===$name
+            && array_key_exists('server',$remote) && $remote['server']===null && ($remote['blocked']??true)===false
+            && $location!=='','نام، هویت یا مالکیت شناور تغییر کرده است.');
+        if (!str_starts_with($name,$prefix) || self::isTemporary($name)) {
+            $name=$prefix.'manual-'.$fid.'-'.bin2hex(random_bytes(4));
+            ensureFleet(!in_array($name,array_column($inventory['floats'],'name'),true),'نام پیشنهادی مخزن آزاد نیست.');
+            try { $this->api->renameFloating($fid,$name); }
+            catch (Throwable $error) {
+                Diagnostics::write($db->base,'fleet.float_free_approve',Diagnostics::error($error)+['ip'=>$ip]);
+            }
+            $this->floating(['fid'=>$fid,'ip'=>$ip,'name'=>$name,'loc'=>$location],[],true);
+        }
+
+        $db->db->beginTransaction();
+        try {
+            $item=$this->result($fid);
+            if (($item['ip']??null)===$ip && empty($item['deletedAt'])) {
+                $item['name']=$name;
+                $item['manualApprovedAt']??=$now;
+                unset($item['pendingPublish']);
+                $db->sql('UPDATE float_scan_results SET payload=? WHERE fid=?',[json_encode($item,JSON_THROW_ON_ERROR),$fid]);
+            }
+            if (($used[$ip]??null)===self::VERIFY_RESERVATION) {
+                unset($used[$ip]);
+                $db->set('used',$used);
+                $db->set('retired:'.$ip,[]);
+            }
+            foreach ($inventory['floats'] as &$row) {
+                if ($row['id']===$fid) { $row['name']=$name; break; }
+            }
+            unset($row);
+            $db->set('inventory',$inventory);
+            if (!$ready) { $db->event('Hetzner','float-free-approved',$ip.' • با تأیید دستی به مخزن اضافه شد.',false); }
+            $db->db->commit();
+        } catch (Throwable $error) {
+            $db->db->rollBack();
+            throw $error;
+        }
+    }
+
     private function confirmFreeDeletion(int $fid,string $ip,array $inventory,int $now): void
     {
         $db=$this->db;
