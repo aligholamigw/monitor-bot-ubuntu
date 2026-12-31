@@ -42,6 +42,47 @@ trait CdnEmergency
             && $record['id']===$journal['record_id'] && self::dnsHost($record['content']??'')===$journal['host'];
     }
 
+    public function setCdnEmergencyIp(string $domain,string $host,string $ip): string
+    {
+        ensureFleet(in_array($domain,$this->config['domains'],true) && self::publicIPv4($ip),
+            'دامنهٔ CDN و IPv4 عمومی معتبر وارد کنید.');
+        ensureFleet(!$this->state['dry_run'] && $this->api instanceof CdnDnsGateway,
+            'برای تغییر رکورد DNS حالت واقعی لازم است.');
+        $target=&$this->state['targets'][$domain];
+        $active=$target['emergency_active']??[];
+        ensureFleet(!empty($active['host']) && $active['host']===$host,'وضعیت اضطراری تغییر کرده است. صفحه را تازه کنید.');
+        $record=$this->dns($domain);
+        ensureFleet(self::matchesEmergencyRecord($record,$active),'رکورد CNAME اضطراری در Cloudflare تأیید نشد.');
+        $pending=$target['pending']??[];
+        ensureFleet(empty($pending['attempts']) || (!empty($pending['manual_override']) && $ip===$pending['new']),
+            'ابتدا وضعیت درخواست DNS قبلی را با «تلاش دوبارهٔ DNS» مشخص کنید.');
+        foreach ($this->config['domains'] as $other) {
+            if ($other===$domain) { continue; }
+            $otherRecord=$this->dns($other);
+            $otherState=$this->state['targets'][$other]??[];
+            ensureFleet($otherRecord['content']!==$ip && ($otherState['pending']['new']??null)!==$ip
+                && !in_array($ip,$otherState['emergency_active']['ips']??$otherState['emergency_change']['ips']??[],true),
+                'این IP روی دامنهٔ دیگر CDN استفاده یا رزرو شده است.');
+        }
+        $samePending=($pending['new']??null)===$ip;
+        ensureFleet(($samePending || !$this->poolIPProtected($ip)) && !in_array($ip,$active['ips']??[],true),
+            'این IP در حال استفاده، رزرو یا تست است. یک IP آزاد انتخاب کنید.');
+        $record=$this->dns($domain);
+        ensureFleet(self::matchesEmergencyRecord($record,$active),'رکورد DNS در حین بررسی تغییر کرد. صفحه را تازه کنید.');
+        $now=time();
+        if (!$samePending && $pending) { $this->cancelUnsent($domain); }
+        $this->state['pool'][$ip]['status']='reserved';
+        $target['pending']=[
+            'old'=>$active['host'],'new'=>$ip,'record_id'=>$record['id'],'from_emergency'=>true,'manual_override'=>true,
+            'created_at'=>$now,'attempts'=>0,'reason'=>'بازگشت دستی از CNAME اضطراری',
+        ];
+        $this->save();
+        $this->reconcile($domain,$record,$now,true,true);
+        return empty($target['pending'])
+            ? 'رکورد A در Cloudflare تأیید شد و حالت اضطراری پایان یافت.'
+            : 'درخواست ثبت شد. تا تأیید Cloudflare، وضعیت DNS در حال تطبیق می‌ماند.';
+    }
+
     private function observeCdnEmergency(string $domain,array $record,int $now): void
     {
         $target=&$this->state['targets'][$domain];

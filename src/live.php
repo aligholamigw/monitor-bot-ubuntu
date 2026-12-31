@@ -471,7 +471,7 @@ trait LiveOperations
         $group = $verdict === LiveVerdict::GreenWithDownloadError ? 'fallback' : 'complete';
         $downloadLabel = $group === 'fallback' ? 'گروه ذخیره · خطای تست دانلود' : 'دانلود تأییدشده';
         $pending = $domain ? ($this->state['targets'][$domain]['pending'] ?? null) : null;
-        if ($purpose === 'preflight' && $pending && $pending['new'] === $ip) {
+        if ($purpose === 'preflight' && $pending && empty($pending['manual_override']) && $pending['new'] === $ip) {
             if ($passed) {
                 $this->state['pool'][$ip]['download_group'] = $group;
                 $this->state['pool'][$ip]['verified_at'] = $now;
@@ -507,6 +507,9 @@ trait LiveOperations
                     $this->state['pool'][$ip] = ['status' => 'available', 'added_at' => $now, 'verified_at' => $now,
                         'via' => 'live-network-policy', 'download_group' => $group];
                     if ($networks) { $this->state['pool'][$ip]['monitorNetworks']=$networks; }
+                    if (array_filter(array_column($this->state['targets'],'emergency_active'))) {
+                        $this->state['live']['needs_monitor']=true;
+                    }
                     $this->queue("💎 IP به مخزن اضافه شد: {$ip}\nتأیید شبکه‌ها · {$downloadLabel}\nموجودی آمادهٔ مخزن: " . $this->readyCount());
                 } elseif ($status === 'testing' && in_array($ip, array_column($this->state['targets'], 'current_ip'), true)) {
                     $this->state['pool'][$ip]['status'] = 'used';
@@ -691,6 +694,12 @@ trait LiveOperations
             if (!empty($this->state['live']['active']) || !$this->state['scan']['paused'] || !$this->state['manual']['paused']) { $this->alert('live-template', '⛔ قالب خصوصی VLESS تنظیم نشده؛ اسکن و تست نهایی متوقف است.'); }
             $this->save(); return;
         }
+        // Existing panel additions were implicitly paused. Recover that queue during an active fallback.
+        if ($this->state['manual']['paused'] && !isset($this->state['manual']['pause_reason']) && $this->manualIPs()
+            && array_filter(array_column($this->state['targets'],'emergency_active'))) {
+            $this->setManualQueueRunning(true);
+            $this->save();
+        }
         $regularBusy=!empty($this->state['live']['active']);
         if ($regularBusy) { $this->pollLive($now,'active'); }
         if (isset($this->config['fleet_key'])) {
@@ -775,14 +784,12 @@ trait LiveOperations
         if (!$this->state['paused'] && !$this->state['dry_run']) {
             foreach ($this->config['domains'] as $domain) {
                 $p = $this->state['targets'][$domain]['pending'] ?? null;
-                if ($p && $p['attempts'] < 3 && ($p['eligible_until'] ?? 0) >= $now && ($p['live_retry_after'] ?? 0) <= $now
+                if ($p && empty($p['manual_override']) && $p['attempts'] < 3 && ($p['eligible_until'] ?? 0) >= $now && ($p['live_retry_after'] ?? 0) <= $now
                     && !$this->proofFresh($domain, $now)) {
                     $intent = ['purpose' => 'preflight', 'domain' => $domain, 'ip' => $p['new']]; break;
                 }
             }
         }
-        if (!$intent && empty($this->config['backup_monitor_url']) && isset($this->config['fleet_key'])
-            && FleetFloatScan::intent(new FleetStore($this->config),$now)) { return; }
         if (!$intent && !$this->state['manual']['paused']) {
             foreach ($this->manualIPs() as $ip) {
                 if ($this->poolIPProtected($ip)) {
@@ -797,6 +804,8 @@ trait LiveOperations
             }
             if (!$intent) { $this->state['manual']['paused'] = true; $this->save(); }
         }
+        if (!$intent && empty($this->config['backup_monitor_url']) && isset($this->config['fleet_key'])
+            && FleetFloatScan::intent(new FleetStore($this->config),$now)) { return; }
         if (!$intent && isset($this->config['fleet_key']) && ($this->state['live']['review_after']??0)<=$now) {
             $fleetStore=new FleetStore($this->config);
             $review=FleetReview::intent($fleetStore,$now);
@@ -929,7 +938,10 @@ trait LiveOperations
                 if ($intent['purpose'] === 'scan') { unset($this->state['pool'][$intent['ip']]); }
                 if ($intent['purpose'] === 'manual') {
                     $this->state['pool'][$intent['ip']]['status'] = 'queued';
-                    if ($e->status !== 429) { $this->state['manual']['paused'] = true; }
+                    if ($e->status !== 429) {
+                        $this->state['manual']['paused'] = true;
+                        $this->state['manual']['pause_reason']='submission_error';
+                    }
                 }
                 $this->state['live'][$slot] = null;
                 $delay = max(60, $e->retryAfter);

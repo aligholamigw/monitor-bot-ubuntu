@@ -426,7 +426,7 @@ final class App
         }
         $this->alert('external-' . $domain, "ℹ️ تغییر دستی DNS برای {$domain} ثبت شد. نمونه‌های قبلی پاک شدند و تعویض پس از مهلت DNS قابل انجام است.");
     }
-    private function reconcile(string $domain, array $record, int $now, bool $allowMutation = true): void
+    private function reconcile(string $domain, array $record, int $now, bool $allowMutation = true,bool $operatorRequest=false): void
     {
         $t =& $this->state['targets'][$domain]; $p = $t['pending'];
         if ($record['id'] === $p['record_id'] && $record['type']==='A' && $record['content'] === $p['new']) {
@@ -438,10 +438,11 @@ final class App
             $this->alert('conflict-' . $domain, "⛔ DNS دامنه {$domain} خارج از ربات تغییر کرده؛ IP رزروشده نگه داشته شد. بررسی دستی لازم است."); return;
         }
         if (!$allowMutation) { return; }
-        if ($p['attempts'] >= 3 || $this->state['paused'] || $this->state['dry_run']) {
+        $override=$fromEmergency && !empty($p['manual_override']);
+        if ($p['attempts'] >= 3 || ($this->state['paused'] && !($operatorRequest && $override)) || $this->state['dry_run']) {
             $this->alert('pending-' . $domain, "⚠️ تأیید تغییر DNS برای {$domain} معلق است. IP رزرو باقی مانده و گزینهٔ تلاش دوباره در «تعویض DNS» در دسترس است."); return;
         }
-        if (($fromEmergency || ($this->config['require_live_preflight'] ?? true)) && !$this->proofFresh($domain, $now)) { return; }
+        if (!$override && ($fromEmergency || ($this->config['require_live_preflight'] ?? true)) && !$this->proofFresh($domain, $now)) { return; }
         if ($p['attempts'] === 0 && ($p['proof']['download_group'] ?? '') === 'fallback'
             && $this->poolCandidate(completeOnly: true) !== null) {
             $this->state['pool'][$p['new']]['status'] = 'available';

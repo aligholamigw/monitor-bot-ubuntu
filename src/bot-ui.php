@@ -157,7 +157,7 @@ trait BotUi
             return;
         }
         if (in_array($action, ['manual-start', 'manual-pause'], true)) {
-            $this->state['manual']['paused'] = $action === 'manual-pause' || !$this->manualIPs();
+            $this->setManualQueueRunning($action==='manual-start');
             $this->showMenu('manual', $message);
             return;
         }

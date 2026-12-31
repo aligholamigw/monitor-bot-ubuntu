@@ -56,6 +56,10 @@ final class PanelMcpData
             $deleting[]=self::only($row,['ip','next','deadline'])+['fid'=>$id];
         }
         $cdn=self::only($state,['threshold','dry_run','paused','last_run']);
+        $counts=array_count_values(array_column($state['pool'],'status'));
+        $cdn['manual_queue']=['queued'=>$counts['queued']??0,'ready'=>$counts['available']??0,
+            'paused'=>(bool)($state['manual']['paused']??true),'last_worker_at'=>$state['live']['last_step']??null,
+            'active'=>($state['live']['active']['purpose']??null)==='manual'?$state['live']['active']['ip']:null];
         $cdn['targets']=[];
         foreach ($base['domains'] as $domain) {
             $target=$state['targets'][$domain]??[];

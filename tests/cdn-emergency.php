@@ -106,6 +106,61 @@ $tests['CDN refuses direct backup loops and conflicting aliases']=function(): vo
     check(!$api->cdnTypeChanges,'an untracked alias must not be overwritten');
 };
 
+$tests['web CDN additions start Live and an explicit operator pause survives additions']=function(): void {
+    [$app,$api]=context(['live_template'=>'vless://test@cdn.example.org:2053?type=ws']);
+    $app->panelCommand('add','45.67.215.19');
+    $now=time()+10;
+    $api->liveNow=$now;
+    $app->liveStep($now);
+    check(($app->state['live']['active']['ip']??null)==='45.67.215.19','the queued IP needs no separate Start click');
+    $app->panelCommand('manual','stop');
+    $app->panelCommand('add','45.67.215.20');
+    $app->liveStep($now+12);
+    $app->liveStep($now+30);
+    check(count($api->liveRequests)===1 && $app->state['pool']['45.67.215.20']['status']==='queued',
+        'an explicit stop must be respected when adding more addresses');
+};
+
+$tests['CDN emergency recovers an implicitly stopped queue already on disk']=function(): void {
+    [$app,$api,$config]=context(['live_template'=>'vless://test@cdn.example.org:2053?type=ws']);
+    $app->state['targets'][$config['domains'][0]]['emergency_active']=['host'=>'backup.example.org'];
+    $app->state['pool']['45.67.215.19']=['status'=>'queued'];
+    $api->liveNow=time();
+    $app->liveStep();
+    check(($app->state['live']['active']['purpose']??null)==='manual' && count($api->liveRequests)===1,
+        'legacy queued addresses should resume during emergency when there is no known operator pause');
+};
+
+$tests['operator can return to an explicit untested A record and ambiguous replies reconcile safely']=function(): void {
+    [$app,$api,$config]=context(['failure_threshold'=>1,'require_live_preflight'=>true,
+        'live_template'=>'vless://test@cdn.example.org:2053?type=ws']);
+    [$domain,$other]=$config['domains'];
+    $app->state['pool']=[];
+    $app->configureCdnEmergency($domain,'backup.example.org');
+    $now=time()+30;
+    cdnRound($api,$config,$now,array_fill_keys(LiveResult::PRIMARY,'down'));
+    $app->tick($now);
+    check($api->dns[$domain][0]['type']==='CNAME','fixture must activate a managed CNAME');
+    foreach ([['different.example.org','45.67.215.19'],['backup.example.org','1.1.1.1']] as [$host,$ip]) {
+        try {
+            $app->setCdnEmergencyIp($domain,$host,$ip);
+            throw new RuntimeException('invalid manual restore was accepted');
+        } catch (FleetError) {}
+    }
+    check(count($api->cdnTypeChanges)===1,'stale values and an IP on the other domain do not write DNS');
+    $app->state['paused']=true;
+    $app->state['pool']['45.67.215.19']=['status'=>'queued'];
+    $api->patchMode='lost-response';
+    $app->setCdnEmergencyIp($domain,'backup.example.org','45.67.215.19');
+    check(($app->state['targets'][$domain]['pending']['manual_override']??false) && !$api->liveRequests,
+        'manual confirmation should reserve the specified IP without waiting for Live');
+    $app->tick($now+10);
+    check(count($api->cdnTypeChanges)===2 && $api->dns[$domain][0]['content']==='45.67.215.19'
+        && $api->dns[$other][0]['content']==='1.1.1.1' && $app->state['pool']['45.67.215.19']['status']==='used'
+        && empty($app->state['targets'][$domain]['emergency_active']) && $app->state['paused'],
+        'readback must finish a lost response without repeating the write or resuming auto rotation');
+};
+
 $tests['Live display colors come from the monitor summary, independently of pool policy']=function(): void {
     $now=time();
     $workers=LiveResult::FLOAT_NETWORKS;

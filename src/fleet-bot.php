@@ -37,7 +37,8 @@ trait FleetBot {
         }
         if ($cmd==='check' && in_array($value,$this->config['domains'],true)) { return $this->requestCheck($value); }
         if ($cmd==='manual') {
-            $this->state['manual']['paused']=$value!=='start'||!$this->manualIPs();
+            ensureFleet(in_array($value,['start','stop'],true),'فرمان صف تست معتبر نیست.');
+            $this->setManualQueueRunning($value==='start');
             return $this->state['manual']['paused']?'صف متوقف یا خالی است.':'آزمایش فهرست شروع شد.';
         }
         if ($cmd==='manual-retest') {
@@ -46,7 +47,7 @@ trait FleetBot {
                 'این IP در حال حاضر برای بازآزمایی آزاد نیست.');
             $this->queueManualIP($value);
             $this->state['pool'][$value]['previous']=$previous;
-            $this->state['manual']['paused']=false;
+            $this->setManualQueueRunning(true);
             return 'بازآزمایی IP در صف ثبت شد.';
         }
         if ($cmd==='add') {
@@ -57,7 +58,11 @@ trait FleetBot {
                 if (isset($this->state['pool'][$ip]) || $this->poolIPProtected($ip)) { continue; }
                 $this->queueManualIP($ip); $added++;
             }
-            return $added.' نشانی تازه وارد صف شد. برای بررسی، شروع تست را بزنید.';
+            if ($this->manualIPs() && ($this->state['manual']['pause_reason']??null)!=='operator') {
+                $this->setManualQueueRunning(true);
+                return $added.' نشانی تازه وارد صف شد. کارگر Live صف را بررسی می‌کند.';
+            }
+            return $added.' نشانی تازه وارد صف شد.'.($this->manualIPs()?' صف دستی متوقف است.':'');
         }
         throw new FleetError('فرمان معتبر نیست.');
     }

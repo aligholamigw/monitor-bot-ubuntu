@@ -299,9 +299,6 @@ final class FleetPanel {
         $cdn['manualActive']=($state['live']['active']['purpose']??null)==='manual'?$cdn['active']:null;
         $cdn['manualPhase']=$cdn['manualActive']?($state['live']['active']['phase']??'running'):null;
         $cdn['manualWait']=!empty($cdn['manual']['paused'])?'':($state['live']['waiting']??'');
-        if (!$cdn['manualQueue'] && !$cdn['manualActive']) {
-            unset($cdn['manual']['results'],$cdn['manual']['proofs']);
-        }
         $cdn['quota']=$state['live']['observed_used']??0;
         return $cdn;
     }
@@ -313,6 +310,10 @@ final class FleetPanel {
             if (($d['cmd']??'')==='emergency') {
                 ensureFleet(is_string($d['domain']??null) && is_string($d['value']??null),'مقدار دامنه معتبر نیست.');
                 $msg=$app->configureCdnEmergency($d['domain'],$d['value']);
+            } elseif (($d['cmd']??'')==='emergency-restore') {
+                ensureFleet(($d['confirm']??false)===true && is_string($d['domain']??null)
+                    && is_string($d['host']??null) && is_string($d['value']??null),'تأیید و مقصد تغییر DNS لازم است.');
+                $msg=$app->setCdnEmergencyIp($d['domain'],$d['host'],trim($d['value']));
             } else {
                 $msg=$app->panelCommand($d['cmd']??'',trim($d['value']??''));
             }

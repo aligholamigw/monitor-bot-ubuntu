@@ -225,9 +225,15 @@ trait Dashboard
             unset($this->state['manual']['results']);
             unset($this->state['manual']['proofs']);
         }
-        $this->state['manual']['paused'] = true;
         unset($this->state['manual']['results'][$ip]);
         $this->state['pool'][$ip] = ['status' => 'queued', 'added_at' => time()];
+    }
+
+    private function setManualQueueRunning(bool $running): void
+    {
+        $this->state['manual']['paused']=!$running || !$this->manualIPs();
+        if ($running) { unset($this->state['manual']['pause_reason'],$this->state['live']['waiting']); }
+        else { $this->state['manual']['pause_reason']='operator'; }
     }
 
     private function manualPanel(array &$rows): string

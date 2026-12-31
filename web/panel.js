@@ -817,11 +817,11 @@ let manualPage=0;
 function manualQueueCard(c) {
   const queue=c.manualQueue||[];
   const active=c.manualActive;
-  if (!queue.length && !active) {
+  const finished=Object.entries(c.manual?.results||{}).reverse();
+  if (!queue.length && !active && !finished.length) {
     return '<section class="panel manual-queue" id="manual-queue-card"><div class="bar"><h2>صف تست IPهای افزوده‌شده</h2>'+
       btn('افزودن فهرست','manual','', 'primary')+'</div><p>آمادهٔ دریافت فهرست جدید</p></section>';
   }
-  const finished=Object.entries(c.manual?.results||{}).reverse();
   const done=Object.values(c.manual?.stats||{}).reduce((sum,count)=>sum+count,0);
   const live=active?[ [active,'testing'] ]:[];
   const waiting=queue.map(ip=>[ip,'queued']);
@@ -864,7 +864,7 @@ function domainCard([domain,target]) {
     (emergency.active?tag('CNAME اضطراری فعال','warn'):tag(num(up)+' از ۵ وصل',up===5?'good':'warn'))+'</div>'+
     (emergency.active?'':'<ul>'+samples.map(row).join('')+'</ul>')+
     '<div class="ip-row"><small>'+esc(target.rotation_note||'')+'</small></div><div class="row">'+
-    (emergency.active?'':btn('بررسی و تعویض','check',domain))+
+    (emergency.active?btn('خروج اضطراری و ثبت IP','cdn-emergency-restore',domain,'primary'):btn('بررسی و تعویض','check',domain))+
     btn(emergency.host?'پشتیبان اضطراری':'تنظیم حالت اضطراری','cdn-emergency',domain)+
     (emergency.pending||emergency.restoring?btn('تلاش دوبارهٔ DNS','cdn-retry',domain):'')+'</div></section>';
 }
@@ -1534,6 +1534,19 @@ document.addEventListener('click', (e) => {
         dialog('حالت اضطراری '+ltr(id),form);
         break;
       }
+      case 'cdn-emergency-restore': {
+        const {host}=data.cdn.targets[id].emergency;
+        const ips=Array.from(new Set([...data.cdn.ready,...data.cdn.manualQueue]));
+        const options=ips.map(ip=>'<option value="'+esc(ip)+'"></option>').join('');
+        dialog('بازگشت به رکورد A برای '+ltr(id),
+          '<p>CNAME فعلی به '+ltr(host)+' اشاره می‌کند. IP جایگزین را از مخزن انتخاب یا وارد کن.</p>'+
+          '<form id="cdn-emergency-restore-form" data-domain="'+esc(id)+'" data-host="'+esc(host)+'">'+
+          '<label>IPv4 جایگزین<input name="ip" dir="ltr" inputmode="decimal" list="cdn-emergency-ips" maxlength="15" required></label>'+
+          '<datalist id="cdn-emergency-ips">'+options+'</datalist>'+
+          '<p class="tip">ثبت دستی با تأیید شما بلافاصله به Cloudflare ارسال می‌شود. برای IP در صف، تست Live شرط این تغییر نیست.</p>'+
+          '<div class="actions"><button class="primary">بازبینی و ثبت رکورد A</button>'+btn('انصراف','close')+'</div></form>');
+        break;
+      }
       case 'cdn-retry':
         await act('cdn',{cmd:'retry',value:id});
         break;
@@ -1632,6 +1645,14 @@ document.addEventListener('submit', (e) => {
     }
     if (formName==='cdn-emergency-form') {
       await act('cdn',{cmd:'emergency',domain:form.dataset.domain,value:d.host});
+      return;
+    }
+    if (formName==='cdn-emergency-restore-form') {
+      const {domain,host}=form.dataset;
+      const ip=d.ip.trim();
+      if (confirm('رکورد '+domain+' به A با IP '+ip+' تغییر کند؟')) {
+        await act('cdn',{cmd:'emergency-restore',domain,host,value:ip,confirm:true});
+      }
       return;
     }
     if (formName==='float-scan-form') {
