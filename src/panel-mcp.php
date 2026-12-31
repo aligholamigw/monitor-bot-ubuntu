@@ -14,28 +14,35 @@ final class PanelMcp
 
     public function __construct(private FleetStore $db) {}
 
-    public function issue(int $now): array
+    public function issue(int $now,bool $permanent=false): array
     {
         $token=bin2hex(random_bytes(32));
-        $expires=$now+86400;
-        $this->db->set(self::GRANT,['hash'=>hash('sha256',$token),'expires'=>$expires]);
-        return compact('token','expires');
+        $expires=$permanent?null:$now+86400;
+        $this->db->set(self::GRANT,['hash'=>hash('sha256',$token),'expires'=>$expires,'permanent'=>$permanent]);
+        return compact('token','expires','permanent')+['active'=>true];
     }
 
     public function revoke(): void { $this->db->set(self::GRANT,[]); }
 
     public function status(int $now): array
     {
-        $expires=$this->db->get(self::GRANT)['expires']??0;
-        return ['expires'=>$expires>$now?$expires:0];
+        return self::grantStatus($this->db->get(self::GRANT),$now);
     }
 
     public function allows(string $header,int $now): bool
     {
         if (!preg_match('/^(?i:Bearer) ([0-9a-f]{64})$/D',$header,$match)) { return false; }
         $grant=$this->db->get(self::GRANT);
-        return ($grant['expires']??0)>$now && is_string($grant['hash']??null)
+        return self::grantStatus($grant,$now)['active']
             && hash_equals($grant['hash'],hash('sha256',$match[1]));
+    }
+
+    private static function grantStatus(array $grant,int $now): array
+    {
+        $expires=$grant['expires']??null;
+        $permanent=($grant['permanent']??false)===true && array_key_exists('expires',$grant) && $expires===null;
+        $active=is_string($grant['hash']??null) && ($permanent || (is_int($expires) && $expires>$now));
+        return ['active'=>$active,'expires'=>$active?$expires:0,'permanent'=>$active && $permanent];
     }
 
     public function request(string $body,string $version,?string $methodHeader,?string $nameHeader,int $now): array

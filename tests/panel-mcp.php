@@ -20,17 +20,28 @@ try {
     $mcp=new PanelMcp($db);
     $secret='mcp-test-private-fixture';
     $now=time();
-    checkMcp($mcp->status($now)===['expires'=>0],'MCP starts enabled');
+    checkMcp($mcp->status($now)===['active'=>false,'expires'=>0,'permanent'=>false],'MCP starts enabled');
+    $legacy=str_repeat('a',64);
+    $db->set('panel-mcp-access',['hash'=>hash('sha256',$legacy),'expires'=>$now+30]);
+    checkMcp($mcp->allows('Bearer '.$legacy,$now+29) && !$mcp->allows('Bearer '.$legacy,$now+30)
+        && !$mcp->status($now)['permanent'],'an existing finite grant changed lifetime');
+    $db->set('panel-mcp-access',['hash'=>hash('sha256',$legacy),'expires'=>null]);
+    checkMcp(!$mcp->allows('Bearer '.$legacy,$now),'a missing expiry became permanent without explicit selection');
     $token=$mcp->issue($now)['token'];
     $review=(new FleetReviewAccess($db))->issue($now,true)['token'];
     checkMcp($mcp->allows('Bearer '.$token,$now+86399) && !$mcp->allows('Bearer '.$token,$now+86400),
         'Bearer expiry was not enforced');
     checkMcp(!str_contains(json_encode($db->get('panel-mcp-access')),$token) && !$mcp->allows('Bearer '.$review,$now)
         && !(new FleetReviewAccess($db))->allows('Bearer '.$token,$now),'Bearer leaked or crossed into a different scope');
-    $new=$mcp->issue($now)['token'];
-    checkMcp(!$mcp->allows('Bearer '.$token,$now) && $mcp->allows('Bearer '.$new,$now),'reissue left an older bearer active');
+    $permanent=$mcp->issue($now,true);
+    $new=$permanent['token'];
+    $later=$now+10*365*86400;
+    checkMcp(!$mcp->allows('Bearer '.$token,$now) && $mcp->allows('Bearer '.$new,$later)
+        && $permanent['expires']===null && $mcp->status($later)===['active'=>true,'expires'=>null,'permanent'=>true]
+        && !str_contains(json_encode($db->get('panel-mcp-access')),$new),'permanent key expired, leaked, or left an older key active');
     $mcp->revoke();
-    checkMcp(!$mcp->allows('Bearer '.$new,$now) && (new FleetReviewAccess($db))->allows('Bearer '.$review,$now),
+    checkMcp(!$mcp->allows('Bearer '.$new,$later) && !$mcp->status($now)['active']
+        && (new FleetReviewAccess($db))->allows('Bearer '.$review,$now),
         'revocation did not remain scoped to MCP');
 
     $settings=$db->settings();

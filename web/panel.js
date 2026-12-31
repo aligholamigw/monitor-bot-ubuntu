@@ -1019,16 +1019,18 @@ function reviewAccessDialog(grant) {
     (grant.expires?btn('لغو دسترسی','review-access-revoke','','danger'):'')+'</div>');
 }
 function mcpAccessDialog(grant) {
-  const active=Boolean(grant.expires);
+  const status=grant.active?(grant.permanent?'فعال · بدون انقضا':'فعال تا '+date(grant.expires)):
+    'دسترسی فعالی وجود ندارد.';
   dialog('دسترسی MCP',
-    '<p>'+(active?'فعال تا '+date(grant.expires):'دسترسی فعالی وجود ندارد.')+'</p>'+
+    '<p>'+status+'</p>'+
     '<label>نشانی MCP<input type="text" dir="ltr" value="'+esc(grant.url)+'" readonly></label>'+
-    (grant.token?'<label>کلید موقت<input type="password" dir="ltr" value="'+esc(grant.token)+'" readonly></label>':
-      '<p>کلید ۲۴ ساعت اعتبار دارد و هنگام ساخت نمایش داده می‌شود.</p>')+
+    (grant.token?'<label>کلید MCP<input type="password" dir="ltr" value="'+esc(grant.token)+'" readonly></label>':
+      '<p>'+(grant.active?'ساخت کلید تازه، کلید فعلی را جایگزین می‌کند.':'مدت اعتبار کلید را انتخاب کنید.')+'</p>')+
     '<div class="actions">'+btn('کپی نشانی','copy',grant.url)+
-    (grant.token?btn('کپی کلید موقت','copy',grant.token,'primary'):
-      btn(active?'ساخت کلید جایگزین':'ساخت کلید ۲۴ ساعته','mcp-access-issue','','primary'))+
-    (active?btn('لغو دسترسی','mcp-access-revoke','','danger'):'')+'</div>');
+    (grant.token?btn('کپی کلید MCP','copy',grant.token,'primary'):
+      btn('ساخت کلید ۲۴ ساعته','mcp-access-issue','24h','primary')+
+      btn('ساخت کلید بدون انقضا','mcp-access-issue','permanent'))+
+    (grant.active?btn('لغو دسترسی','mcp-access-revoke','','danger'):'')+'</div>');
 }
 async function saveNode(id,node,confirmation=null) {
   const payload={id,node,revision:editRevision};
@@ -1257,6 +1259,8 @@ document.addEventListener('click', (e) => {
         mcpAccessDialog(await api('mcp-access-status'));
         break;
       case 'mcp-access-issue':
+        mcpAccessDialog(await api(op,{duration:id}));
+        break;
       case 'mcp-access-revoke':
         mcpAccessDialog(await api(op));
         break;

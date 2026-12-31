@@ -125,9 +125,13 @@ try {
     if (in_array($action,['mcp-access-status','mcp-access-issue','mcp-access-revoke'],true)) {
         $access=new PanelMcp($db);
         $url=($publicOrigin?:$expectedOrigin).'/mcp';
+        if ($action==='mcp-access-issue') {
+            $duration=$d['duration']??'24h';
+            ensureFleet(in_array($duration,['24h','permanent'],true),'مدت اعتبار کلید MCP نامعتبر است.');
+            respond($access->issue(time(),$duration==='permanent')+['url'=>$url]);
+        }
         if ($action==='mcp-access-revoke') { $access->revoke(); }
-        $grant=$action==='mcp-access-issue'?$access->issue(time()):$access->status(time());
-        respond($grant+['url'=>$url]);
+        respond($access->status(time())+['url'=>$url]);
     }
     if (in_array($action,['review-access-status','review-access-issue','review-access-revoke'],true)) {
         $access=new FleetReviewAccess($db);
