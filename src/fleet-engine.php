@@ -237,7 +237,7 @@ final class FleetEngine {
         unset($st['incident'],$st['error']);
         $edgeWatch=!empty($n['edge']) && !empty($job['previousFid']) && isset($job['oldName']);
         if ($edgeWatch) {
-            $st['rotationWatch']=$this->newRotationWatch($id,$job,$a,time());
+            $st['rotationWatch']=$this->newRotationWatch($id,$n,$job,$a,time());
         }
         $db->db->beginTransaction();
         try {

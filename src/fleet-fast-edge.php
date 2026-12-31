@@ -6,7 +6,7 @@ trait FleetFastEdge
     private function trafficBaseline(string $id,int $now): ?float
     {
         $row=$this->db->sql('SELECT AVG(mbps) AS avg,COUNT(*) AS samples,MIN(at) AS oldest
-            FROM metrics WHERE node=? AND at>=? AND at<?',[$id,$now-600,$now])->fetch();
+            FROM metrics WHERE node=? AND at>=? AND at<?',[$id,max($now-600,$this->db->get('server-switch-at:'.$id,0)),$now])->fetch();
         return ($row['samples']??0)>=8 && ($row['oldest']??$now)<=$now-300 && ($row['avg']??0)>=10
             ? (float)$row['avg'] : null;
     }

@@ -226,6 +226,30 @@ class FleetApi {
         ensureFleet($parts[2]==='0',trim($parts[1])?:'پیکربندی روی سرور انجام نشد.');
         return trim($parts[1]);
     }
+    public function haproxyRetiredSockets(array $node,array $server,?string $old=null,?string $new=null): array {
+        ensureFleet(!empty($node['edge']) && $node['user']==='root','بررسی اتصال‌های HAProxy به SSH کاربر root نیاز دارد.');
+        $inspect=$old===null && $new===null;
+        ensureFleet($inspect || (is_string($old) && is_string($new) && App::publicIPv4($old) && App::publicIPv4($new)
+            && $old!==$new && $old!==$server['ip'] && $new!==$server['ip']),'IPهای شناور برای پاک‌سازی معتبر نیستند.');
+        $body=file_get_contents(dirname(__DIR__).'/deploy/haproxy-retired-sockets.py');
+        ensureFleet($body!==false,'اسکریپت بررسی اتصال‌های HAProxy نصب نشده است.');
+        $args=$inspect?"inspect '' ''":"drain $old $new";
+        $iface=$node['iface']; // runSsh validates this before sending any remote commands.
+        $script="/usr/bin/timeout 18 /usr/bin/python3 - $args $iface <<'MONITOR_RETIRED_SOCKETS'\n"
+            .rtrim($body)."\nMONITOR_RETIRED_SOCKETS\n";
+        $output=$this->runSsh($node,$server,null,false,[],false,$script,false,'haproxy_retired_sockets');
+        $value=json_decode((string)$output,true,8,JSON_THROW_ON_ERROR);
+        ensureFleet(is_array($value) && is_int($value['listeners']??null) && $value['listeners']>0,
+            'پاسخ بررسی سوکت HAProxy تأیید نشد.');
+        if ($inspect) {
+            ensureFleet(($value['self_test']??false)===true,'آزمون سوکت محلی تأیید نشد.');
+        } else {
+            foreach (['matched','eligible','closed','skipped'] as $field) {
+                ensureFleet(is_int($value[$field]??null) && $value[$field]>=0,'شمارندهٔ سوکت نامعتبر است.');
+            }
+        }
+        return $value;
+    }
     public function persistFloating(array $n,array $server,array $assigned,array $remove): array {
         ensureFleet($n['user']==='root','ثبت شناورها در زمان بوت به SSH با کاربر root نیاز دارد.');
         $script=FleetBootPlan::script($n['iface'],$server['ip'],$assigned,$remove);

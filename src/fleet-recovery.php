@@ -15,15 +15,59 @@ trait FleetRecovery
         return min(array_column($votes,'ts'));
     }
 
-    private function newRotationWatch(string $id,array $job,array $record,int $now): array
+    private function newRotationWatch(string $id,array $node,array $job,array $record,int $now): array
     {
         $durations=$this->db->get('rotation-delays:'.$id);
         sort($durations);
         $expected=count($durations)>=3 ? $durations[(int)floor(.8*(count($durations)-1))]+60 : 480;
         $ttl=(int)($record['ttl']??0);
         $dnsAt=$now+($ttl>1?$ttl:300);
-        return ['job'=>$job,'confirmed'=>$now,'dnsAt'=>$dnsAt,'checkAt'=>max($dnsAt+180,$now+max(360,min(900,$expected))),
+        $watch=['job'=>$job,'confirmed'=>$now,'dnsAt'=>$dnsAt,'checkAt'=>max($dnsAt+180,$now+max(360,min(900,$expected))),
             'stage'=>'waiting','until'=>$now+max(2400,$ttl+1800)];
+        $enabled=$node['drainRetiredSockets']??in_array($node['name'],['8gb-doko','8gb-doko-2'],true);
+        if ($enabled && $node['user']==='root' && empty($job['manual'])) {
+            $watch['retiredDrain']=['attempts'=>0,'nextAt'=>$now+10,'closed'=>0];
+        }
+        return $watch;
+    }
+
+    private function drainRetiredEdge(string $id,array $node,array &$st,int $now): bool
+    {
+        $watch=$st['rotationWatch'];
+        $drain=$watch['retiredDrain'];
+        if ($now<$drain['nextAt']) { return true; }
+        if ($drain['attempts']>=3 || !empty($drain['done'])) { return false; }
+        $job=$watch['job'];
+        $drain['attempts']++;
+        $drain['nextAt']=$now+25;
+        $st['rotationWatch']['retiredDrain']=$drain;
+        // Count an attempt before the remote call. A lost SSH reply can follow a successful closure.
+        $this->db->set('state:'.$id,$st);
+        $data=['node'=>$node['name'],'old'=>$job['old'],'new'=>$job['new'],'attempt'=>$drain['attempts']];
+        try {
+            $inventory=$this->api->inventory();
+            $server=$this->api->server($node,$inventory);
+            $record=$this->api->record($node);
+            $floats=array_column($inventory['floats'],null,'id');
+            $old=$floats[$job['previousFid']]??[];
+            $new=$floats[$job['fid']]??[];
+            ensureFleet($server['id']===$job['sid'] && $node['dns']===$job['dns']
+                && $record['id']===$job['record'] && $record['content']===$job['new']
+                && ($old['ip']??null)===$job['old'] && ($new['ip']??null)===$job['new']
+                && ($old['server']??null)===$server['id'] && ($new['server']??null)===$server['id']
+                && empty($old['blocked']) && empty($new['blocked']),
+                'مالکیت شناورهای قبلی و جدید یا تغییر DNS تأیید نشد.');
+            $this->api->checkUnused($job['old']);
+            $result=$this->api->haproxyRetiredSockets($node,$server,$job['old'],$job['new']);
+            $drain['closed']+=$result['closed'];
+            if ($result['matched']===0 && $drain['attempts']>=2) { $drain['done']=true; }
+            Diagnostics::write($this->db->base,'fleet.retired_socket_drain',$data+$result);
+        } catch (Throwable $error) {
+            Diagnostics::write($this->db->base,'fleet.retired_socket_drain_error',$data+Diagnostics::error($error));
+        }
+        $st['rotationWatch']['retiredDrain']=$drain;
+        $this->db->set('state:'.$id,$st);
+        return true;
     }
 
     private function watchRotatedEdge(string $id,array $node,array &$st,int $now): bool
@@ -38,6 +82,8 @@ trait FleetRecovery
             $this->db->event($node['name'],'rotation-watch-timeout','پایداری IP جدید در مهلت بررسی تأیید نشد. IP قبلی محفوظ است.');
         }
         if ($this->db->get('reboot:'.$id)) { return true; }
+        if (!$expired && isset($watch['retiredDrain']) && empty($watch['restartAt'])
+            && empty($this->db->get('pg:'.$id)['job']) && $this->drainRetiredEdge($id,$node,$st,$now)) { return true; }
         $job=$watch['job'];
         $floor=max($watch['dnsAt'],$st['repairAt']??0,$watch['restartAt']??0);
         $same=($st['ip']??null)===$job['new'];
@@ -96,7 +142,7 @@ trait FleetRecovery
         }
         $persistent=$sample!==null && isset($watch['redSample']) && $sample>=$watch['redSample']+45;
         if ((!$early && !$persistent) || $now<($watch['lastProbe']??0)+20) { return true; }
-        if ($restarted && (empty($node['rebootOnOutage']) || $now<max($watch['checkAt'],$watch['restartAt']+90)
+        if ($restarted && (isset($watch['retiredDrain']) || empty($node['rebootOnOutage']) || $now<max($watch['checkAt'],$watch['restartAt']+90)
             || $now-($st['last_reboot']??0)<1800)) { return true; }
 
         $st['rotationWatch']['lastProbe']=$now;
@@ -292,7 +338,9 @@ trait FleetRecovery
                 && ($traffic['mbps']??INF)<=$baseline*(1-max(50,$n['drop']??50)/100);
             $freshBroad=$st['signal']==='degraded' && $firstSample>$attempt['service_at']
                 && $now-$attempt['service_at']>=35 && $lowTraffic;
-            if (!empty($n['rebootOnOutage']) && $confirmedTarget && ($freshFull || $freshBroad || $badReads>=2)) {
+            $rotation=$st['rotationWatch']??[];
+            $drainIncident=isset($rotation['retiredDrain']) && $current===($rotation['job']['new']??null);
+            if (!$drainIncident && !empty($n['rebootOnOutage']) && $confirmedTarget && ($freshFull || $freshBroad || $badReads>=2)) {
                 $this->startReboot($id,$n,$server,$st,$now);
             }
         } catch (Throwable $error) {

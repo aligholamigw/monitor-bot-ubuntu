@@ -21,6 +21,8 @@ final class FleetPanel {
         foreach (['name','dns','zone','iface','user','auth','mode','hostKey'] as $k) { $n[$k]=trim((string)($d[$k]??'')); }
         foreach(['serverId','threshold','reloads','drop','port'] as $k) { $n[$k]=(int)($d[$k]??0); }
         $n['edge']=!empty($d['edge']); $n['edgeUrl']=self::url($d['edgeUrl']??'',true);
+        $n['drainRetiredSockets']=$old['drainRetiredSockets']
+            ?? in_array($old['name']??$n['name'],['8gb-doko','8gb-doko-2'],true);
         $n['rebootOnOutage']=$n['edge'] && in_array($d['rebootOnOutage']??$old['rebootOnOutage']??false,[true,'1',1],true);
         $n['hosts']=array_values(array_unique(array_filter(array_map('trim',$d['hosts']??[]))));
         $n['hostKey']=implode(' ',array_slice(preg_split('/\s+/',$n['hostKey']),0,2));
@@ -192,6 +194,7 @@ final class FleetPanel {
         try {
             $db->saveSettings($config);
             foreach (['state:','floats:','rotation-delays:'] as $key) { $db->set($key.$id,[]); }
+            $db->set('server-switch-at:'.$id,$now);
             $db->set('inventory',$inventory);
             $db->set('dns:'.$id,['domain'=>$new['dns'],'ip'=>$ip,'at'=>$now]);
             $db->event($new['name'],'server-switch',$old['name'].' → '.$new['name'].' • '.$new['dns'].' • '.$ip,false);

@@ -475,6 +475,57 @@ checkFleet($watchApi->restarts===$restarts+1 && $watchApi->reboots===1,
 $scanWatch($now+86,array_fill(0,5,'ok'));
 checkFleet(!empty($liveState['rotationWatch']['healthyAt']) && $watchApi->reboots===1,
     'fresh green evidence after service restart enters stabilization without reboot');
+class DrainDemoApi extends DemoApi {
+    public int $drains=0;
+    public bool $oldDns=false;
+    public function inventory(): array {
+        $inventory=parent::inventory();
+        $inventory['servers'][0]['name']='8gb-doko';
+        return $inventory;
+    }
+    public function checkUnused(string $ip): void {
+        if ($this->oldDns) { throw new FleetError('old DNS remains'); }
+    }
+    public function haproxyRetiredSockets(array $node,array $server,?string $old=null,?string $new=null): array {
+        if ($server['id']!==77 || $old!=='1.1.1.1' || $new!=='1.1.1.4') { throw new LogicException('wrong socket scope'); }
+        $this->drains++;
+        return ['matched'=>15,'eligible'=>8,'closed'=>5,'skipped'=>3,'listeners'=>1];
+    }
+}
+$drainApi=new DrainDemoApi($c,$base);
+$drainApi->owner=77;
+$drainNode=array_replace($watchNode,['name'=>'8gb-doko']);
+unset($drainNode['drainRetiredSockets']); // Exercise an installed profile from before this release.
+$drainEngine=new FleetEngine($db,$drainApi);
+$makeWatch=new ReflectionMethod(FleetEngine::class,'newRotationWatch');
+$job=$watch['job']+['sid'=>77,'fid'=>103,'dns'=>$drainNode['dns'],'edgeDrop'=>true];
+$window=$makeWatch->invoke($drainEngine,'demo',$drainNode,$job,['ttl'=>60],$now);
+checkFleet(isset($window['retiredDrain']) && !isset($makeWatch->invoke($drainEngine,'demo',$drainNode,
+    $job+['manual'=>true],['ttl'=>60],$now)['retiredDrain']),'retired sockets are handled only for a confirmed automatic rotation');
+$drainState=['rotationWatch'=>$window,'ip'=>'1.1.1.1','signal'=>'mixed'];
+$db->set('reboot:demo',[]);
+$drainApi->ip='1.1.1.4';
+$probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$now+9]);
+$drainApi->oldDns=true;
+$probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$now+10]);
+$drainApi->oldDns=false;
+$drainApi->wrongOwner=true;
+$probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$now+35]);
+checkFleet(!$drainApi->drains,'a DNS reference or changed ownership protects the old address');
+$drainApi->wrongOwner=false;
+$probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$now+60]);
+$probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$now+100]);
+checkFleet($drainApi->drains===1 && $drainState['rotationWatch']['retiredDrain']['closed']===5
+    && !$drainApi->restarts,'early drain bypasses the memory gate, counts closures and caps attempts');
+$drainState['rotationWatch']['restartAt']=$now+100;
+$drainApi->health['mem_available_pct']=2;
+foreach ([$now+550,$now+610] as $at) {
+    $feed=sample($at,$red);
+    $feed['p1']['configs'][0]['entry_ip']='1.1.1.4';
+    $drainState=array_replace($drainState,FleetEngine::signal($drainNode,$feed,$at));
+    $probe->invokeArgs($drainEngine,['demo',$drainNode,&$drainState,$at]);
+}
+checkFleet(!$drainApi->reboots,'the retired socket incident does not reboot despite red samples after a service restart');
 $db->base['domains']=['cdn.example.org'];
 $midnight=(new DateTimeImmutable('today',new DateTimeZone('Asia/Tehran')))->getTimestamp();
 $before=$db->dashboardReport()['rotations'];
@@ -522,9 +573,10 @@ $switched=$db->settings()['nodes']['demo'];
 checkFleet($switchApi->patches===1 && $switchApi->ip==='1.0.0.2' && $switched['serverId']===88
     && $switched['name']==='replacement' && $switched['dns']===$watchNode['dns'] && $switched['hosts']===$watchNode['hosts']
     && $switched['mode']==='observe' && !$switched['rebootOnOutage'] && $switched['edgeToken']===''
-    && !$db->get('state:demo') && FleetEngine::domainAwaiting($switched,[]),
+    && !$db->get('state:demo') && $db->get('server-switch-at:demo')===$switched['floor']
+    && FleetEngine::domainAwaiting($switched,[]),
     'switch verifies the applied DNS update, preserves the profile and clears previous credentials and evidence');
-unset($ui,$db,$engine,$watchEngine,$scanWatch,$switchUi);
+unset($ui,$db,$engine,$watchEngine,$scanWatch,$switchUi,$drainEngine);
 foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
 rmdir($dir.'/diagnostics');
 foreach(glob($dir.'/*') as $file) { unlink($file); }

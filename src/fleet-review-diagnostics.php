@@ -12,12 +12,14 @@ final class FleetReviewDiagnostics
             'fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error','fleet.local_health',
             'fleet.local_health_error','fleet.outage_probe','fleet.edge_first_health','fleet.edge_first_error','fleet.outage_reload_error',
             'fleet.floating_sync','fleet.floating_sync_error','fleet.reboot_wait',
-            'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_delete_error','fleet.scan_worker','fleet.review_worker'],
+            'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_delete_error','fleet.scan_worker','fleet.review_worker',
+            'fleet.server_switch_dns_pending','fleet.retired_socket_drain','fleet.retired_socket_drain_error'],
         'cdn'=>['cdn.match','cdn.dns_request','cdn.dns_error','cdn.dns_read_error','cdn.emergency_error',
             'cdn.round','cdn.runner_error'],
         'haproxy'=>['fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error',
             'fleet.local_health','fleet.local_health_error','fleet.edge_first_health','fleet.edge_first_error','fleet.outage_probe',
-            'fleet.outage_reload_error','fleet.reboot_wait','fleet.event','ssh.result'],
+            'fleet.outage_reload_error','fleet.reboot_wait','fleet.event','ssh.result',
+            'fleet.retired_socket_drain','fleet.retired_socket_drain_error'],
     ];
     private const CHECKS=['connect','upload','download','jitter'];
     private const COLORS=['green','yellow','orange','red','unknown','pending'];
@@ -31,15 +33,15 @@ final class FleetReviewDiagnostics
     private const KINDS=['rotate','recover','emergency-on','emergency-off','rotation-haproxy-restart',
         'rotation-haproxy-unconfirmed','rotation-stable','rotation-watch-timeout','reboot-request',
         'reboot-restored','reboot-healthy','outage-restart','outage-reload','outage','repair','reboot-timeout',
-        'edge-first-warning','edge-first-recovered','floating-cleanup','float-verify-reservation-reclaimed'];
+        'edge-first-warning','edge-first-recovered','floating-cleanup','float-verify-reservation-reclaimed','server-switch'];
     private const OPERATIONS=['status','live','live_poll','dns','getUpdates','getFile','answerCallbackQuery',
         'sendMessage','sendRichMessage','editMessageText','other','request','boot_id','haproxy_health',
-        'persist_floating','pasarguard_swap','restart_haproxy','haproxy_first_data','configure_ip','check'];
+        'persist_floating','pasarguard_swap','restart_haproxy','haproxy_first_data','haproxy_retired_sockets','configure_ip','check'];
     private const NUMBERS=['http','curl','retry_after','duration_ms','used','limit','done','attempt','generated_at',
         'configs','servers','free','assigned','exit_code','threshold','streak','streak_before','drop_percent','low_reads',
         'grace_until','retry_at','capacity','observed_at','observed_used','scan_ceiling','blocked_until',
         'floating_wait_until','submit_at','created_at','poll_at','goal','built','green','red','review','unknown',
-        'skipped','published','deleted','at'];
+        'skipped','published','deleted','at','matched','eligible','closed','listeners','mem_before_kib','mem_after_kib'];
     private const FLAGS=['from_cache','matches','proxied','paused','scan_paused','manual_paused','audited','before_restart',
         'critical','persistent','broad','notify','full','scan_quota_wait','ok'];
     private const ERROR_TYPES=['HttpFailure','JsonException','RuntimeException','FleetError','InvalidArgumentException',
@@ -76,7 +78,7 @@ final class FleetReviewDiagnostics
             $data=$this->fields(is_array($entry['data']??null)?$entry['data']:[]);
             if ($node!=='' && ($data['node']??null)!==$node) { return null; }
             if ($category==='haproxy' && $event==='ssh.result'
-                && !in_array($data['operation']??null,['haproxy_health','restart_haproxy','haproxy_first_data','boot_id'],true)) { return null; }
+                && !in_array($data['operation']??null,['haproxy_health','restart_haproxy','haproxy_first_data','haproxy_retired_sockets','boot_id'],true)) { return null; }
             if ($event==='fleet.event' && ($data['kind']??null)==='reboot-request') {
                 $data['trigger']=array_search($entry['data']['message']??null,FleetEngine::REBOOT_MESSAGES,true)?:'unknown';
             }
