@@ -70,10 +70,12 @@ final class FleetReviewAccess
                 'observedIp'=>$status['ip']??null,'at'=>$status['at']??null,
                 'signal'=>$status['signal']??null,'streak'=>$status['streak']??0,
                 'networks'=>$status['votes']??[],
-                'traffic'=>array_intersect_key($edges,array_flip(['at','mbps','base','connections','load','memory'])),
+                'traffic'=>array_intersect_key($edges,array_flip(['at','mbps','base','connections','load','memory',
+                    'download_mbs','upload_mbs','total_mbs'])),
                 'recovery'=>array_intersect_key($watch,array_flip(['stage','confirmed','dnsAt','restartAt','restartConfirmed','checkAt'])),
                 'lastRecoveryHealth'=>array_intersect_key($status['rotationLocal']??[],
-                    array_flip(['at','afterRestart','service','mem_available_pct','load_per_cpu','service_memory_bytes'])),
+                    array_flip(['at','afterRestart','service','mem_available_pct','load_per_cpu','service_memory_bytes',
+                        'syn_recv_host','syn_sent_host','listen_overflows_host','listen_drops_host'])),
             ];
         }
         $connections=[];

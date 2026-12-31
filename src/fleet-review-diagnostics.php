@@ -15,6 +15,9 @@ final class FleetReviewDiagnostics
             'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_delete_error','fleet.scan_worker','fleet.review_worker'],
         'cdn'=>['cdn.match','cdn.dns_request','cdn.dns_error','cdn.dns_read_error','cdn.emergency_error',
             'cdn.round','cdn.runner_error'],
+        'haproxy'=>['fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error',
+            'fleet.local_health','fleet.local_health_error','fleet.edge_first_health','fleet.edge_first_error','fleet.outage_probe',
+            'fleet.outage_reload_error','fleet.reboot_wait','fleet.event','ssh.result'],
     ];
     private const CHECKS=['connect','upload','download','jitter'];
     private const COLORS=['green','yellow','orange','red','unknown','pending'];
@@ -28,7 +31,7 @@ final class FleetReviewDiagnostics
     private const KINDS=['rotate','recover','emergency-on','emergency-off','rotation-haproxy-restart',
         'rotation-haproxy-unconfirmed','rotation-stable','rotation-watch-timeout','reboot-request',
         'reboot-restored','reboot-healthy','outage-restart','outage-reload','outage','repair','reboot-timeout',
-        'edge-first-warning','edge-first-recovered','floating-cleanup'];
+        'edge-first-warning','edge-first-recovered','floating-cleanup','float-verify-reservation-reclaimed'];
     private const OPERATIONS=['status','live','live_poll','dns','getUpdates','getFile','answerCallbackQuery',
         'sendMessage','sendRichMessage','editMessageText','other','request','boot_id','haproxy_health',
         'persist_floating','pasarguard_swap','restart_haproxy','haproxy_first_data','configure_ip','check'];
@@ -57,24 +60,30 @@ final class FleetReviewDiagnostics
         $until=filter_var($query['until']??$now,FILTER_VALIDATE_INT,
             ['options'=>['min_range'=>$now-7200,'max_range'=>$now]]);
         $target=$query['target']??'';
+        $node=$query['node']??'';
+        $limit=filter_var($query['limit']??100,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>100]]);
         ensureFleet(is_string($category) && ($category==='all' || isset(self::EVENTS[$category])) && $hours && $until
-            && is_string($target) && ($target==='' || self::ip($target)!==null || self::tag($target)!==null),
+            && is_string($target) && ($target==='' || self::ip($target)!==null || self::tag($target)!==null)
+            && ($node==='' || in_array($node,$this->nodes,true)) && $limit,
             'بازه، دسته یا شناسهٔ جست‌وجو معتبر نیست.');
         $from=$until-$hours*3600;
         $before=filter_var($query['before']??$until+1,FILTER_VALIDATE_FLOAT);
         ensureFleet($before!==false && is_finite($before) && $before>=$from && $before<=$until+1,'زمان صفحه معتبر نیست.');
         $events=$category==='all'?array_merge(...array_values(self::EVENTS)):self::EVENTS[$category];
-        $result=Diagnostics::recent($this->db->base,$before,$from,function(array $entry) use($events,$target): ?array {
+        $result=Diagnostics::recent($this->db->base,$before,$from,function(array $entry) use($events,$target,$node,$category): ?array {
             $event=$entry['event']??null;
             if (!in_array($event,$events,true)) { return null; }
             $data=$this->fields(is_array($entry['data']??null)?$entry['data']:[]);
+            if ($node!=='' && ($data['node']??null)!==$node) { return null; }
+            if ($category==='haproxy' && $event==='ssh.result'
+                && !in_array($data['operation']??null,['haproxy_health','restart_haproxy','haproxy_first_data','boot_id'],true)) { return null; }
             if ($event==='fleet.event' && ($data['kind']??null)==='reboot-request') {
                 $data['trigger']=array_search($entry['data']['message']??null,FleetEngine::REBOOT_MESSAGES,true)?:'unknown';
             }
             if ($target!=='' && !in_array($target,[...array_values(array_intersect_key($data,
                 array_flip(['ip','old','new','dns_ip','monitor_ip','tag']))),...($data['ips']??[])],true)) { return null; }
             return ['ts'=>$entry['ts'],'event'=>$event,'data'=>$data];
-        });
+        },$limit);
         return ['from'=>$from,'until'=>$until,'category'=>$category]+$result;
     }
 
@@ -171,7 +180,7 @@ final class FleetReviewDiagnostics
         return (is_int($value) || is_float($value)) && is_finite($value)?$value:null;
     }
 
-    private static function reason(mixed $value): ?string
+    public static function reason(mixed $value): ?string
     {
         if (!is_string($value) || $value==='') { return null; }
         if (preg_match('/\b(HTTP|cURL) ([0-9]{1,3})\b/u',$value,$match)) {
@@ -190,6 +199,11 @@ final class FleetReviewDiagnostics
             'تست شبکه‌ها با معیارهای پذیرش سازگار نبود.'=>'acceptance',
             'اتصال روی شبکهٔ اصلی برقرار است و نتیجهٔ تست‌ها ترکیبی است.'=>'mixed-result',
             'شبکه‌های اصلی نتیجهٔ سبز تأییدشده ندارند.'=>'no-primary-green',
+            'در انتظار پایان تعویض فعال همین IP.','در انتظار آزاد شدن رزرو تعویض IP.'=>'rotation-reservation',
+            'در انتظار پایان بازآزمایی یا آزادسازی قبلی همین IP.'=>'review-reservation',
+            'در انتظار آزاد شدن شناور در هتزنر.','در انتظار تأیید آزاد بودن همین شناور در هتزنر.'=>'provider-assignment',
+            'در انتظار بازخوانی منطقهٔ شناور از هتزنر.'=>'provider-location',
+            'این IP هنوز در DNS استفاده می‌شود یا پاسخ ناقص است.'=>'dns-in-use-or-unverified',
             default=>str_starts_with($value,'نودهای آماده‌نبوده:')?'workers-unavailable':'unclassified',
         };
     }

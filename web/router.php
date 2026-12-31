@@ -34,10 +34,15 @@ function respond(array $reply,int $code=200): never {
     echo json_encode($reply,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE); exit;
 }
 $review=in_array($path,['/review/status','/review/diagnostics'],true);
+$mcp=$path==='/mcp';
 if ($review && ($_SERVER['REQUEST_METHOD']!=='GET' || (!$viaHttps && $publicOrigin!==''))) {
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
-if (!$review && ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!==$expectedOrigin
+if ($mcp && ((!$viaHttps && $publicOrigin!=='') || (isset($_SERVER['HTTP_ORIGIN']) && $_SERVER['HTTP_ORIGIN']!==$expectedOrigin))) {
+    respond(['error'=>'Invalid MCP origin.'],403);
+}
+if ($mcp && ($_SERVER['QUERY_STRING']??'')!=='') { respond(['error'=>'MCP does not accept query parameters.'],400); }
+if (!$mcp && !$review && ($path!=='/api' || $_SERVER['REQUEST_METHOD']!=='POST' || ($_SERVER['HTTP_ORIGIN']??'')!==$expectedOrigin
     || ($_SERVER['CONTENT_TYPE']??'')!=='application/json' || (int)($_SERVER['CONTENT_LENGTH']??0)>131072)) {
     respond(['error'=>'درخواست مجاز نیست.'],403);
 }
@@ -45,6 +50,7 @@ require dirname(__DIR__).'/src/bootstrap.php';
 require dirname(__DIR__).'/src/server-inventory.php';
 require dirname(__DIR__).'/src/pasarguard-observer.php';
 require dirname(__DIR__).'/src/fleet-review-access.php';
+require dirname(__DIR__).'/src/panel-mcp.php';
 try {
     $authorization=$_SERVER['HTTP_AUTHORIZATION']??'';
     if ($review && !preg_match('/^Bearer [0-9a-f]{64}$/D',$authorization)) {
@@ -52,6 +58,26 @@ try {
     }
     [$config]=application();
     $db=new FleetStore($config);
+    if ($mcp) {
+        $endpoint=new PanelMcp($db);
+        $now=time();
+        if (!$endpoint->allows($authorization,$now)) {
+            header('WWW-Authenticate: Bearer realm="Monitor Bot MCP"');
+            respond(['error'=>'MCP access token is missing, invalid or expired.'],401);
+        }
+        if ($_SERVER['REQUEST_METHOD']!=='POST') {
+            header('Allow: POST');
+            respond(['error'=>'This MCP endpoint returns JSON responses to POST.'],405);
+        }
+        $mediaType=strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE']??'',2)[0]));
+        if ($mediaType!=='application/json') { respond(['error'=>'Use application/json for MCP requests.'],415); }
+        $body=file_get_contents('php://input',false,null,0,32769);
+        if ($body===false || strlen($body)>32768) { respond(['error'=>'MCP request exceeds 32 KiB.'],413); }
+        [$code,$reply]=$endpoint->request($body,$_SERVER['HTTP_MCP_PROTOCOL_VERSION']??'',
+            $_SERVER['HTTP_MCP_METHOD']??null,$_SERVER['HTTP_MCP_NAME']??null,$now);
+        if ($reply===null) { http_response_code($code); header('Content-Length: 0'); exit; }
+        respond($reply,$code);
+    }
     if ($review) {
         $access=new FleetReviewAccess($db);
         $now=time();
@@ -96,6 +122,13 @@ try {
         respond(['ok'=>true]);
     }
     session_write_close();
+    if (in_array($action,['mcp-access-status','mcp-access-issue','mcp-access-revoke'],true)) {
+        $access=new PanelMcp($db);
+        $url=($publicOrigin?:$expectedOrigin).'/mcp';
+        if ($action==='mcp-access-revoke') { $access->revoke(); }
+        $grant=$action==='mcp-access-issue'?$access->issue(time()):$access->status(time());
+        respond($grant+['url'=>$url]);
+    }
     if (in_array($action,['review-access-status','review-access-issue','review-access-revoke'],true)) {
         $access=new FleetReviewAccess($db);
         if ($action==='review-access-revoke') { $access->revoke(); }
@@ -149,6 +182,7 @@ try {
     }
     respond((new FleetPanel($db))->run($action,$d));
 } catch(Throwable $e) {
+    if ($mcp) { respond(['error'=>'The MCP endpoint is temporarily unavailable.'],503); }
     if ($review) {
         if ($e instanceof FleetError) { respond(['error'=>$e->getMessage()],400); }
         respond(['error'=>'گزارش بررسی در دسترس نیست.'],503);

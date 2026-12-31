@@ -923,6 +923,9 @@ function settings() {
     card('دسترسی موقت برای بررسی',
       '<p>نمای فقط‌خواندنی شبکه‌ها، ترافیک و آخرین بازیابی‌ها را برای بررسی قبل از آپدیت به اشتراک بگذارید.</p>',
       btn('مدیریت لینک بررسی','review-access'))+
+    card('دسترسی MCP',
+      '<p>دسترسی فقط‌خواندنی به لاگ‌ها، صف تست و نمودارهای سرور برای Codex.</p>',
+      btn('مدیریت دسترسی MCP','mcp-access'))+
     subscriptionSettings(data.subscriptionsView) +
     card('آمار نودهای پاسارگارد','<p>اتصال مستقل پنل ۱ و پنل ۲ برای فهرست نودها و تاریخچهٔ سه‌روزه.</p>',btn('تنظیم اتصال‌ها','telemetry-open','','primary')) +
     '<form id="connections" class="stack">' +
@@ -1014,6 +1017,18 @@ function reviewAccessDialog(grant) {
       btn('ساخت لینک وضعیت و لاگ','review-access-issue','diagnostics','primary')+
       btn('ساخت لینک فقط وضعیت','review-access-issue','status'))+
     (grant.expires?btn('لغو دسترسی','review-access-revoke','','danger'):'')+'</div>');
+}
+function mcpAccessDialog(grant) {
+  const active=Boolean(grant.expires);
+  dialog('دسترسی MCP',
+    '<p>'+(active?'فعال تا '+date(grant.expires):'دسترسی فعالی وجود ندارد.')+'</p>'+
+    '<label>نشانی MCP<input type="text" dir="ltr" value="'+esc(grant.url)+'" readonly></label>'+
+    (grant.token?'<label>کلید موقت<input type="password" dir="ltr" value="'+esc(grant.token)+'" readonly></label>':
+      '<p>کلید ۲۴ ساعت اعتبار دارد و هنگام ساخت نمایش داده می‌شود.</p>')+
+    '<div class="actions">'+btn('کپی نشانی','copy',grant.url)+
+    (grant.token?btn('کپی کلید موقت','copy',grant.token,'primary'):
+      btn(active?'ساخت کلید جایگزین':'ساخت کلید ۲۴ ساعته','mcp-access-issue','','primary'))+
+    (active?btn('لغو دسترسی','mcp-access-revoke','','danger'):'')+'</div>');
 }
 async function saveNode(id,node,confirmation=null) {
   const payload={id,node,revision:editRevision};
@@ -1237,6 +1252,13 @@ document.addEventListener('click', (e) => {
         break;
       case 'review-access-revoke':
         reviewAccessDialog(await api(op));
+        break;
+      case 'mcp-access':
+        mcpAccessDialog(await api('mcp-access-status'));
+        break;
+      case 'mcp-access-issue':
+      case 'mcp-access-revoke':
+        mcpAccessDialog(await api(op));
         break;
       case 'jump-free':
       case 'jump-assigned': {
