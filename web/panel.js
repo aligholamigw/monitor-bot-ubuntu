@@ -15,6 +15,7 @@ const date=(ts,day=true)=>ts && Number.isFinite(Number(ts))?timeFormat[day?1:0].
 const pages = {
   servers: 'پایش سرورها',
   hosts: 'سرورها',
+  switches: 'سوئیچ سرورها',
   cdn: 'مانیتورینگ CDN',
   stock: 'مخزن شناور',
   reports: 'گزارش‌ها',
@@ -23,6 +24,7 @@ const pages = {
 const paths = {
   servers: 'M3 5h18v6H3z M3 15h18v6H3z M6 8h2 M6 18h2',
   hosts: 'M4 4h16v12H4z M8 20h8 M12 16v4 M8 8h2 M12 8h4',
+  switches: 'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4',
   cdn: 'M5 17a4 4 0 0 1 1-8 6 6 0 0 1 12 1 4 4 0 0 1 0 8H6z',
   stock: 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10',
   reports: 'M4 20V10M11 20V4M18 20v-7',
@@ -912,6 +914,48 @@ function select(name, opts, v) {
     '</select>'
   );
 }
+
+function serverSwitches() {
+  const entries=Object.entries(cfg.nodes);
+  const rows=entries.map(([id,node])=>[
+    ltr(node.name),ltr(node.dns),esc(modes[node.mode]),
+    btn('انتخاب جایگزین','server-switch-options',id),
+  ]);
+  return card('پروفایل‌های پایش',
+    '<p>برای هر پروفایل می‌توانید یک سرور فعال از هتزنر انتخاب کنید. دامنه‌ها و منابع مانیتورینگ همان پروفایل حفظ می‌شوند.</p>'+
+    (rows.length?table(['سرور فعلی','دامنهٔ DNS','حالت پایش','سوئیچ'],rows):'<p>ابتدا یک پروفایل در «پایش سرورها» ثبت کنید.</p>'));
+}
+
+let switchDraft=null;
+function serverSwitchForm(id,options) {
+  if (!options.servers.length) {
+    dialog('انتخاب جایگزین','<p>در پروژهٔ متصل هتزنر سرور فعال و ثبت‌نشده‌ای با IPv4 عمومی پیدا نشد.</p>');
+    return;
+  }
+  switchDraft={id,...options};
+  const targetOptions=Object.fromEntries(options.servers.map(s=>[s.id,s.name+' · '+s.ip+' · '+s.zone]));
+  dialog('سوئیچ '+ltr(cfg.nodes[id].name),
+    '<p>رکورد '+ltr(options.dns)+' اکنون به '+ltr(options.ip)+' اشاره می‌کند.</p>'+
+    '<div class="fields"><label>سرور جایگزین'+select('serverId',targetOptions,options.servers[0].id)+'</label>'+
+    '<label>IP مقصد<select name="ip" dir="ltr"></select></label>'+
+    '<label>رابط شبکه<input name="iface" required dir="ltr" value="'+esc(options.iface)+'"></label>'+
+    '<label>کاربر SSH<input name="user" required dir="ltr" value="root"></label>'+
+    '<label>پورت SSH<input name="port" type="number" min="1" max="65535" required value="22"></label>'+
+    '<label>روش SSH'+select('auth',{key:'کلید پنل',password:'رمز SSH'},'key')+'</label>'+
+    '<label>کلید عمومی میزبان جدید<input name="hostKey" required dir="ltr" placeholder="ssh-ed25519 …"></label>'+
+    '<label data-ssh-password hidden>رمز SSH<input name="password" type="password" autocomplete="new-password"></label>'+
+    (options.edge?'<label>نشانی پنل HAProxy مقصد<input name="edgeUrl" type="url" dir="ltr" placeholder="https://"></label>'+
+      '<label>توکن HAProxy مقصد<input name="edgeToken" type="password" autocomplete="new-password"></label>':'')+'</div>'+
+    '<p class="tip">کلید میزبان را از کنسول سرور جایگزین بگیرید (<bdi dir="ltr">cat /etc/ssh/ssh_host_ed25519_key.pub</bdi>). '+
+    'بعد از سوئیچ، پایش در حالت «فقط گزارش» شروع می‌شود.</p>','server-switch-form');
+  fillServerSwitchIPs($('#server-switch-form'));
+}
+
+function fillServerSwitchIPs(form) {
+  const target=switchDraft.servers.find(s=>String(s.id)===form.elements.serverId.value);
+  form.elements.ip.replaceChildren(...target.ips.map(ip=>new Option(ip+(ip===target.ip?' · اصلی':' · شناور'),ip)));
+  form.elements.ip.value=target.ips.includes(switchDraft.ip)?switchDraft.ip:target.ip;
+}
 function input(name, title, value = '', type = 'text', placeholder = '') {
   return `<label>${esc(title)}<input name="${name}" type="${type}" autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(value)}"></label>`;
 }
@@ -1157,7 +1201,7 @@ function render() {
   if (lastView!==page) $('#nav').innerHTML = Object.entries(pages)
     .map(
       ([k, s]) =>
-        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
+        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', switches:'سوئیچ', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
     )
     .join('');
   $('#title').textContent = pages[page];
@@ -1166,7 +1210,7 @@ function render() {
       ? tag('فعال • ' + date(data.beat, false), 'good')
       : tag('پایش سرور به‌روز نیست', 'warn');
   const content=$('#content');
-  const html={ servers, hosts: inventoryPage, cdn, stock, reports, settings }[page]();
+  const html={ servers, hosts: inventoryPage, switches:serverSwitches, cdn, stock, reports, settings }[page]();
   const polling=['stock','cdn','servers'].includes(page);
   if (polling && page===lastView && html===lastMarkup) return;
   if (polling && page===lastView) {
@@ -1246,6 +1290,9 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'server-switch-options':
+        serverSwitchForm(id,await api(op,{id}));
+        break;
       case 'review-access':
         reviewAccessDialog(await api('review-access-status'));
         break;
@@ -1540,6 +1587,16 @@ document.addEventListener('click', (e) => {
   }, b);
 });
 document.addEventListener('change', (e) => {
+  if (e.target.form?.id==='server-switch-form') {
+    const form=e.target.form;
+    if (e.target.name==='serverId') fillServerSwitchIPs(form);
+    if (e.target.name==='auth') {
+      const needsPassword=e.target.value==='password';
+      form.querySelector('[data-ssh-password]').hidden=!needsPassword;
+      form.elements.password.required=needsPassword;
+    }
+    return;
+  }
   if (e.target.id==='log-hours' && e.target.validity.valid) logHours=Number(e.target.value)||24;
   if (page === 'reports' && ['filter', 'days'].includes(e.target.name)) {
     if (e.target.name === 'days') days = Number(e.target.value);
@@ -1564,6 +1621,15 @@ document.addEventListener('submit', (e) => {
       return;
     }
     const formName=form.getAttribute('id')||'';
+    if (formName==='server-switch-form' && switchDraft) {
+      const {id,source,revision,ip:recordIp,record,dns,servers}=switchDraft;
+      const serverId=Number(d.serverId), target=servers.find(s=>s.id===serverId);
+      if (confirm('پروفایل '+cfg.nodes[id].name+' به '+target.name+' منتقل شود؟\n'+dns+' → '+d.ip)) {
+        await act('server-switch',{...d,id,source,revision,recordIp,record,serverId,confirm:true});
+        switchDraft=null;
+      }
+      return;
+    }
     if (formName==='cdn-emergency-form') {
       await act('cdn',{cmd:'emergency',domain:form.dataset.domain,value:d.host});
       return;
@@ -1665,6 +1731,7 @@ setInterval(() => {
     !busy &&
     !modal.open &&
     page !== 'hosts' &&
+    page !== 'switches' &&
     page !== 'settings' &&
     !document.activeElement.matches('select,input,textarea') &&
     Date.now() - lastDisplayPoll >= ((page === 'servers' && Object.values(data?.jobs || {}).some((job) => job.reboot)) ||

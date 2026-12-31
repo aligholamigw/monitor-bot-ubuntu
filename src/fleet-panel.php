@@ -108,6 +108,100 @@ final class FleetPanel {
         return ['from'=>$old['dns'],'to'=>$new['dns'],'server'=>$server['name'],
             'targetIp'=>$source['content'],'recordIp'=>$record['content'],'recordId'=>$record['id'],'sourceId'=>$source['id']];
     }
+    private function switchOptions(array $config,string $id,FleetApi $api): array {
+        $node=$config['nodes'][$id]??null;
+        ensureFleet($node!==null,'پروفایل پایش پیدا نشد.');
+        $inventory=$api->inventory();
+        $record=$api->record($node);
+        $registered=array_column($config['nodes'],'serverId');
+        $servers=[];
+        foreach ($inventory['servers'] as $server) {
+            if ($server['status']!=='running' || !App::publicIPv4($server['ip']) || !$server['zone']
+                || in_array($server['id'],$registered,true)) { continue; }
+            $ips=[$server['ip']];
+            foreach ($inventory['floats'] as $float) {
+                if (!$float['blocked'] && $float['server']===$server['id'] && $float['zone']===$server['zone']) {
+                    $ips[]=$float['ip'];
+                }
+            }
+            $servers[]=$server+['ips'=>array_values(array_unique($ips))];
+        }
+        return ['servers'=>$servers,'dns'=>$node['dns'],'ip'=>$record['content'],'record'=>$record['id'],
+            'source'=>$node['serverId'],'revision'=>$config['revision'],'edge'=>$node['edge'],'iface'=>$node['iface']];
+    }
+
+    private function switchServer(array $config,string $id,array $input,FleetApi $api): array {
+        $db=$this->db;
+        $old=$config['nodes'][$id]??null;
+        ensureFleet($old && ($input['confirm']??false)===true && ($input['source']??null)===$old['serverId']
+            && is_int($input['serverId']??null) && $input['serverId']>0 && $input['serverId']!==$old['serverId']
+            && is_string($input['ip']??null) && App::publicIPv4($input['ip'])
+            && is_string($input['recordIp']??null) && App::publicIPv4($input['recordIp'])
+            && is_string($input['record']??null),'مبدأ، مقصد و تأیید سوئیچ را بررسی کنید.');
+        ensureFleet(!$db->get('job:'.$id) && !$db->get('reboot:'.$id) && empty($db->get('pg:'.$id)['job']),
+            'این پروفایل عملیات ناتمام دارد. ابتدا آن عملیات را تعیین تکلیف کنید.');
+        foreach ([$db->get('float-scan'),...FleetFloatScan::activeVerifications($db)] as $run) {
+            $busy=($run['node']??null)===$id || ($run['origin']??null)===$id
+                || in_array($run['identity'][0]??null,[$old['serverId'],$input['serverId']],true);
+            ensureFleet(!$busy || in_array($run['stage']??null,['hold','done'],true),
+                'آزمون شناور روی یکی از دو سرور در جریان است.');
+        }
+        $inventory=$api->inventory();
+        $servers=array_column($inventory['servers'],null,'id');
+        $target=$servers[$input['serverId']]??null;
+        ensureFleet($target!==null,'سرور جایگزین در هتزنر پیدا نشد.');
+        $new=self::node(array_replace($old,[
+            'name'=>$target['name'],'serverId'=>$target['id'],'mode'=>'observe','rebootOnOutage'=>false,
+            'hostKey'=>$input['hostKey']??'','user'=>$input['user']??'root','auth'=>$input['auth']??'key',
+            'port'=>$input['port']??22,'iface'=>$input['iface']??'', 'password'=>$input['password']??'',
+            'edgeUrl'=>$old['edge']?($input['edgeUrl']??''):'','edgeToken'=>$old['edge']?($input['edgeToken']??''):'',
+        ]),array_replace($old,['edgeToken'=>'','edgeUrl'=>'']));
+        $config['nodes'][$id]=$new;
+        self::checkUnique($config['nodes']);
+        $target=$api->server($new,$inventory);
+        $ip=$input['ip'];
+        $record=$api->record($new);
+        $source=$servers[$old['serverId']]??null;
+        ensureFleet(self::ownsRecord($target,$inventory,$ip) && $record['id']===$input['record']
+            && in_array($record['content'],[$input['recordIp'],$ip],true)
+            && ($record['content']===$ip || ($source && self::ownsRecord($source,$inventory,$record['content']))),
+            'مالکیت IP یا مقصد فعلی DNS پس از باز کردن فرم تغییر کرده است. فهرست را تازه کنید.');
+        ensureFleet($new['edgeUrl']==='' || $new['edgeToken']!=='','توکن پنل HAProxy مقصد را وارد کنید.');
+        $api->ssh($new,$target);
+        if ($new['edge']) {
+            ensureFleet($api->haproxyHealth($new,$target)['service']==='active','سرویس HAProxy روی سرور جایگزین فعال نیست.');
+            if ($new['edgeUrl']!=='') { $api->edge($new); }
+        }
+        if ($ip!==$target['ip']) { $api->ssh($new,$target,$ip); }
+        if ($record['content']!==$ip) {
+            $fresh=$api->record($new);
+            ensureFleet($fresh['id']===$record['id'] && $fresh['content']===$record['content'],'رکورد DNS تغییر کرد. دوباره بررسی کنید.');
+            try { $api->patch($new,$record['id'],$ip); }
+            catch (Throwable $error) {
+                Diagnostics::write($db->base,'fleet.server_switch_dns_pending',['node'=>$old['name']]+Diagnostics::error($error));
+            }
+            $fresh=$api->record($new);
+            ensureFleet($fresh['id']===$record['id'] && $fresh['content']===$ip,
+                'تغییر DNS تأیید نشد. فرم را دوباره بررسی کنید.');
+        }
+        $now=time();
+        $new['floor']=$now;
+        $new['domainPending']=['ip'=>$ip,'at'=>$now];
+        $config['nodes'][$id]=$new;
+        $db->db->beginTransaction();
+        try {
+            $db->saveSettings($config);
+            foreach (['state:','floats:','rotation-delays:'] as $key) { $db->set($key.$id,[]); }
+            $db->set('inventory',$inventory);
+            $db->set('dns:'.$id,['domain'=>$new['dns'],'ip'=>$ip,'at'=>$now]);
+            $db->event($new['name'],'server-switch',$old['name'].' → '.$new['name'].' • '.$new['dns'].' • '.$ip,false);
+            $db->db->commit();
+        } catch (Throwable $error) {
+            $db->db->rollBack();
+            throw $error;
+        }
+        return ['message'=>'سرور جایگزین ثبت شد. تعویض خودکار از تنظیمات سرور و پس از تأیید اتصال فعال می‌شود.'];
+    }
     public function snapshot(array $c,array $input): array {
         $view=$input['view']??'';
         $dashboard=$view==='servers';
@@ -225,6 +319,7 @@ final class FleetPanel {
         $id=$d['id']??'';
         $n=$c['nodes'][$id]??null;
         $api=$this->providedApi??new FleetApi($c,$base);
+        if ($action==='server-switch-options') { return $this->switchOptions($c,$id,$api); }
         if ($action==='float-test-options') {
             $fid=filter_var($d['fid']??null,FILTER_VALIDATE_INT);
             $inventory=$db->get('inventory');
@@ -378,6 +473,7 @@ final class FleetPanel {
         }
         return $db->locked(function() use ($db,$base,$action,$d,$id,$n,$c,$api) {
             ensureFleet($db->settings()['revision']===$c['revision'] && (int)($d['revision']??-1)===$c['revision'],'تنظیمات تغییر کرده‌اند. صفحه را تازه کنید.');
+            if ($action==='server-switch') { return $this->switchServer($c,$id,$d,$api); }
             $move=null;
             if ($action==='float-rotate-manual') {
                 $selected=filter_var($d['fid']??null,FILTER_VALIDATE_INT);

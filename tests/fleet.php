@@ -484,7 +484,47 @@ foreach ([['cdn.example.org',-1],['cdn.example.org',0],['node',1],['node',2],['n
 $dashboard=$db->dashboardReport();
 checkFleet($dashboard['rotations']===['cdn'=>$before['cdn']+1,'floating'=>$before['floating']+2]
     && count($dashboard['events'])===4,'dashboard separates CDN and floating rotations at Tehran midnight');
-unset($ui,$db,$engine,$watchEngine,$scanWatch);
+class SwitchDemoApi extends DemoApi {
+    public function inventory(): array {
+        $inventory=parent::inventory();
+        $inventory['servers'][]=['name'=>'replacement','id'=>88,'status'=>'running','zone'=>'eu-central','ip'=>'1.0.0.2'];
+        $inventory['servers'][]=['name'=>'offline','id'=>89,'status'=>'off','zone'=>'eu-central','ip'=>'1.0.0.3'];
+        return $inventory;
+    }
+}
+$switchConfig=$db->settings();
+$switchConfig['nodes']['demo']=$watchNode+['edgeUrl'=>'https://old.example.com','edgeToken'=>'old-secret'];
+$switchConfig['nodes']['demo']['edgeUrl']='https://old.example.com';
+$switchConfig['nodes']['demo']['edgeToken']='old-secret';
+$db->saveSettings($switchConfig);
+$db->set('reboot:demo',[]);
+$db->set('job:demo',[]);
+$switchApi=new SwitchDemoApi($db->settings(),$base);
+$switchUi=new FleetPanel($db,$switchApi);
+$choices=$switchUi->run('server-switch-options',['id'=>'demo']);
+checkFleet(array_column($choices['servers'],'id')===[88] && !$switchApi->patches,
+    'switch options list unused running Hetzner servers without writes');
+$switch=['id'=>'demo','source'=>77,'revision'=>$choices['revision'],'record'=>$choices['record'],'recordIp'=>$choices['ip'],
+    'serverId'=>88,'ip'=>'1.0.0.2','hostKey'=>'ssh-ed25519 replacement','iface'=>'eth0','confirm'=>true];
+$db->set('job:demo',['stage'=>'ssh']);
+$blocked=false;
+try { $switchUi->run('server-switch',$switch); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && !$switchApi->patches,'switch cannot overwrite an unfinished rotation');
+$db->set('job:demo',[]);
+$switchApi->ip='1.1.1.2';
+$blocked=false;
+try { $switchUi->run('server-switch',$switch); } catch(FleetError) { $blocked=true; }
+checkFleet($blocked && !$switchApi->patches,'switch rejects a DNS value that changed after selection');
+$switchApi->ip=$choices['ip'];
+$switchApi->ambiguous=true;
+$switchUi->run('server-switch',$switch);
+$switched=$db->settings()['nodes']['demo'];
+checkFleet($switchApi->patches===1 && $switchApi->ip==='1.0.0.2' && $switched['serverId']===88
+    && $switched['name']==='replacement' && $switched['dns']===$watchNode['dns'] && $switched['hosts']===$watchNode['hosts']
+    && $switched['mode']==='observe' && !$switched['rebootOnOutage'] && $switched['edgeToken']===''
+    && !$db->get('state:demo') && FleetEngine::domainAwaiting($switched,[]),
+    'switch verifies the applied DNS update, preserves the profile and clears previous credentials and evidence');
+unset($ui,$db,$engine,$watchEngine,$scanWatch,$switchUi);
 foreach(glob($dir.'/diagnostics/*') as $file) { unlink($file); }
 rmdir($dir.'/diagnostics');
 foreach(glob($dir.'/*') as $file) { unlink($file); }
