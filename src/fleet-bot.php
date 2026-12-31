@@ -50,9 +50,24 @@ trait FleetBot {
             $this->setManualQueueRunning(true);
             return 'بازآزمایی IP در صف ثبت شد.';
         }
-        if ($cmd==='add') {
+        if (in_array($cmd,['add','manual-replace'],true)) {
             $ips=array_unique(preg_split('/[\s,،]+/u',$value,-1,PREG_SPLIT_NO_EMPTY));
             ensureFleet($ips && count($ips)<=1000 && !array_filter($ips,fn($ip)=>!self::publicIPv4($ip)),'حداکثر ۱۰۰۰ نشانی IPv4 عمومی وارد کنید.');
+            if ($cmd==='manual-replace') {
+                ensureFleet($this->state['manual']['paused'],'ابتدا صف تست دستی را متوقف کنید.');
+                ensureFleet(($this->state['live']['active']['purpose']??null)!=='manual',
+                    'صبر کنید تا تست دستی جاری به پایان برسد.');
+                $pool=&$this->state['pool'];
+                $eligible=array_filter($ips,fn($ip)=>!$this->poolIPProtected($ip)
+                    && (!isset($pool[$ip]) || ($pool[$ip]['status']==='queued' && empty($pool[$ip]['previous']))));
+                ensureFleet((bool)$eligible,'فهرست جدید هیچ IP آزاد برای تست ندارد. صف فعلی حفظ شد.');
+                foreach ($this->manualIPs() as $ip) {
+                    $previous=$pool[$ip]['previous']??[];
+                    if (($previous['status']??null)==='available') { $pool[$ip]=$previous; }
+                    else { unset($pool[$ip]); }
+                }
+                $this->state['manual']=['paused'=>true,'stats'=>[]];
+            }
             $added=0;
             foreach ($ips as $ip) {
                 if (isset($this->state['pool'][$ip]) || $this->poolIPProtected($ip)) { continue; }
@@ -60,6 +75,7 @@ trait FleetBot {
             }
             if ($this->manualIPs() && ($this->state['manual']['pause_reason']??null)!=='operator') {
                 $this->setManualQueueRunning(true);
+                if ($cmd==='manual-replace') { return 'صف قبلی پاک شد. '.$added.' نشانی در صف اسکن جدید قرار گرفت.'; }
                 return $added.' نشانی تازه وارد صف شد. کارگر Live صف را بررسی می‌کند.';
             }
             return $added.' نشانی تازه وارد صف شد.'.($this->manualIPs()?' صف دستی متوقف است.':'');

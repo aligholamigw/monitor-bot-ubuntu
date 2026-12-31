@@ -131,6 +131,39 @@ $tests['CDN emergency recovers an implicitly stopped queue already on disk']=fun
         'legacy queued addresses should resume during emergency when there is no known operator pause');
 };
 
+$tests['a stopped CDN manual batch can be replaced without discarding pool entries or touching range scans']=function(): void {
+    [$app,$api]=context(['live_template'=>'vless://test@cdn.example.org:2053?type=ws']);
+    $ready=$app->state['pool']['9.9.9.9'];
+    $app->panelCommand('manual-retest','9.9.9.9');
+    $app->panelCommand('add','45.67.215.19');
+    $app->panelCommand('manual','stop');
+    $app->state['manual']['results']=['45.67.215.17'=>'failed'];
+    $app->state['manual']['stats']=['failed'=>1];
+    $scan=$app->state['scan'];
+    foreach (['192.168.1.1','1.0.0.1'] as $invalid) {
+        try {
+            $app->panelCommand('manual-replace',$invalid);
+            throw new RuntimeException('the old batch was replaced by an ineligible list');
+        } catch (FleetError) {}
+    }
+    check($app->state['pool']['45.67.215.19']['status']==='queued','invalid replacement must preserve the old queue');
+    $app->state['live']['active']=['purpose'=>'manual','ip'=>'45.67.215.21'];
+    try {
+        $app->panelCommand('manual-replace','45.67.215.20');
+        throw new RuntimeException('an active job was replaced before it finished');
+    } catch (FleetError) {}
+    $app->state['live']['active']=null;
+    $app->panelCommand('manual-replace',"45.67.215.20\n45.67.215.20");
+    $queue=array_filter($app->state['pool'],static fn($entry)=>$entry['status']==='queued');
+    check(array_keys($queue)===['45.67.215.20'] && !isset($app->state['pool']['45.67.215.19'])
+        && $app->state['pool']['9.9.9.9']===$ready && $app->state['scan']===$scan
+        && empty($app->state['manual']['results']) && !$app->state['manual']['stats']
+        && !$app->state['manual']['paused'],'replacement should reset only the manual scan and restore the cancelled retest');
+    $api->liveNow=time();
+    $app->liveStep();
+    check(($app->state['live']['active']['ip']??null)==='45.67.215.20','the new batch must start automatically');
+};
+
 $tests['operator can return to an explicit untested A record and ambiguous replies reconcile safely']=function(): void {
     [$app,$api,$config]=context(['failure_threshold'=>1,'require_live_preflight'=>true,
         'live_template'=>'vless://test@cdn.example.org:2053?type=ws']);

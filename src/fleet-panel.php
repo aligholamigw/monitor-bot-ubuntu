@@ -315,6 +315,10 @@ final class FleetPanel {
                     && is_string($d['host']??null) && is_string($d['value']??null),'تأیید و مقصد تغییر DNS لازم است.');
                 $msg=$app->setCdnEmergencyIp($d['domain'],$d['host'],trim($d['value']));
             } else {
+                if (($d['cmd']??'')==='manual-replace') {
+                    ensureFleet(($d['confirm']??false)===true && is_string($d['value']??null),
+                        'تأیید پاک‌سازی صف و فهرست جدید لازم است.');
+                }
                 $msg=$app->panelCommand($d['cmd']??'',trim($d['value']??''));
             }
             $app->save(); $db->event('CDN','control',$msg,false);

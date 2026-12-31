@@ -833,7 +833,8 @@ function manualQueueCard(c) {
     '"><span class="scan-status-dot"></span><div>'+copyValue(ip,'ip')+'</div>'+tag(labels[status],status==='green'?'good':status==='failed'?'bad':'warn')+
     (c.manual?.proofs?.[ip]?.monitorNetworks?'<div class="scan-network-row">'+floatScanDots(c.manual.proofs[ip].monitorNetworks)+'</div>':'')+'</li>';
   const controls=btn('افزودن فهرست','manual')+
-    (queue.length||active?btn(c.manual?.paused?'شروع تست':'توقف پس از تست جاری','manual-run',c.manual?.paused?'start':'stop','primary'):'');
+    (queue.length||active?btn(c.manual?.paused?'شروع تست':'توقف پس از تست جاری','manual-run',c.manual?.paused?'start':'stop','primary'):'')+
+    (c.manual?.paused && !active?btn('پاک‌سازی و اسکن جدید','manual-replace'):'');
   const total=done+queue.length+Number(Boolean(active));
   const state=active?'تست فعال':queue.length?(c.manual?.paused?'آمادهٔ شروع':'در انتظار نوبت'):(done?'تکمیل‌شده':'صف خالی');
   const pageButtons=rows.length>pageSize?'<div class="manual-pagination">'+
@@ -843,6 +844,7 @@ function manualQueueCard(c) {
     '<small>'+num(queue.length)+' در صف · '+num(done)+' بررسی‌شده</small></div><div class="row">'+controls+'</div></div>'+
     '<div class="manual-progress"><progress value="'+done+'" max="'+Math.max(1,total)+'" aria-label="پیشرفت صف دستی"></progress>'+
     tag(state,active?'good':queue.length?'warn':'')+'</div>'+
+    (c.manual?.paused && active?'<p class="tip">پس از پایان تست جاری، «پاک‌سازی و اسکن جدید» در دسترس است.</p>':'')+
     (c.manualWait && !active?'<p class="telemetry-warning">'+esc(c.manualWait)+'</p>':'')+
     (active?'<ul class="scan-ip-list">'+live.map(renderRow).join('')+'</ul>':'')+
     (rows.length?'<div class="scan-network-legend"><span>ترتیب شبکه‌ها از چپ</span><ol dir="ltr">'+
@@ -1581,6 +1583,13 @@ document.addEventListener('click', (e) => {
           'add',
         );
         break;
+      case 'manual-replace':
+        dialog('پاک‌سازی و اسکن جدید',
+          '<p>با ثبت فهرست تازه، آی‌پی‌های منتظر و نتایج نمایش‌داده‌شدهٔ این صف پاک می‌شوند. آی‌پی‌های آماده در مخزن می‌مانند.</p>'+
+          '<form id="manual-replace-form"><label>فهرست جدید؛ هر IP عمومی در یک خط'+
+          '<textarea name="value" dir="ltr" required></textarea></label>'+
+          '<div class="actions"><button class="primary">پاک‌سازی و شروع اسکن</button>'+btn('انصراف','close')+'</div></form>');
+        break;
       case 'range':
         dialog(
           'افزودن رنج',
@@ -1634,6 +1643,11 @@ document.addEventListener('submit', (e) => {
       return;
     }
     const formName=form.getAttribute('id')||'';
+    if (formName==='manual-replace-form') {
+      manualPage=0;
+      await act('cdn',{cmd:'manual-replace',value:d.value,confirm:true});
+      return;
+    }
     if (formName==='server-switch-form' && switchDraft) {
       const {id,source,revision,ip:recordIp,record,dns,servers}=switchDraft;
       const serverId=Number(d.serverId), target=servers.find(s=>s.id===serverId);
