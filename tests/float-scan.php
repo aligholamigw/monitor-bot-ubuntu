@@ -6,6 +6,7 @@ final class FloatScanProvider extends FleetApi
     public array $steps=[];
     public array $floating=[];
     public array $additionalServers=[];
+    public array $floatingReadOverrides=[];
     public array $records=[];
     public array $assignments=[];
     public array $dnsChanges=[];
@@ -53,7 +54,9 @@ final class FloatScanProvider extends FleetApi
             $name=rawurldecode(explode('=',$path,2)[1]);
             return ['floating_ips'=>array_values(array_filter($this->floating,fn($f)=>$f['name']===$name))];
         }
-        if (preg_match('~^floating_ips/(\d+)$~',$path,$m)) { return ['floating_ip'=>$this->floating[(int)$m[1]]??[]]; }
+        if (preg_match('~^floating_ips/(\d+)$~',$path,$m)) {
+            return ['floating_ip'=>$this->floatingReadOverrides[(int)$m[1]]??$this->floating[(int)$m[1]]??[]];
+        }
         if (preg_match('~^floating_ips/(\d+)/actions/assign$~',$path,$m)) {
             $this->steps[]='assign';
             $this->floating[(int)$m[1]]['server']=$body['server'];
@@ -103,7 +106,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
     'verify-retired-delete-retry','verify-retired-unstable','verify-retired-second-green',
-    'verify-pool-double','verify-pool-busy','verify-scan-leftover','verify-queue-same-batch','selectable-checks',
+    'verify-pool-double','verify-pool-busy','verify-stale-reservation','verify-scan-leftover','verify-queue-same-batch','selectable-checks',
     'assigned-readonly','assigned-green-release','assigned-green-backfill','alternate-checks','manual-selection',
     'automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct','new-scan-direct',
     'retired-edge-direct','retired-edge-audit','batch-retest-direct'] as $case) {
@@ -405,6 +408,42 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     'an unfinished scan lane became eligible for a second test');
                 return;
             }
+            if ($case==='verify-stale-reservation') {
+                $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
+                $provider->floating[55]['name']='Monitor-55';
+                $db->set('inventory',$provider->inventory());
+                $db->set('used',['1.1.1.2'=>'x']);
+                $db->set('reviews',[55=>['stage'=>'hold']]);
+                $provider->floatingReadOverrides[55]=array_replace($provider->floating[55],['server'=>7]);
+                $provider->records['another.example.org']=['content'=>'1.1.1.2'];
+                $scanner->submitPoolCheck(55,'1.1.1.2',$now);
+
+                check(($scanner->view()['verification'][55]['stage']??null)==='queued','manual request was not stored');
+                $scanner->advance($now);
+                check(str_contains($scanner->view()['verification'][55]['error'],'آزادسازی قبلی'),'pending cleanup lost its reservation');
+                $db->set('reviews',[]);
+                $scanner->advance($now+30);
+                check(str_contains($scanner->view()['verification'][55]['error'],'هتزنر'),'inventory overrode the individual allocation');
+                unset($provider->floatingReadOverrides[55]);
+                $scanner->advance($now+60);
+                check($scanner->view()['verification'][55]['error']==='still in DNS' && !$provider->assignments
+                    && $db->get('used')['1.1.1.2']==='x','an address still in DNS lost its reservation');
+                unset($provider->records['another.example.org']);
+
+                foreach ([90,95,100] as $delta) { $fresh($now+$delta); $scanner->advance($now+$delta); }
+                step($app,$live,$now+101);
+                check($provider->assignments===[[55,7]] && $live->createRoutes===[false]
+                    && $db->get('used')['1.1.1.2']===FleetFloatScan::VERIFY_RESERVATION
+                    && !FleetFloatScan::verificationInbox($db),'persisted request did not resume or lost its test reservation');
+                step($app,$live,$now+113);
+                foreach ([114,120,126] as $delta) { $fresh($now+$delta); $scanner->advance($now+$delta); }
+                $inventory=$provider->inventory();
+                $quality=FleetFloatScan::quality($db,$inventory);
+                check(($quality[55]['answer']??null)==='green' && $provider->floating[55]['server']===null
+                    && array_column(FleetEngine::pool($inventory,'Monitor-',$db->get('used'),$quality),'id')===[55],
+                    'healthy result did not return the address to the pool');
+                return;
+            }
             if (in_array($case,['verify-pool-double','verify-pool-busy'],true)) {
                 foreach ([55,56] as $fid) {
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
@@ -414,6 +453,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     $provider->hc('floating_ips',['home_location'=>'fsn1','name'=>'mbscan-'.bin2hex(random_bytes(12))]);
                     $provider->floating[57]['name']='Monitor-57';
                     $db->set('used',['1.1.1.2'=>'rotation']);
+                    $db->set('job:rotation',['old'=>'4.2.2.2','new'=>'1.1.1.2']);
                     $cfg['nodes']['y']=array_replace($cfg['nodes']['x'],['name'=>'other','serverId'=>8,
                         'dns'=>'other.example.org','hosts'=>['p1:other.example.org']]);
                     $db->saveSettings($cfg);
@@ -457,9 +497,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     $scanner->submitPoolCheck(55,'1.1.1.2',$now+501);
                     $fresh($now+501);
                     $scanner->advance($now+501);
-                    $used=$db->get('used');
-                    unset($used['1.1.1.2']);
-                    $db->set('used',$used);
+                    $db->set('job:rotation',[]);
                     foreach ([532,537] as $delta) { $fresh($now+$delta); $scanner->advance($now+$delta); }
                     check($provider->assignments[array_key_last($provider->assignments)]===[55,7],
                         'the waiting test did not start on its own when the reservation ended');

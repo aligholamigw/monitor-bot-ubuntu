@@ -44,17 +44,28 @@ trait FleetFloatVerification
         $db->sql('INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)',['float-verify-input:'.$fid,json_encode($item,JSON_THROW_ON_ERROR)]);
     }
 
-    private function assertFreeTest(array $float,array $used): void
+    private function assertFreeTest(array $float,array $used,bool $manual): bool
     {
         $fid=$float['id'];
         $ip=$float['ip'];
         $reservation=$used[$ip]??null;
         ensureFleet($float['server']===null,'در انتظار آزاد شدن شناور در هتزنر.');
         ensureFleet($float['zone']!=='','در انتظار بازخوانی منطقهٔ شناور از هتزنر.');
-        ensureFleet($reservation===null || $reservation===self::VERIFY_RESERVATION,
-            'در انتظار آزاد شدن رزرو تعویض IP.');
         ensureFleet(!in_array($this->db->get('reviews')[$fid]['stage']??null,['checking','pending','hold'],true),
             'در انتظار پایان بازآزمایی یا آزادسازی قبلی همین IP.');
+        $activeRotation=$this->db->sql("SELECT 1 FROM kv WHERE k GLOB 'job:*'
+            AND (json_extract(v,'$.old')=? OR json_extract(v,'$.new')=?) LIMIT 1",[$ip,$ip])->fetchColumn();
+        ensureFleet($activeRotation===false,'در انتظار پایان تعویض فعال همین IP.');
+        if ($reservation===null || $reservation===self::VERIFY_RESERVATION) { return false; }
+
+        // A completed or closed rotation can leave its owner marker behind. Recheck the
+        // individual allocation before using it, even when the inventory lists it as free.
+        ensureFleet($manual,'در انتظار آزاد شدن رزرو تعویض IP.');
+        $fresh=$this->api->hc('floating_ips/'.$fid)['floating_ip']??[];
+        ensureFleet(($fresh['id']??null)===$fid && ($fresh['ip']??null)===$ip && ($fresh['name']??null)===$float['name']
+            && array_key_exists('server',$fresh) && $fresh['server']===null && ($fresh['blocked']??true)===false,
+            'در انتظار تأیید آزاد بودن همین شناور در هتزنر.');
+        return true;
     }
 
     private function drainVerificationInbox(int $now,int $limit,?array &$inventory): void
@@ -163,10 +174,11 @@ trait FleetFloatVerification
                 'در انتظار پایان عملیات روی همین IP در دور اسکن.');
         }
         $inPlace=$options['inPlace']??null;
+        $reclaim=false;
         if ($inPlace!==null) {
             ensureFleet($inPlace>0 && $f['server']===$inPlace,'تخصیص شناور از زمان درخواست تغییر کرده است.');
         } else {
-            $this->assertFreeTest($f,$used);
+            $reclaim=$this->assertFreeTest($f,$used,!empty($options['manual']));
             $this->api->checkUnused($ip);
         }
         $request=['fid'=>$fid,'ip'=>$ip,'name'=>$f['name'],'zone'=>$f['zone'],'next'=>$now,
@@ -188,6 +200,9 @@ trait FleetFloatVerification
         $db->db->beginTransaction();
         try {
             $this->enqueueVerification($request);
+            if ($reclaim) {
+                $db->event('Hetzner','float-verify-reservation-reclaimed',$ip.' • رزرو قبلی به رزرو بررسی مجدد تبدیل شد.',false);
+            }
             $db->db->commit();
         } catch (Throwable $failure) {
             $db->db->rollBack();
