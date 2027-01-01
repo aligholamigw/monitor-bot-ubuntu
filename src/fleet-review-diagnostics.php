@@ -13,7 +13,7 @@ final class FleetReviewDiagnostics
             'fleet.local_health_error','fleet.outage_probe','fleet.edge_first_health','fleet.edge_first_error','fleet.outage_reload_error',
             'fleet.floating_sync','fleet.floating_sync_error','fleet.reboot_wait',
             'fleet.manual_rotate_pending','fleet.manual_reboot_unknown','fleet.scan_delete_error','fleet.scan_worker','fleet.review_worker',
-            'fleet.server_switch_dns_pending','fleet.retired_socket_drain','fleet.retired_socket_drain_error'],
+            'fleet.server_switch_dns_pending','fleet.retired_socket_drain','fleet.retired_socket_drain_error','fleet.scan_archived'],
         'cdn'=>['cdn.match','cdn.dns_request','cdn.dns_error','cdn.dns_read_error','cdn.emergency_error',
             'cdn.round','cdn.runner_error'],
         'haproxy'=>['fleet.rotation_health','fleet.rotation_health_error','fleet.rotation_restart_error',

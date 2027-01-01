@@ -373,7 +373,7 @@ final class FleetPanel {
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
         if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
-            'float-scan-continue','float-scan-finalize','float-free-delete','float-free-approve'],true)) {
+            'float-scan-continue','float-scan-finalize','float-scan-archive','float-free-delete','float-free-approve'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
@@ -387,6 +387,11 @@ final class FleetPanel {
                     return ['message'=>'بررسی وضعیت عملیات از سر گرفته شد.'];
                 }
                 ensureFleet(($d['confirm']??false)===true,'تأیید اسکن لازم است.');
+                if ($action==='float-scan-archive') {
+                    ensureFleet(is_string($d['batch']??null),'شناسهٔ دور اسکن نامعتبر است.');
+                    $scan->archiveBatch($d['batch'],time());
+                    return ['message'=>'دور قبلی بایگانی شد. اسکن تازه آمادهٔ تنظیم است.'];
+                }
                 if ($action==='float-scan-continue' || $action==='float-scan-finalize') {
                     ensureFleet(is_string($d['batch']??null),'شناسهٔ دور اسکن نامعتبر است.');
                     if ($action==='float-scan-continue') {
@@ -420,7 +425,8 @@ final class FleetPanel {
                 $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
                 $budget=filter_var($d['budget']??$d['count']??0,FILTER_VALIDATE_INT);
                 $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
-                    0,time(),$budget===false?0:$budget,FleetFloatScan::checks($d['checks']??null));
+                    0,time(),$budget===false?0:$budget,FleetFloatScan::checks($d['checks']??null),
+                    ($d['retestFiltered']??false)===true);
                 return ['message'=>'اسکن شناور ثبت شد.'];
             });
         }

@@ -102,6 +102,7 @@ final class FloatScanProvider extends FleetApi
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','parallel-stop','known-deleted','known-not-deleted',
+    'retest-filter-history','archive-held-batch',
     'mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
@@ -146,6 +147,48 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if ($case==='archive-held-batch') {
+                $held=['batch'=>'held-round','stage'=>'hold','resume'=>'batch-delete','endReason'=>'finalized',
+                    'finishRequested'=>true,'identity'=>[7],'nodeName'=>'test','budget'=>2,'built'=>1,'lanes'=>[]];
+                $name='mbscan-'.str_repeat('a',24);
+                $provider->floating[60]=['id'=>60,'ip'=>'1.1.1.60','name'=>$name,'server'=>null,'blocked'=>false];
+                $result=['fid'=>60,'ip'=>'1.1.1.60','name'=>$name,'batch'=>'held-round','answer'=>'review','sid'=>7];
+                $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[60,$now-30,json_encode($result,JSON_THROW_ON_ERROR)]);
+                $db->recordFilteredFloat('prior','1.1.1.2',51,'test','scan',$now-7200);
+                $db->recordFloatDeletion('prior',$now-7000);
+                $db->set('float-scan-requests',[60=>['kind'=>'approve','next'=>$now],70=>['kind'=>'retest','next'=>$now]]);
+                $db->set('used',['1.1.1.60'=>'other']);
+                $db->set('float-scan-capacity',['batch'=>'held-round','slots'=>2]);
+                $db->set('float-scan',array_replace($held,['stage'=>'scanning']));
+                $panel=new FleetPanel($db,$provider);
+                $archive=['batch'=>'held-round','confirm'=>true];
+                try { $panel->run('float-scan-archive',$archive); throw new RuntimeException('active round archived'); }
+                catch (FleetError) {}
+                $db->set('float-scan',$held);
+                check($scanner->view()['run']['canArchive'] && count($scanner->view()['results'])===1,
+                    'held cleanup should expose the archive action');
+                foreach ([['batch'=>'different-round','confirm'=>true],['batch'=>'held-round','confirm'=>false]] as $invalid) {
+                    try { $panel->run('float-scan-archive',$invalid); throw new RuntimeException('invalid archive accepted'); }
+                    catch (FleetError) {}
+                }
+                $panel->run('float-scan-archive',$archive);
+                check(!$db->get('float-scan') && !$scanner->view()['results']
+                    && $db->get('float-scan-archive:held-round')['run']===$held
+                    && array_keys($db->get('float-scan-archive:held-round')['requests'])===[60]
+                    && array_keys($db->get('float-scan-requests'))===[70] && !$db->get('float-scan-capacity'),
+                    'archive must clear the visible round and isolate only its unstarted requests');
+                check((int)$db->sql('SELECT COUNT(*) FROM float_scan_results')->fetchColumn()===1
+                    && (int)$db->sql('SELECT COUNT(*) FROM float_filter_history')->fetchColumn()===1
+                    && $db->get('used')===['1.1.1.60'=>'other'] && isset($provider->floating[60]) && !$provider->steps,
+                    'archive must retain IP history, ownership reservations and cloud resources');
+                try { $scanner->request(60,'retest',$now); throw new RuntimeException('old card reopened an archived round'); }
+                catch (FleetError) {}
+                $panel->run('float-scan-start',['id'=>'x','entry'=>array_key_first($entries),'loc'=>'fsn1',
+                    'count'=>1,'budget'=>1,'retestFiltered'=>true,'confirm'=>true]);
+                check(!empty($db->get('float-scan')['retestFiltered']) && !$scanner->view()['results'],
+                    'archival should permit a fresh round with the requested policy');
+                return;
+            }
             if (in_array($case,['automatic-direct','alternate-direct','explicit-edge','only-edge-available','history-direct',
                 'new-scan-direct','retired-edge-direct','retired-edge-audit','batch-retest-direct'],true)) {
                 $cfg['nodes']['x']['edge']=true;
@@ -766,15 +809,15 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
             $goal=in_array($case,['two-monitors','parallel-stop','manual-finish'],true)?2:1;
             $budget=in_array($case,['target-with-red','first-hour','live-fallback','unknown','known-deleted','two-monitors',
                 'mixed-approve','mixed-retest','stop-continue','manual-finish','manual-finish-active'],true)?3:$goal;
-            if (in_array($case,['known-deleted','known-not-deleted'],true)) {
+            if (in_array($case,['known-deleted','known-not-deleted','retest-filter-history'],true)) {
                 $db->recordFilteredFloat('prior','1.1.1.2',51,'test','review',$now-7200);
-                if ($case==='known-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
+                if ($case!=='known-not-deleted') { $db->recordFloatDeletion('prior',$now-7000); }
             }
             if ($case==='manual-finish') {
                 $old=['fid'=>44,'batch'=>'older-batch','ip'=>'1.1.1.44','answer'=>'red'];
                 $db->sql('INSERT INTO float_scan_results VALUES(?,?,?)',[44,$now-500,json_encode($old,JSON_THROW_ON_ERROR)]);
             }
-            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,$budget);
+            $scanner->start('x',array_key_first($entries),'fsn1',$goal,0,$now,$budget,null,$case==='retest-filter-history');
             check($scanner->view()['results']===[],'new scan included results from another round');
             if ($case==='no-live-capacity') { $live->liveOverrides['used_last_hour']=50; }
             if ($case==='live-fallback') {
@@ -860,6 +903,15 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 foreach ([150,158,166,174,182] as $delay) { $advance($now+$delay); }
                 check($scanner->view()['run']['deleted']===1 && !isset($provider->floating[55]),
                     'explicit cleanup did not remove the history match');
+                return;
+            }
+            if ($case==='retest-filter-history') {
+                $fresh($now+55);
+                step($app,$live,$now+55);
+                check($provider->steps===['create','assign','attach'] && count($live->liveRequests)===1
+                    && str_contains($live->jobs['job-1']['_source'],'@1.1.1.2:2053')
+                    && (int)$db->sql('SELECT deleted_at FROM float_filter_history WHERE evidence_id=?',['prior'])->fetchColumn()>0,
+                    'the historical red address should reach a real Live request without deleting its old evidence');
                 return;
             }
             check($provider->steps===['create','assign','attach'],'incorrect provisioning sequence');

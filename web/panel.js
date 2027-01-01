@@ -484,7 +484,7 @@ function floatScanCard() {
     active && run.finishRequested && run.stage!=='hold'?'در حال تکمیل':
     active && run.stopRequested && run.stage!=='hold'?'در حال توقف':stage[run.stage]||run.stage;
   const status=run.stage && showRun?'<div class="scan-float-status"><div><strong>'+esc(run.nodeName)+' · '+ltr(run.loc)+'</strong>'+
-    '<small>'+counts+'</small></div>'+
+    '<small>'+counts+'</small>'+(run.retestFiltered?'<small>بازآزمایی سابقهٔ فیلتر فعال است</small>':'')+'</div>'+
     '<div class="scan-state">'+tag(statusName,run.stage==='hold'?'bad':active||run.endReason==='stopped'?'warn':'good')+clock+'</div>'+
     '<progress max="'+(run.goal||run.total)+'" value="'+(run.goal?run.green:run.done)+'" aria-label="پیشرفت اسکن شناور"></progress>'+
     (run.endReason?'<small class="scan-float-finish">'+(run.endReason==='finalized' && active?'در حال انتقال سالم‌ها و پاک‌سازی':esc(reasons[run.endReason]))+
@@ -545,7 +545,8 @@ function floatScanCard() {
   const actions=(active && !run.endReason && !run.stopRequested && !run.finishRequested?btn('توقف','float-scan-stop'):'')+
     (run.canContinue?btn('ادامهٔ اسکن','float-scan-continue',run.batch,'primary'):'')+
     (run.canFinish?btn('پایان و پاک‌سازی','float-scan-finalize',run.batch,'danger'):'')+
-    (!active?btn('اسکن جدید','float-scan-open','',run.canContinue?'':'primary'):'')+
+    (run.canArchive && showRun?btn('بایگانی و اسکن جدید','float-scan-archive',run.batch,run.canContinue?'':'primary'):
+      !active?btn('اسکن جدید','float-scan-open','','primary'):'')+
     (run.stage==='hold'?btn('بررسی دوبارهٔ عملیات','float-scan-resume'):'');
   return card('اسکن شناور',status+(active && quotas?'<div class="scan-quota" aria-label="سهمیهٔ مانیتورینگ">'+quotas+'</div>':'')+legend+
     rows+navigation,actions);
@@ -572,7 +573,9 @@ function floatScanForm(options) {
     '<div id="float-scan-target"></div><div class="fields">'+
     '<label>هدف IP سالم<input name="count" type="number" min="1" max="'+slots+'" value="1" required></label>'+
     '<label>سقف ساخت<input name="budget" type="number" min="1" max="'+slots+'" value="'+Math.min(20,slots)+'" required></label></div>'+
-    floatCheckFields(['upload'])+'<p class="tip">'+num(slots)+' جای خالی از سقف ۱۰۰. اتصال و گزینه‌های انتخابی در یک دور بررسی می‌شوند. با ظرفیت آزاد هر دو مانیتورینگ، دو IP هم‌زمان بررسی می‌شوند.</p>'+
+    floatCheckFields(['upload'])+'<label class="host-checkbox"><input type="checkbox" name="retestFiltered">'+
+    'بازآزمایی IPهای دارای سابقهٔ فیلتر</label>'+
+    '<p class="tip">'+num(slots)+' جای خالی از سقف ۱۰۰. اتصال و گزینه‌های انتخابی در یک دور بررسی می‌شوند. با ظرفیت آزاد هر دو مانیتورینگ، دو IP هم‌زمان بررسی می‌شوند.</p>'+
     '<div class="actions"><button class="primary">بررسی و شروع</button>'+btn('انصراف','close')+'</div></form>');
   const form=$('#float-scan-form');
   form.elements.count.oninput=()=>{ form.elements.budget.min=form.elements.count.value||1; };
@@ -1323,6 +1326,13 @@ document.addEventListener('click', (e) => {
       case 'float-scan-open':
         floatScanForm(await api('float-scan-options'));
         break;
+      case 'float-scan-archive':
+        if (confirm('دور فعلی بایگانی شود؟ نتایج در دیتابیس می‌مانند. درخواست‌های شروع‌نشدهٔ همین دور بسته می‌شوند و IPهای موجود در حساب هتزنر باقی می‌مانند.')) {
+          floatScanOffset=0;
+          await act(op,{batch:id,confirm:true});
+          floatScanForm(await api('float-scan-options'));
+        }
+        break;
       case 'float-rotate-preview': {
         floatRotateDialog(id,await api(op,{id}));
         break;
@@ -1675,7 +1685,7 @@ document.addEventListener('submit', (e) => {
       if (confirm('برای رسیدن به '+d.count+' IP سالم، حداکثر '+d.budget+' شناور هزینه‌دار در '+d.loc+
         ' ساخته شود؟ بعد از رسیدن به هدف یا نزدیک شدن به پایان ساعت اول، فقط IPهای قرمزِ تأییدشدهٔ همین دور حذف می‌شوند.')) {
         floatScanOffset=0;
-        await act('float-scan-start',{...d,checks,confirm:true});
+        await act('float-scan-start',{...d,checks,retestFiltered:formData.has('retestFiltered'),confirm:true});
       }
       return;
     }

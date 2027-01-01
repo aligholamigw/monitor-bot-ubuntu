@@ -75,9 +75,10 @@ final class FleetFloatScan
         }
         $visible=array_intersect_key($run,array_flip(['stage','nodeName','loc','remaining','total','done','next','error','batch',
             'retest','goal','green','red','review','unknown','skipped','budget','built','endReason','published','deleted',
-            'windowEnds','stopRequested','finishRequested','checks']));
+            'windowEnds','stopRequested','finishRequested','checks','retestFiltered']));
         if ($visibleStage!==null) { $visible['stage']=$visibleStage; }
         $visible['canContinue']=self::canContinue($run);
+        $visible['canArchive']=self::canArchive($run);
         $visible['continueFreshWindow']=$visible['canContinue'] && self::nearEnd($run,time());
         $requests=$this->db->get('float-scan-requests');
         $verification=$this->verificationView();
@@ -167,7 +168,8 @@ final class FleetFloatScan
         return null;
     }
 
-    public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now,?int $budget=null,?array $checks=null): void
+    public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now,?int $budget=null,
+        ?array $checks=null,bool $retestFiltered=false): void
     {
         $previous=$this->db->get('float-scan');
         ensureFleet(!isset($previous['stage']) || $previous['stage']==='done','ابتدا اسکن جاری را تکمیل کنید.');
@@ -209,7 +211,7 @@ final class FleetFloatScan
                 'سقف ساخت باید حداقل برابر هدف و در ظرفیت آزاد حساب باشد. ظرفیت آزاد فعلی '.$available.' است.');
             $run=array_replace($run,['batch'=>bin2hex(random_bytes(12)),'goal'=>$count,'budget'=>$budget,'total'=>$budget,
                 'remaining'=>$budget,'built'=>0,'green'=>0,'red'=>0,'published'=>0,'deleted'=>0,'greenIds'=>[],'redIds'=>[],
-                'firstHour'=>true,'stage'=>'scanning','lanes'=>[],'unknown'=>0,'review'=>0,'skipped'=>0]);
+                'firstHour'=>true,'stage'=>'scanning','lanes'=>[],'unknown'=>0,'review'=>0,'skipped'=>0,'retestFiltered'=>$retestFiltered]);
         }
         $this->save($run);
     }
@@ -240,6 +242,8 @@ final class FleetFloatScan
         $item=$this->result($fid);
         $run=$this->db->get('float-scan');
         $requests=$this->db->get('float-scan-requests');
+        ensureFleet(!isset($item['batch']) || !$this->db->get('float-scan-archive:'.$item['batch']),
+            'این دور بایگانی شده است. برای بررسی دوباره از فهرست IPهای آزاد استفاده کنید.');
         ensureFleet(empty($run['finishRequested']) || !isset($item['batch']) || ($run['batch']??null)!==$item['batch'],
             'پاک‌سازی این دور تأیید شده است و درخواست تازه ثبت نمی‌شود.');
         ensureFleet($testedAt===null || ($item['testedAt']??null)===$testedAt,
@@ -363,6 +367,38 @@ final class FleetFloatScan
     {
         return ($run['stage']??null)==='done' && ($run['endReason']??null)==='stopped' && isset($run['batch'],$run['budget'])
             && $run['built']<$run['budget'] && $run['green']<$run['goal'] && empty($run['finishRequested']);
+    }
+
+    private static function canArchive(array $run): bool
+    {
+        return !empty($run['batch']) && in_array($run['stage'],['done','hold'],true) && empty($run['lanes']);
+    }
+
+    public function archiveBatch(string $batch,int $now): void
+    {
+        $run=$this->selectedBatch($batch);
+        ensureFleet(self::canArchive($run),'برای بایگانی، ابتدا عملیات فعال این دور باید پایان یابد.');
+        $db=$this->db;
+        $requests=$db->get('float-scan-requests');
+        $archived=[];
+        foreach ($requests as $fid=>$request) {
+            if (($this->result((int)$fid)['batch']??null)!==$batch) { continue; }
+            $archived[$fid]=$request;
+            unset($requests[$fid]);
+        }
+        $db->db->beginTransaction();
+        try {
+            $db->set('float-scan-archive:'.$batch,['at'=>$now,'run'=>$run,'requests'=>$archived]);
+            $db->set('float-scan-requests',$requests);
+            $db->set('float-scan-capacity',[]);
+            $db->set('float-scan',[]);
+            $db->db->commit();
+        } catch (Throwable $error) {
+            $db->db->rollBack();
+            throw $error;
+        }
+        Diagnostics::write($db->base,'fleet.scan_archived',['node'=>$run['nodeName']??null,'stage'=>$run['stage'],
+            'built'=>$run['built']??null]);
     }
 
     private function canFinish(array $run): bool
@@ -740,9 +776,10 @@ final class FleetFloatScan
         $run['ip']=$f['ip'];
         $created=is_string($f['created']??null)?strtotime($f['created']):false;
         if ($created!==false && $created>0) { $run['createdAt']=min($run['createdAt']??$now,$created); }
-        $prior=$this->db->sql('SELECT detected_at FROM float_filter_history WHERE ip=? AND deleted_at IS NOT NULL
-            ORDER BY deleted_at DESC LIMIT 1',[$run['ip']])->fetchColumn();
-        if ($prior!==false && isset($run['batch'])) {
+        $prior=isset($run['batch']) && empty($run['retestFiltered'])?$this->db->sql(
+            'SELECT detected_at FROM float_filter_history WHERE ip=? AND deleted_at IS NOT NULL
+            ORDER BY deleted_at DESC LIMIT 1',[$run['ip']])->fetchColumn():false;
+        if ($prior!==false) {
             // Keep this new allocation until batch cleanup so the provider cannot reissue it in this batch.
             $this->floating($run,[],true);
             $run['answer']='red';
