@@ -153,8 +153,8 @@ final class FleetFloatScan
         if ($manual && !empty($db->get('pg:'.$run['node'])['job'])) { return null; }
         $matched=(new FleetReview($db,new FleetApi($cfg,$db->base)))
             ->matched($link,$node,$state,$now,empty($run['inPlace']),$manual);
-        if ($manual && isset($run['manualCheck']) && (($state['ip']??null)!==$run['manualCheck'][0]
-            || !$matched || hash('sha256',$matched['source'])!==$run['manualCheck'][1])) { return null; }
+        $digest=$run['manualSourceDigest']??$run['manualCheck'][1]??null;
+        if ($manual && $digest!==null && (!$matched || hash('sha256',$matched['source'])!==$digest)) { return null; }
         return $matched;
     }
 
@@ -177,13 +177,8 @@ final class FleetFloatScan
         ensureFleet($matched!==null,'کانفیگ انتخابی، IP فعلی و سلامت تازهٔ سرور تست باید در مانیتورینگ تأیید شوند.');
         $checked=[];
         if ($manual) {
-            $active=$this->db->get('state:'.$nodeId)['ip'];
-            $record=$this->api->record($node);
-            $assigned=array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']);
-            ensureFleet($record['content']===$active && ($active===$server['ip'] || in_array($active,array_column($assigned,'ip'),true)),
-                'DNS و مالکیت IP کانفیگ روی سرور انتخابی تأیید نشد.');
-            $target['manualCheck']=[$active,hash('sha256',$matched['source'])];
-            $checked=[$server['ip'],$record['id']??null,...$target['manualCheck']];
+            $target['manualSourceDigest']=hash('sha256',$matched['source']);
+            $checked=[$server['ip'],$target['manualSourceDigest']];
             ensureFleet($target['prefix']!=='','پیشوند مخزن شناور را تنظیم کنید.');
         }
         $this->api->ssh($node,$server);
@@ -201,7 +196,7 @@ final class FleetFloatScan
             'token'=>$token,'entry'=>$entry,'location'=>$location,'checked'=>$checked,
             'revision'=>$this->api->cfg['revision'],'expires'=>$now+self::MANUAL_PROBE_TTL,
         ]);
-        return ['probe'=>$token,'message'=>'SSH، مالکیت IP و کانفیگ انتخابی تأیید شدند.'];
+        return ['probe'=>$token,'message'=>'اتصال SSH و تطابق کانفیگ با مانیتورینگ تأیید شدند.'];
     }
 
     public static function intent(FleetStore $db,int $now,array $usedTickets=[]): ?array
@@ -248,7 +243,7 @@ final class FleetFloatScan
         } else {
             [$target,$checked]=$this->namedTarget($nodeId,$entry,$zone,$inventory,$now,$manualProbe!==null);
             if ($manualProbe!==null) {
-                ensureFleet($checked===$probe['checked'],'IP، DNS یا کانفیگ عوض شده است. اتصال را دوباره بررسی کنید.');
+                ensureFleet($checked===$probe['checked'],'IP اصلی سرور یا کانفیگ عوض شده است. اتصال را دوباره بررسی کنید.');
             }
         }
         $run=$target+['stage'=>'ready','loc'=>$location,
@@ -825,9 +820,12 @@ final class FleetFloatScan
     {
         ensureFleet(self::source($this->db,$run,$now)!==null,'در انتظار کانفیگ منطبق و وضعیت سالم سرور تست هستیم.');
         $server??=$this->api->server($node,$this->api->inventory());
-        $active=$this->db->get('state:'.$run['node'])['ip']??'';
-        ensureFleet($this->api->record($node)['content']===$active && $server['zone']===$run['zone']
-            && $this->api->cfg['prefix']===$run['prefix'],'DNS، منطقه یا پیشوند مخزن تغییر کرده است.');
+        if (!self::manualTarget($run)) {
+            $active=$this->db->get('state:'.$run['node'])['ip']??'';
+            ensureFleet($this->api->record($node)['content']===$active,'DNS سرور تست تغییر کرده است.');
+        }
+        ensureFleet($server['zone']===$run['zone'] && $this->api->cfg['prefix']===$run['prefix'],
+            'منطقهٔ شبکه یا پیشوند مخزن تغییر کرده است.');
     }
 
     private function findCreated(array &$run,int $now): void

@@ -106,7 +106,7 @@ final class FloatScanProvider extends FleetApi
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','parallel-stop','known-deleted','known-not-deleted',
-    'retest-filter-history','archive-held-batch','paused-manual-scan',
+    'retest-filter-history','archive-held-batch','paused-manual-scan','manual-scan-dns-protection',
     'mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
@@ -136,10 +136,12 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         $entries=FleetCatalog::parse('vless://fixture@relay.example.org:2053?type=ws&host=origin.example.org#Region','p1');
         $db->set('subscription:p1',$db->seal(['entries'=>$entries,'at'=>time()]));
         $now=time();
-        $fresh=function(int $t) use ($db): void {
-            $db->set('state:x',['at'=>$t,'ip'=>'1.1.1.1','signal'=>'healthy']);
+        $manual=in_array($case,['paused-manual-scan','manual-scan-dns-protection'],true);
+        $monitorIp=$manual?'1.1.1.9':'1.1.1.1';
+        $fresh=function(int $t) use ($db,$monitorIp): void {
+            $db->set('state:x',['at'=>$t,'ip'=>$monitorIp,'signal'=>'healthy']);
             $db->set('feed:p1',['data'=>['now'=>$t,'sources'=>[['id'=>1,'enabled'=>true]],
-                'configs'=>[['address'=>'relay.example.org','port'=>2053,'name'=>'Region','source_id'=>1,'enabled'=>true,'entry_ip'=>'1.1.1.1']]]]);
+                'configs'=>[['address'=>'relay.example.org','port'=>2053,'name'=>'Region','source_id'=>1,'enabled'=>true,'entry_ip'=>$monitorIp]]]]);
         };
         $advance=function(int $t) use ($fresh,$scanner,$app,$live): void {
             $fresh($t);
@@ -151,7 +153,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
-            if ($case==='paused-manual-scan') {
+            if ($manual) {
                 $cfg=$db->settings();
                 $cfg['nodes']['x']['mode']='paused';
                 $db->saveSettings($cfg);
@@ -163,6 +165,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     try { $panel->run('float-scan-start',$unverified); throw new RuntimeException('paused node accepted without a check'); }
                     catch (FleetError) {}
                 }
+                $provider->records['relay.example.org']=['id'=>'test-record','content'=>$monitorIp];
                 $provider->failSsh=true;
                 try { $panel->run('float-scan-probe',$choice); throw new RuntimeException('unreachable SSH accepted'); }
                 catch (FleetError) {}
@@ -172,18 +175,24 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                 $start+=['selection'=>'manual','probe'=>$probe];
                 try { $panel->run('float-scan-start',array_replace($start,['loc'=>'ash'])); throw new RuntimeException('changed selection accepted'); }
                 catch (FleetError) {}
-                $provider->records['relay.example.org']=['id'=>'test-record','content'=>'1.1.1.9'];
-                try { $panel->run('float-scan-start',$start); throw new RuntimeException('changed DNS accepted'); }
-                catch (FleetError) {}
-                unset($provider->records['relay.example.org']);
+                $provider->records['relay.example.org']['content']='1.1.1.10';
                 $panel->run('float-scan-start',$start);
                 check(!$db->get('float-scan-probe:x') && $db->settings()['nodes']['x']['mode']==='paused',
                     'manual selection should consume its check and preserve the paused mode');
-                foreach ([4,20,36,52,64,76,84,92,100,108] as $delay) { $advance($now+$delay); }
+                foreach ([4,20,36,52,64] as $delay) { $advance($now+$delay); }
+                if ($case==='manual-scan-dns-protection') {
+                    $provider->records['relay.example.org']['content']='1.1.1.2';
+                    foreach ([76,84,92,100,108] as $delay) { $advance($now+$delay); }
+                    check(count($live->liveRequests)===1 && $provider->floating[55]['server']===7
+                        && !array_intersect(['unassign','delete','rename'],$provider->steps),
+                        'a manual candidate that starts serving DNS must not be detached or deleted');
+                    return;
+                }
+                foreach ([76,84,92,100,108] as $delay) { $advance($now+$delay); }
                 check(count($live->liveRequests)===1 && str_contains($live->jobs['job-1']['_source'],'@1.1.1.2:2053')
                     && in_array('attach',$provider->steps,true) && in_array('rename',$provider->steps,true) && !$provider->dnsChanges
                     && $db->settings()['nodes']['x']['mode']==='paused',
-                    'the explicit paused target should complete Live and publish its healthy temporary IP without changing DNS');
+                    'the manual scan should publish its healthy candidate even when the domain points to another address');
                 return;
             }
             if ($case==='archive-held-batch') {
