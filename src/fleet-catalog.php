@@ -107,7 +107,7 @@ final class FleetCatalog
         return $body;
     }
 
-    public function view(): array
+    public function view(bool $includeUnmatched=false): array
     {
         $subscriptions=$entries=[];
         foreach (['p1','p2'] as $p) {
@@ -121,8 +121,8 @@ final class FleetCatalog
                 if (!is_array($item) || !is_string($item['id']??null) || !is_string($item['host']??null)
                     || !is_int($item['port']??null)) { continue; }
                 $monitor=self::matchEntry($item,$active);
-                if (!$monitor) { continue; }
-                $subscriptions[$p]['matched']++;
+                if (!$monitor && !$includeUnmatched) { continue; }
+                if ($monitor) { $subscriptions[$p]['matched']++; }
                 $entries[]=['id'=>$item['id'],'panel'=>$p,'host'=>$item['host'],'port'=>$item['port'],
                     'name'=>is_string($item['name']??null)?$item['name']:'',
                     'monitor'=>$monitor];

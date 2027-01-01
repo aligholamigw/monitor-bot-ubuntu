@@ -10,7 +10,7 @@ $nextTask=0;
 while (true) {
     $started=microtime(true);
     try {
-        $automation->run(function() use ($db,$base,$automation,&$nextTask) {
+        $ran=$automation->run(function() use ($db,$base,$automation,&$nextTask) {
             $db->locked(function() use ($db,$base,$automation,&$nextTask) {
                 $config=$db->settings();
                 $engine=new FleetEngine($db,new FleetApi($config,FleetStore::applyCdn($base,$config)),$automation);
@@ -31,7 +31,15 @@ while (true) {
                     }
                 }
             });
+            return true;
         });
+        if (!$ran && FleetFloatScan::pausedBatch($db)) {
+            $db->locked(function() use ($db,$base) {
+                $config=$db->settings();
+                $scan=new FleetFloatScan($db,new FleetApi($config,FleetStore::applyCdn($base,$config)));
+                $scan->advanceWhilePaused(time());
+            });
+        }
     } catch (FleetError) {
         // The regular worker or dashboard is in the middle of a server operation.
     }

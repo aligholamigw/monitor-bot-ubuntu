@@ -123,7 +123,8 @@ class FleetApi {
         $servers=[]; $floats=[];
         foreach($this->listing('servers') as $s) {
             $servers[]=['id'=>(int)$s['id'],'name'=>$s['name'],'ip'=>$s['public_net']['ipv4']['ip']??'',
-                'zone'=>$s['location']['network_zone']??$s['datacenter']['location']['network_zone']??'','status'=>$s['status']];
+                'zone'=>$s['location']['network_zone']??$s['datacenter']['location']['network_zone']??'',
+                'location'=>$s['location']['name']??$s['datacenter']['location']['name']??'','status'=>$s['status']];
         }
         foreach($this->listing('floating_ips') as $f) {
             if (($f['type']??'')!=='ipv4' || !App::publicIPv4($f['ip'])) { continue; }
@@ -264,6 +265,18 @@ class FleetApi {
             }
         }
         return ['removed'=>$deleted,'present'=>array_values(array_unique($present))];
+    }
+    public function removeScanFloating(array $node,array $server,string $ip): void {
+        ensureFleet($node['user']==='root' && App::publicIPv4($ip) && $ip!==$server['ip'],'آدرس موقت اسکن معتبر نیست.');
+        $script="set -eu\ndev=".$node['iface']."\nip=".$ip."\n"
+            . <<<'SH'
+if ip -4 -o addr show dev "$dev" | grep -Fq " $ip/32 "; then
+    ip addr del "$ip/32" dev "$dev"
+fi
+addresses=$(ip -4 -o addr show)
+if printf '%s\n' "$addresses" | grep -Fq " $ip/"; then exit 26; fi
+SH;
+        $this->runSsh($node,$server,null,false,[],false,$script,false,'remove_scan_ip');
     }
     private function runSsh(array $n,array $s,?string $ip,bool $restart,array $ips=[],bool $boot=false,
         ?string $bootPlan=null,bool $health=false,string $scriptOperation='persist_floating',?string $restartIp=null): bool|string

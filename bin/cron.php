@@ -35,12 +35,13 @@ try {
                             'scan_paused'=>$state['scan']['paused'],'manual_paused'=>$state['manual']['paused']]);
                     }
                 }
-                if (!$observeOnly && !$automation->paused()) { $app->liveStep(time()); }
+                $manual=$observeOnly && isset($config['fleet_key']) && FleetFloatScan::pausedBatch(new FleetStore($config));
+                if ($manual || (!$observeOnly && !$automation->paused())) { $app->liveStep(time(),$observeOnly); }
                 if ($observeOnly || $automation->paused()) { $app->save(); }
                 else { $app->flush(); }
-                return true;
+                return !$observeOnly || $manual;
             };
-            if (!$automation->run(fn()=>$run(false))) { $run(true); break; }
+            if (!$automation->run(fn()=>$run(false)) && !$run(true)) { break; }
         } catch (Throwable $e) {
             if ($e->getMessage() !== 'BUSY') { throw $e; }
         }

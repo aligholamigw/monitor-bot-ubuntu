@@ -310,6 +310,7 @@ final class FleetPanel {
             $automation=new AutomationPause($base['data_dir']);
             if ($action==='automation-status') { return ['automation'=>$automation->status()]; }
             ensureFleet(is_bool($d['paused']??null),'وضعیت عملیات خودکار معتبر نیست.');
+            if ($automation->paused()!==$d['paused']) { $db->set('float-scan-pause-allow',null); }
             $automation->setPaused($d['paused']);
             $status=$automation->status();
             $message=match($status) {
@@ -384,7 +385,14 @@ final class FleetPanel {
         }
         if ($action==='float-scan-options') {
             $catalog=new FleetCatalog($db);
-            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$api->inventory()['servers'],
+            $servers=$api->inventory()['servers'];
+            $registered=array_column($c['nodes'],null,'serverId');
+            foreach ($servers as &$server) {
+                $server['savedSsh']=FleetFloatScan::hasScanSsh($registered[$server['id']]??[]);
+                $server['mode']=$registered[$server['id']]['mode']??null;
+            }
+            unset($server);
+            return $catalog->view(true)+['locations'=>$api->floatingLocations(),'servers'=>$servers,
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
         if (in_array($action,['float-scan-start','float-scan-probe','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
@@ -395,7 +403,7 @@ final class FleetPanel {
                 if ($action==='float-scan-probe') {
                     ensureFleet(($d['revision']??null)===$c['revision'] && is_string($d['entry']??null)
                         && is_string($d['loc']??null),'تنظیمات یا انتخاب سرور تغییر کرده است. فرم را دوباره باز کنید.');
-                    return $scan->probeManual($id,$d['entry'],$d['loc'],time());
+                    return $scan->probeManual($id,$d['entry'],$d['loc'],time(),is_array($d['ssh']??null)?$d['ssh']:[]);
                 }
                 if ($action==='float-scan-stop') {
                     ensureFleet(!isset($d['batch']) || is_string($d['batch']),'شناسهٔ دور اسکن نامعتبر است.');
@@ -404,6 +412,7 @@ final class FleetPanel {
                 }
                 if ($action==='float-scan-resume') {
                     $scan->resume(time());
+                    $scan->allowWhilePaused();
                     return ['message'=>'بررسی وضعیت عملیات از سر گرفته شد.'];
                 }
                 ensureFleet(($d['confirm']??false)===true,'تأیید اسکن لازم است.');
@@ -416,9 +425,11 @@ final class FleetPanel {
                     ensureFleet(is_string($d['batch']??null),'شناسهٔ دور اسکن نامعتبر است.');
                     if ($action==='float-scan-continue') {
                         $scan->continueBatch($d['batch'],time());
+                        $scan->allowWhilePaused();
                         return ['message'=>'همین دور با سقف باقی‌مانده ادامه پیدا می‌کند.'];
                     }
                     $scan->finalize($d['batch'],time());
+                    $scan->allowWhilePaused();
                     return ['message'=>'تکمیل دور ثبت شد. بعد از انتقال سالم‌ها، IPهای ردشده و تأییدنشدهٔ همین دور حذف می‌شوند.'];
                 }
                 if ($action==='float-free-delete' || $action==='float-free-approve') {
@@ -448,7 +459,7 @@ final class FleetPanel {
                 ensureFleet(!$manual || (is_string($d['probe']??null) && $d['probe']!==''),'ابتدا اتصال سرور را بررسی کنید.');
                 $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
                     0,time(),$budget===false?0:$budget,FleetFloatScan::checks($d['checks']??null),
-                    ($d['retestFiltered']??false)===true,$manual?$d['probe']:null);
+                    ($d['retestFiltered']??false)===true,$manual?$d['probe']:null,is_array($d['ssh']??null)?$d['ssh']:[]);
                 return ['message'=>'اسکن شناور ثبت شد.'];
             });
         }

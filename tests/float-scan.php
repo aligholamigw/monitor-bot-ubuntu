@@ -16,6 +16,7 @@ final class FloatScanProvider extends FleetApi
     public bool $failDeleteOnce=false;
     public bool $failSsh=false;
     public int $existingCount=10;
+    public string $allocationLocation='fsn1';
     private int $nextId=55;
 
     public function inventory(): array
@@ -46,11 +47,11 @@ final class FloatScanProvider extends FleetApi
     public function hc(string $path,?array $body=null): array {
         if ($path==='floating_ips' && $body!==null) {
             $this->steps[]='create';
-            check($body['home_location']==='fsn1' && FleetFloatScan::isTemporary($body['name']),'wrong paid allocation');
+            check($body['home_location']===$this->allocationLocation && FleetFloatScan::isTemporary($body['name']),'wrong paid allocation');
             if ($this->lostBeforeCreate) { throw new FleetError('timeout'); }
             $id=$this->nextId++;
             $this->floating[$id]=['name'=>$body['name'],'id'=>$id,'ip'=>'1.1.1.'.($id-53),'type'=>'ipv4','server'=>null,
-                'home_location'=>['name'=>'fsn1'],'blocked'=>false,'protection'=>['delete'=>false]];
+                'home_location'=>['name'=>$this->allocationLocation],'blocked'=>false,'protection'=>['delete'=>false]];
             if ($this->loseCreateResponse) { throw new FleetError('response lost'); }
             return ['floating_ip'=>$this->floating[$id]];
         }
@@ -97,6 +98,11 @@ final class FloatScanProvider extends FleetApi
         $this->steps[]='cleanup';
         return ['present'=>[],'removed'=>$remove];
     }
+    public function removeScanFloating(array $node,array $server,string $ip): void {
+        $item=array_column($this->floating,null,'ip')[$ip]??null;
+        check($item && $item['server']===null && $node['serverId']===$server['id'],'manual cleanup crossed its target');
+        $this->steps[]='temporary-cleanup';
+    }
     public function renameFloating(int $id,string $name): void {
         check(isset($this->floating[$id]) && $this->floating[$id]['server']===null && str_starts_with($name,'Monitor-'),'early pool publication');
         $this->steps[]='rename';
@@ -106,7 +112,7 @@ final class FloatScanProvider extends FleetApi
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','parallel-stop','known-deleted','known-not-deleted',
-    'retest-filter-history','archive-held-batch','paused-manual-scan','manual-scan-dns-protection',
+    'retest-filter-history','archive-held-batch','paused-manual-scan','manual-scan-dns-protection','unregistered-us-during-global-pause',
     'mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
@@ -153,6 +159,52 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if ($case==='unregistered-us-during-global-pause') {
+                $provider->additionalServers=[
+                    ['id'=>18,'name'=>'virginia','ip'=>'8.8.4.4','zone'=>'us','location'=>'ash','status'=>'running'],
+                    ['id'=>19,'name'=>'offline-us','ip'=>'8.8.8.8','zone'=>'us','location'=>'ash','status'=>'off'],
+                ];
+                $provider->allocationLocation='ash';
+                $unmatched=FleetCatalog::parse('vless://private-fixture@manual.example.org:8443?type=ws&host=manual.example.org#USA','p2');
+                $db->set('subscription:p2',$db->seal(['entries'=>$unmatched,'at'=>$now]));
+                $panel=new FleetPanel($db,$provider);
+                $panel->run('automation-set',['paused'=>true]);
+                $options=$panel->run('float-scan-options',[]);
+                check(array_column($options['servers'],'id')===[7,18,19] && !$options['servers'][1]['savedSsh']
+                    && in_array(array_key_first($unmatched),array_column($options['entries'],'id'),true),'manual options excluded cloud hosts or unmatched subscription entries');
+                $choice=['id'=>'hc:18','entry'=>array_key_first($unmatched),'loc'=>'ash','revision'=>$provider->cfg['revision'],
+                    'ssh'=>['auth'=>'password','password'=>'fixture-password','hostKey'=>'ssh-ed25519 '.str_repeat('A',68).' test','port'=>22,'iface'=>'eth0']];
+                foreach ([array_replace($choice,['loc'=>'fsn1']),array_replace($choice,['id'=>'hc:19'])] as $invalid) {
+                    try { $panel->run('float-scan-probe',$invalid); throw new RuntimeException('invalid cloud target accepted'); }
+                    catch (FleetError) {}
+                }
+                $probe=$panel->run('float-scan-probe',$choice)['probe'];
+                $start=$choice+['count'=>1,'budget'=>1,'confirm'=>true,'selection'=>'manual','probe'=>$probe];
+                $panel->run('float-scan-start',$start);
+                $run=FleetFloatScan::pausedBatch($db);
+                check($run['identity'][0]===18 && !str_contains(json_encode($run),'fixture-password')
+                    && !str_contains(json_encode($db->get('float-scan-ssh:'.$run['batch'])),'fixture-password'),'only this manual batch should be authorized and its SSH secret encrypted');
+                $app->state['pool']['8.8.8.8']=['status'=>'queued'];
+                $app->state['manual']['paused']=false;
+                for ($delay=4;$delay<=180;$delay+=8) {
+                    if (isset($live->jobs['job-1'])) {
+                        foreach ($live->jobs['job-1']['results'] as &$result) { $result['config']['port']=8443; }
+                        unset($result);
+                    }
+                    $live->liveNow=$now+$delay;
+                    $app->liveStep($now+$delay,true);
+                    $scanner->advanceWhilePaused($now+$delay);
+                }
+                check($provider->steps===['create','assign','attach','unassign','temporary-cleanup','rename']
+                    && $provider->assignments===[[55,18]] && !$provider->dnsChanges && count($live->liveRequests)===1
+                    && str_contains($live->jobs['job-1']['_source'],'@1.1.1.2:8443?type=ws&host=manual.example.org')
+                    && ($app->state['pool']['8.8.8.8']['status']??null)==='queued',
+                    'the US scan did not complete in pause or touched an unrelated automatic queue');
+                $panel->run('automation-set',['paused'=>false]);
+                $panel->run('automation-set',['paused'=>true]);
+                check(!$db->get('float-scan-pause-allow',null),'a new pause reused the old override');
+                return;
+            }
             if ($manual) {
                 $cfg=$db->settings();
                 $cfg['nodes']['x']['mode']='paused';
@@ -1204,6 +1256,7 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
                     'retest created a new IP or did not publish');
             }
         } finally {
+            if ($case==='unregistered-us-during-global-pause') { (new AutomationPause($dir))->setPaused(false); }
             foreach (glob($dir.'/diagnostics/*') ?: [] as $file) { unlink($file); }
             if (is_dir($dir.'/diagnostics')) { rmdir($dir.'/diagnostics'); }
         }

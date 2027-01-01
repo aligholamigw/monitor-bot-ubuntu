@@ -683,9 +683,19 @@ trait LiveOperations
             $this->liveFinished(LiveVerdict::Inconclusive, $now, 'نتیجهٔ ارسال درخواست نامشخص ماند.',[],$slot);
         }
     }
-    public function liveStep(?int $clock = null): void
+    public function liveStep(?int $clock = null,bool $manualOnly=false): void
     {
         $now = $clock ?? time();
+        if ($manualOnly) {
+            if (!isset($this->config['fleet_key'])) { return; }
+            $db=new FleetStore($this->config);
+            if (!FleetFloatScan::pausedBatch($db)) { return; }
+            foreach (FleetFloatScan::LIVE_SLOTS as $slot) {
+                if (!empty($this->state['live'][$slot])) { $this->pollLive($now,$slot); }
+            }
+            $this->scheduleFloating($now,$db,true);
+            return;
+        }
         if ($now - ($this->state['live']['last_step'] ?? 0) >= 30) {
             $this->state['live']['last_step'] = $now;
             $this->save();
@@ -708,7 +718,7 @@ trait LiveOperations
             }
         }
         if (!$regularBusy) { $this->scheduleRegular($now); }
-        if (isset($this->config['fleet_key'])) { $this->scheduleFloating($now); }
+        if (isset($this->config['fleet_key'])) { $this->scheduleFloating($now,new FleetStore($this->config)); }
     }
 
     private function pollLive(int $now,string $slot): void
@@ -834,12 +844,11 @@ trait LiveOperations
         if ($selection) { $this->submitLive($intent,$selection,$privateTemplate??null,$now,'active'); }
     }
 
-    private function scheduleFloating(int $now): void
+    private function scheduleFloating(int $now,FleetStore $db,bool $manualOnly=false): void
     {
-        $db=new FleetStore($this->config);
-        $run=$db->get('float-scan');
+        $run=$manualOnly?FleetFloatScan::pausedBatch($db):$db->get('float-scan');
         $stage=$run['stage']??'';
-        $verificationLive=array_filter(FleetFloatScan::activeVerifications($db),static fn($run)=>$run['stage']==='live');
+        $verificationLive=$manualOnly?[]:array_filter(FleetFloatScan::activeVerifications($db),static fn($run)=>$run['stage']==='live');
         $scanLive=in_array($stage,['live','scanning'],true)
             || (in_array($stage,['batch-publish','batch-publishing'],true) && in_array('live',array_column($run['lanes']??[],'stage'),true));
         if (!$verificationLive && !$scanLive && $stage!=='ready') { return; }
@@ -849,13 +858,14 @@ trait LiveOperations
         foreach (['active',...$slots] as $slot) {
             $job=$this->state['live'][$slot]??null;
             if (!$job) { continue; }
+            if ($manualOnly && $slot==='active' && $now-($job['created_at']??0)>$this->config['live_job_timeout']) { continue; }
             $excluded[]=(bool)$job['backup'];
             if (($job['purpose']??null)==='floating') { $tickets[]=$job['ticket']; }
         }
         if ($verificationLive || $scanLive) {
             foreach ($slots as $slot) {
                 if (!empty($this->state['live'][$slot])) { continue; }
-                $review=FleetFloatScan::intent($db,$now,$tickets);
+                $review=FleetFloatScan::intent($db,$now,$tickets,$manualOnly);
                 if (!$review) { break; }
                 [$intent,$source]=$review;
                 $selection=$this->liveRoute($intent,$now,$excluded,true);

@@ -557,27 +557,27 @@ function floatScanCard() {
 function floatScanForm(options) {
   const configs=options.entries||[];
   const servers=new Map((options.servers||[]).map(s=>[s.id,s]));
-  const targets=entries().filter(([,node])=>{
+  const automatic=entries().filter(([,node])=>{
     const server=servers.get(node.serverId);
     return node.user==='root' && server?.status==='running' && server.ip &&
-      configs.some(x=>node.hosts.includes(x.panel+':'+x.host));
+      configs.some(x=>x.monitor?.length && node.hosts.includes(x.panel+':'+x.host));
   });
-  const directZones=new Set(targets.filter(([,node])=>node.mode==='live' && !node.edge)
+  const directZones=new Set(automatic.filter(([,node])=>node.mode==='live' && !node.edge)
     .map(([,node])=>servers.get(node.serverId)?.zone).filter(Boolean));
   const slots=options.slots||0;
   if (slots===0) {
     dialog('اسکن شناور','<p>از سقف ۱۰۰ شناور، ظرفیت آزادی برای ساخت IP جدید وجود ندارد.</p>');
     return;
   }
-  if (!targets.length) {
-    dialog('اسکن شناور','<p>یک سرور روشن در هتزنر با SSH کاربر root و کانفیگ اشتراک منطبق با مانیتورینگ لازم است.</p>'+
-      btn('اشتراک‌های گوداپنل','inventory-subs'));
+  if (!servers.size) {
+    dialog('اسکن شناور','<p>سروری در پروژهٔ متصل هتزنر پیدا نشد.</p>');
     return;
   }
   const selection=directZones.size?{auto:'انتخاب خودکار · سرورهای مستقیم',manual:'انتخاب دستی'}:{manual:'انتخاب دستی'};
+  const defaultMode=automationStopped() || !directZones.size?'manual':'auto';
   dialog('اسکن IPv4 شناور','<form id="float-scan-form" class="host-form"><label>روش انتخاب سرور'+
-    select('selection',selection,Object.keys(selection)[0])+'</label><div id="float-scan-node"></div>'+
-    '<div id="float-scan-target"></div><div class="fields">'+
+    select('selection',selection,defaultMode)+'</label><div id="float-scan-node"></div>'+
+    '<div id="float-scan-target"></div><div id="float-scan-ssh"></div><div class="fields">'+
     '<label>هدف IP سالم<input name="count" type="number" min="1" max="'+slots+'" value="1" required></label>'+
     '<label>سقف ساخت<input name="budget" type="number" min="1" max="'+slots+'" value="'+Math.min(20,slots)+'" required></label></div>'+
     floatCheckFields(['upload'])+'<label class="host-checkbox"><input type="checkbox" name="retestFiltered">'+
@@ -594,7 +594,11 @@ function floatScanForm(options) {
   const resetProbe=()=>{
     delete form.dataset.probe;
     const manual=form.elements.selection.value==='manual';
-    const valid=Boolean(form.elements.loc?.value && (!manual || (form.elements.id?.value && form.elements.entry?.value)));
+    const server=servers.get(Number(form.elements.id?.value.slice(3)));
+    const ssh=floatScanSsh(form);
+    const ready=server?.status==='running' && server.ip && (!ssh.override || (ssh.hostKey && ssh.iface && ssh.port &&
+      (ssh.auth!=='password' || ssh.password)));
+    const valid=Boolean(form.elements.loc?.value && (!manual || (ready && form.elements.entry?.value)));
     status.textContent=manual && valid?'برای شروع، اتصال همین سرور و کانفیگ را بررسی کن.':'';
     probeButton.hidden=!manual;
     probeButton.disabled=!valid;
@@ -602,41 +606,66 @@ function floatScanForm(options) {
   };
   const update=()=>{
     const id=form.elements.id?.value;
-    const node=cfg.nodes[id];
-    if (form.elements.selection.value==='manual' && !node) {
+    const server=servers.get(Number(id?.slice(3)));
+    if (form.elements.selection.value==='manual' && !server) {
       $('#float-scan-target').innerHTML='';
+      $('#float-scan-ssh').innerHTML='';
       resetProbe();
       return;
     }
-    const available=node?configs.filter(x=>node.hosts.includes(x.panel+':'+x.host)):[];
-    const locations=(options.locations||[]).filter(l=>node?l.network_zone===servers.get(node.serverId)?.zone:directZones.has(l.network_zone));
-    const preferred=data.floatProfiles?.[id]?.entry;
-    $('#float-scan-target').innerHTML=(node?'<label>کانفیگ تست'+select('entry',Object.fromEntries(available.map(x=>
-      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),available.some(x=>x.id===preferred)?preferred:available[0]?.id)+'</label>':
+    const locations=(options.locations||[]).filter(l=>server?l.network_zone===server.zone:directZones.has(l.network_zone));
+    const preferred=locations.find(l=>l.name===server?.location)?.name||locations[0]?.name;
+    $('#float-scan-target').innerHTML=(server?(configs.length?'<label>کانفیگ تست'+select('entry',Object.fromEntries([
+      ['','یک کانفیگ از اشتراک‌ها انتخاب کن'],...configs.map(x=>[x.id,(x.name||x.host)+' · '+x.host+':'+x.port+' · '+x.panel.toUpperCase()])
+    ]),'')+'</label>':btn('تنظیم اشتراک‌های گوداپنل','inventory-subs')):
       '<small>ربات برای لوکیشن انتخابی، یک سرور مستقیم سالم و کانفیگ منطبق رو انتخاب می‌کنه.</small>')+
       '<label>لوکیشن IPv4'+select('loc',Object.fromEntries(locations.map(l=>
-      [l.name,[l.name,l.city,l.country].filter(Boolean).join(' · ')])),locations[0]?.name)+'</label>'+
+      [l.name,[l.name,l.city,l.country,l.network_zone].filter(Boolean).join(' · ')])),preferred)+'</label>'+
       (locations.length?'':'<small>لوکیشن سازگار پیدا نشد. فهرست هتزنر یا سرور انتخابی رو بررسی کن.</small>');
+    $('#float-scan-ssh').innerHTML=server?
+      (server.status!=='running'?'<p class="tip">سرور در هتزنر روشن نیست.</p>':!server.ip?'<p class="tip">سرور IPv4 اصلی ندارد.</p>':
+        (server.savedSsh?'<label class="host-checkbox"><input type="checkbox" name="sshOverride"> اتصال SSH جداگانه برای این اسکن</label>':'')+
+        '<fieldset id="float-scan-ssh-fields" '+(server.savedSsh?'hidden':'')+'><legend>دسترسی SSH کاربر root</legend>'+
+        '<p>کلید عمومی میزبان را از کنسول هتزنر بگیر. برای ورود با کلید، کلید عمومی پنل را روی سرور ثبت کن.</p>'+
+        (data.key?btn('کپی کلید عمومی پنل','copy',data.key):'')+
+        input('sshHostKey','کلید عمومی میزبان SSH','','text','ssh-ed25519 …')+
+        '<div class="fields">'+input('sshPort','پورت SSH','22','number')+input('sshIface','رابط شبکه','eth0')+'</div>'+
+        '<label>روش ورود'+select('sshAuth',{key:'کلید پنل',password:'رمز root'},'key')+'</label>'+
+        '<div id="float-scan-ssh-password" hidden>'+input('sshPassword','رمز SSH','','password')+'</div></fieldset>'):'';
     resetProbe();
   };
   const chooseMode=()=>{
     const manual=form.elements.selection.value==='manual';
     $('#float-scan-node').innerHTML=manual?'<label>سرور تست'+
       select('id',Object.fromEntries([['','یک سرور را انتخاب کن'],
-        ...targets.map(([id,node])=>[id,node.name+' · '+modes[node.mode]])]),'')+
-      '</label><small>اسکن با انتخاب دستی در هر حالت پایش قابل اجراست. حالت فعلی سرور حفظ می‌شود.</small>':'';
+        ...[...servers.values()].map(server=>['hc:'+server.id,
+          [server.name,server.location||server.zone,server.status==='running'?modes[server.mode]:'خاموش در هتزنر'].filter(Boolean).join(' · ')])]),'')+
+      '</label><small>با شروع دستی، فقط همین دور در حالت توقف عملیات خودکار اجرا می‌شود.</small>':'';
     update();
   };
   form.addEventListener('change',event=>{
     if (event.target.name==='selection') chooseMode();
     else if (event.target.name==='id') update();
-    else if (['entry','loc'].includes(event.target.name)) resetProbe();
+    else if (event.target.name==='sshOverride' || event.target.name==='sshAuth') {
+      const fields=$('#float-scan-ssh-fields');
+      fields.hidden=Boolean(form.elements.sshOverride && !form.elements.sshOverride.checked);
+      $('#float-scan-ssh-password').hidden=form.elements.sshAuth.value!=='password';
+      resetProbe();
+    } else if (['entry','loc'].includes(event.target.name)) resetProbe();
   });
+  form.addEventListener('input',event=>{if (['sshHostKey','sshPort','sshIface','sshPassword'].includes(event.target.name)) resetProbe();});
   chooseMode();
 }
 
 function floatScanChoice(form) {
-  return ['selection','id','entry','loc'].map(name=>form.elements[name]?.value||'').join('\n');
+  return JSON.stringify([...['selection','id','entry','loc'].map(name=>form.elements[name]?.value||''),floatScanSsh(form)]);
+}
+
+function floatScanSsh(form) {
+  const f=form.elements;
+  if (!f.sshHostKey || (f.sshOverride && !f.sshOverride.checked)) return {};
+  return {override:true,hostKey:f.sshHostKey.value.trim(),port:f.sshPort.value,iface:f.sshIface.value.trim(),
+    auth:f.sshAuth.value,password:f.sshAuth.value==='password'?f.sshPassword.value:''};
 }
 
 function stock(ownersOnly=false) {
@@ -1405,7 +1434,7 @@ document.addEventListener('click', (e) => {
         delete form.dataset.probe;
         status.textContent='در حال بررسی SSH و کانفیگ مانیتورینگ…';
         try {
-          const result=await api(op,{id,entry,loc,revision:editRevision});
+          const result=await api(op,{id,entry,loc,ssh:floatScanSsh(form),revision:editRevision});
           if (!form.isConnected || choice!==floatScanChoice(form)) break;
           form.dataset.probe=result.probe;
           form.querySelector('[type="submit"]').disabled=false;
@@ -1782,7 +1811,9 @@ document.addEventListener('submit', (e) => {
       if (confirm('برای رسیدن به '+d.count+' IP سالم، حداکثر '+d.budget+' شناور هزینه‌دار در '+d.loc+
         ' ساخته شود؟ بعد از رسیدن به هدف یا نزدیک شدن به پایان ساعت اول، فقط IPهای قرمزِ تأییدشدهٔ همین دور حذف می‌شوند.')) {
         floatScanOffset=0;
-        await act('float-scan-start',{...d,probe,checks,retestFiltered:formData.has('retestFiltered'),confirm:true});
+        const {id,entry,loc,count,budget,selection}=d;
+        await act('float-scan-start',{id,entry,loc,count,budget,selection,ssh:floatScanSsh(form),probe,checks,
+          retestFiltered:formData.has('retestFiltered'),confirm:true});
       }
       return;
     }

@@ -130,6 +130,15 @@ final class FleetFloatScan
 
     private function node(array $run): array
     {
+        $manual=self::manualHetznerNode($this->db,$run);
+        if ($manual) {
+            foreach ($this->api->cfg['nodes'] as $id=>$node) {
+                if ($node['serverId']!==$manual['serverId']) { continue; }
+                ensureFleet(!$this->db->get('job:'.$id) && !$this->db->get('reboot:'.$id)
+                    && empty($this->db->get('pg:'.$id)['job']),'سرور تست عملیات ناتمام دارد.');
+            }
+            return $manual;
+        }
         $node=$this->api->cfg['nodes'][$run['node']]??null;
         ensureFleet($node && self::identity($node)===$run['identity'] && (!empty($run['inPlace']) || $node['user']==='root')
             && !$this->db->get('job:'.$run['node']) && !$this->db->get('reboot:'.$run['node']),
@@ -139,6 +148,10 @@ final class FleetFloatScan
 
     private static function source(FleetStore $db,array $run,int $now): ?array
     {
+        if (isset($run['manualPrimary']) && self::manualTarget($run)) {
+            $entry=self::catalogEntry($db,$run['entry']);
+            return $entry && hash('sha256',$entry['source'])===($run['manualSourceDigest']??null)?$entry:null;
+        }
         $cfg=$db->settings();
         $node=$cfg['nodes'][$run['node']]??null;
         if (!$node || self::identity($node)!==$run['identity']) { return null; }
@@ -163,6 +176,77 @@ final class FleetFloatScan
         return isset($run['manualSelection']) && $run['manualSelection']===[$run['node'],$run['entry']];
     }
 
+    private static function catalogEntry(FleetStore $db,string $id): ?array
+    {
+        $catalog=new FleetCatalog($db);
+        return $catalog->read('p1')['entries'][$id]??$catalog->read('p2')['entries'][$id]??null;
+    }
+
+    private static function manualHetznerNode(FleetStore $db,array $run): ?array
+    {
+        if (!isset($run['manualPrimary'])) { return null; }
+        $sealed=$db->get('float-scan-ssh:'.$run['batch'],null);
+        ensureFleet(is_string($sealed),'دسترسی SSH این دور در دسترس نیست.');
+        $node=$db->openSecret($sealed);
+        ensureFleet(self::identity($node)===$run['identity'],'مشخصات SSH این دور تغییر کرده است.');
+        return $node;
+    }
+
+    private function hetznerTarget(string $id,string $entry,string $zone,array $inventory,array $ssh): array
+    {
+        $sid=(int)substr($id,3);
+        $server=array_column($inventory['servers'],null,'id')[$sid]??[];
+        ensureFleet(($server['status']??null)==='running' && App::publicIPv4($server['ip']??'')
+            && $zone!=='' && ($server['zone']??null)===$zone,'سرور روشن با IPv4 اصلی و لوکیشن هم‌منطقه لازم است.');
+        $item=self::catalogEntry($this->db,$entry);
+        ensureFleet($item!==null,'کانفیگ انتخابی در اشتراک ذخیره‌شده پیدا نشد.');
+        VlessTemplate::source($item['source'],$server['ip'],'scan-probe');
+        $node=[];
+        foreach ($this->api->cfg['nodes'] as $key=>$configured) {
+            if ($configured['serverId']!==$sid) { continue; }
+            ensureFleet(!$this->db->get('job:'.$key) && !$this->db->get('reboot:'.$key)
+                && empty($this->db->get('pg:'.$key)['job']),'سرور تست عملیات ناتمام دارد.');
+            if (self::hasScanSsh($configured) && empty($ssh['override'])) {
+                $node=array_intersect_key($configured,array_flip(['hostKey','port','iface','auth','password']));
+            }
+            break;
+        }
+        if (!$node) {
+            $auth=$ssh['auth']??'key';
+            ensureFleet(in_array($auth,['key','password'],true),'نوع دسترسی SSH معتبر نیست.');
+            $pin=implode(' ',array_slice(preg_split('/\s+/',trim((string)($ssh['hostKey']??''))),0,2));
+            $node=['hostKey'=>$pin,'port'=>filter_var($ssh['port']??22,FILTER_VALIDATE_INT),
+                'iface'=>trim((string)($ssh['iface']??'eth0')),'auth'=>$auth,
+                'password'=>$auth==='password'?FleetPanel::secret($ssh,'password'):''];
+        }
+        $node+=['serverId'=>$sid,'name'=>$server['name'],'dns'=>$item['host'],'user'=>'root'];
+        ensureFleet(self::hasScanSsh($node),'کلید عمومی میزبان، پورت و رابط شبکهٔ SSH را بررسی کنید.');
+        ensureFleet($this->api->cfg['prefix']!=='','پیشوند مخزن شناور را تنظیم کنید.');
+        $this->api->ssh($node,$server);
+        $digest=hash('sha256',$item['source']);
+        $identity=self::identity($node);
+        return [['node'=>$id,'nodeName'=>$server['name'],'entry'=>$entry,'identity'=>$identity,
+            'zone'=>$zone,'manualPrimary'=>$server['ip'],'manualSelection'=>[$id,$entry],'manualSourceDigest'=>$digest,
+            'prefix'=>$this->api->cfg['prefix'],'directOnly'=>false],[$server['ip'],$digest,$identity],$node];
+    }
+
+    public static function hasScanSsh(array $node): bool
+    {
+        return ($node['user']??null)==='root'
+            && preg_match('/^ssh-ed25519 [a-zA-Z0-9+\/=]{50,120}$/D',$node['hostKey']??'')===1
+            && is_int($node['port']??null) && $node['port']>=1 && $node['port']<=65535
+            && preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/D',$node['iface']??'')===1
+            && (($node['auth']??null)==='key' || (($node['auth']??null)==='password' && !empty($node['password'])));
+    }
+
+    private function targetServer(array $run,array $node,array $inventory): array
+    {
+        $server=$this->api->server($node,$inventory);
+        ensureFleet(!isset($run['manualPrimary']) || ($server['ip']===$run['manualPrimary'] && $server['zone']===$run['zone']),
+            'IPv4 یا منطقهٔ سرور تست عوض شده است.');
+        return $server;
+    }
+
     private function namedTarget(string $nodeId,string $entry,string $zone,array $inventory,int $now,bool $manual): array
     {
         $node=$this->api->cfg['nodes'][$nodeId]??null;
@@ -185,24 +269,43 @@ final class FleetFloatScan
         return [$target,$checked];
     }
 
-    public function probeManual(string $id,string $entry,string $location,int $now): array
+    public function probeManual(string $id,string $entry,string $location,int $now,array $ssh=[]): array
     {
         ensureFleet($id!=='' && $entry!=='','سرور و کانفیگ تست را انتخاب کنید.');
         $zone=array_column($this->api->floatingLocations(),null,'name')[$location]['network_zone']??'';
         ensureFleet($zone!=='','لوکیشن معتبر هتزنر انتخاب کنید.');
-        [, $checked]=$this->namedTarget($id,$entry,$zone,$this->api->inventory(),$now,true);
+        $inventory=$this->api->inventory();
+        [, $checked]=preg_match('/^hc:[1-9][0-9]{0,15}$/D',$id)?$this->hetznerTarget($id,$entry,$zone,$inventory,$ssh):
+            $this->namedTarget($id,$entry,$zone,$inventory,$now,true);
         $token=bin2hex(random_bytes(16));
         $this->db->set('float-scan-probe:'.$id,[
             'token'=>$token,'entry'=>$entry,'location'=>$location,'checked'=>$checked,
             'revision'=>$this->api->cfg['revision'],'expires'=>$now+self::MANUAL_PROBE_TTL,
         ]);
-        return ['probe'=>$token,'message'=>'اتصال SSH و تطابق کانفیگ با مانیتورینگ تأیید شدند.'];
+        return ['probe'=>$token,'message'=>'اتصال SSH و اعتبار کانفیگ انتخابی تأیید شدند.'];
     }
 
-    public static function intent(FleetStore $db,int $now,array $usedTickets=[]): ?array
+    public static function pausedBatch(FleetStore $db): array
     {
-        $batch=$db->get('float-scan');
-        foreach ([...array_values(self::activeVerifications($db)),...array_map(
+        $run=$db->get('float-scan');
+        if (!isset($run['batch']) || $run['stage']==='hold' || !self::manualTarget($run)
+            || $db->get('float-scan-pause-allow',null)!==$run['batch']) { return []; }
+        return $run['stage']!=='done' || in_array($run['batch'],array_column($db->get('float-scan-requests'),'batch'),true)?$run:[];
+    }
+
+    public function allowWhilePaused(): void
+    {
+        $run=$this->db->get('float-scan');
+        if (isset($run['batch']) && self::manualTarget($run) && (new AutomationPause($this->db->base['data_dir']))->paused()) {
+            $this->db->set('float-scan-pause-allow',$run['batch']);
+        }
+    }
+
+    public static function intent(FleetStore $db,int $now,array $usedTickets=[],bool $manualOnly=false): ?array
+    {
+        $batch=$manualOnly?self::pausedBatch($db):$db->get('float-scan');
+        $verifications=$manualOnly?[]:self::activeVerifications($db);
+        foreach ([...array_values($verifications),...array_map(
             static fn($lane)=>array_replace($batch,$lane),array_values($batch['lanes']??[$batch]))] as $candidate) {
             if (($candidate['stage']??'')!=='live' || $candidate['deadline']<=$now
                 || in_array($candidate['ticket'],$usedTickets,true)
@@ -217,7 +320,7 @@ final class FleetFloatScan
     }
 
     public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now,?int $budget=null,
-        ?array $checks=null,bool $retestFiltered=false,?string $manualProbe=null): void
+        ?array $checks=null,bool $retestFiltered=false,?string $manualProbe=null,array $ssh=[]): void
     {
         $previous=$this->db->get('float-scan');
         ensureFleet(!isset($previous['stage']) || $previous['stage']==='done','ابتدا اسکن جاری را تکمیل کنید.');
@@ -238,10 +341,15 @@ final class FleetFloatScan
         $locations=array_column($this->api->floatingLocations(),null,'name');
         $zone=$locations[$location]['network_zone']??'';
         ensureFleet($zone!=='' && $count>=1 && $count<=self::ACCOUNT_LIMIT,'لوکیشن و هدف ۱ تا ۱۰۰ IP سالم را انتخاب کنید.');
+        $privateNode=null;
         if ($nodeId==='') {
             $target=$this->selectTestTarget([],$inventory,$zone,$now);
         } else {
-            [$target,$checked]=$this->namedTarget($nodeId,$entry,$zone,$inventory,$now,$manualProbe!==null);
+            if ($manualProbe!==null && preg_match('/^hc:[1-9][0-9]{0,15}$/D',$nodeId)) {
+                [$target,$checked,$privateNode]=$this->hetznerTarget($nodeId,$entry,$zone,$inventory,$ssh);
+            } else {
+                [$target,$checked]=$this->namedTarget($nodeId,$entry,$zone,$inventory,$now,$manualProbe!==null);
+            }
             if ($manualProbe!==null) {
                 ensureFleet($checked===$probe['checked'],'IP اصلی سرور یا کانفیگ عوض شده است. اتصال را دوباره بررسی کنید.');
             }
@@ -263,12 +371,16 @@ final class FleetFloatScan
                 'remaining'=>$budget,'built'=>0,'green'=>0,'red'=>0,'published'=>0,'deleted'=>0,'greenIds'=>[],'redIds'=>[],
                 'firstHour'=>true,'stage'=>'scanning','lanes'=>[],'unknown'=>0,'review'=>0,'skipped'=>0,'retestFiltered'=>$retestFiltered]);
         }
-        if ($manualProbe===null) { $this->save($run); return; }
         $db=$this->db;
         $db->db->beginTransaction();
         try {
+            if (isset($previous['manualPrimary'])) { $db->set('float-scan-ssh:'.$previous['batch'],null); }
+            if ($privateNode!==null) { $db->set('float-scan-ssh:'.$run['batch'],$db->seal($privateNode)); }
             $this->save($run);
-            $db->set('float-scan-probe:'.$nodeId,[]);
+            if ($manualProbe!==null) {
+                $db->set('float-scan-probe:'.$nodeId,[]);
+                $this->allowWhilePaused();
+            }
             $db->db->commit();
         } catch (Throwable $error) {
             $db->db->rollBack();
@@ -316,17 +428,18 @@ final class FleetFloatScan
             'این IP همین حالا در صف یا در حال بررسی است.');
         ensureFleet($kind==='approve'?self::canApprove($item):self::canRetest($item,$now),
             'نتیجهٔ این IP برای عملیات انتخاب‌شده آماده نیست.');
-        $requests[$fid]=['kind'=>$kind,'next'=>$now,'testedAt'=>$item['testedAt']??null];
+        $requests[$fid]=['kind'=>$kind,'next'=>$now,'testedAt'=>$item['testedAt']??null,'batch'=>$item['batch']??null];
         $this->db->set('float-scan-requests',$requests);
     }
 
-    private function processRequests(array $run,int $now): array
+    private function processRequests(array $run,int $now,bool $sameBatchOnly=false): array
     {
         $requests=$this->db->get('float-scan-requests');
         $idle=!isset($run['stage']) || $run['stage']==='done';
         $width=empty($this->api->base['backup_monitor_url'])?1:count(self::LIVE_SLOTS);
         foreach ($requests as $fid=>$request) {
             if ($this->automation?->paused()) { break; }
+            if ($sameBatchOnly && ($request['batch']??null)!==($run['batch']??null)) { continue; }
             if ($request['next']>$now) { continue; }
             if (!$idle && (($run['retest']??null)===(int)$fid
                 || in_array((int)$fid,array_column($run['lanes']??[],'fid'),true))) {
@@ -353,7 +466,11 @@ final class FleetFloatScan
                     $run=$this->db->get('float-scan');
                 } else {
                     $this->floating($item,[],true);
-                    $target=$this->selectTestTarget([],$this->api->inventory(),$run['zone'],$now);
+                    $inventory=$this->api->inventory();
+                    if (isset($run['manualPrimary'])) {
+                        $this->targetServer($run,$this->node($run),$inventory);
+                        $target=$run;
+                    } else { $target=$this->selectTestTarget([],$inventory,$run['zone'],$now); }
                     if ($idle) {
                         $run['retakeReason']=$run['endReason']??'stopped';
                         unset($run['endReason']);
@@ -453,6 +570,7 @@ final class FleetFloatScan
             $db->set('float-scan-requests',$requests);
             $db->set('float-scan-capacity',[]);
             $db->set('float-scan',[]);
+            if (isset($run['manualPrimary'])) { $db->set('float-scan-ssh:'.$batch,null); }
             $db->db->commit();
         } catch (Throwable $error) {
             $db->db->rollBack();
@@ -820,7 +938,7 @@ final class FleetFloatScan
     private function approveProvisioning(array $run,array $node,int $now,?array $server=null): void
     {
         ensureFleet(self::source($this->db,$run,$now)!==null,'در انتظار کانفیگ منطبق و وضعیت سالم سرور تست هستیم.');
-        $server??=$this->api->server($node,$this->api->inventory());
+        $server??=$this->targetServer($run,$node,$this->api->inventory());
         if (!self::manualTarget($run)) {
             $active=$this->db->get('state:'.$run['node'])['ip']??'';
             ensureFleet($this->api->record($node)['content']===$active,'DNS سرور تست تغییر کرده است.');
@@ -859,6 +977,7 @@ final class FleetFloatScan
     private function assign(array &$run,array $node,int $now): void
     {
         ensureFleet(self::source($this->db,$run,$now)!==null,'در انتظار سلامت سرور تست هستیم.');
+        if (isset($run['manualPrimary'])) { $this->targetServer($run,$node,$this->api->inventory()); }
         $this->floating($run,[],true);
         $this->api->checkUnused($run['ip']);
         $this->transition($run,'assigning',$now);
@@ -875,7 +994,7 @@ final class FleetFloatScan
             $this->detach($run,$node,$now,'retry');
             return;
         }
-        $server=$this->api->server($node,$this->api->inventory());
+        $server=$this->targetServer($run,$node,$this->api->inventory());
         $this->api->restoreFloating($node,$server,[$run['ip']]);
         $this->enterLive($run,$entry,$now);
     }
@@ -893,7 +1012,7 @@ final class FleetFloatScan
     private function detach(array &$run,array $node,int $now,string $answer): void
     {
         $f=$this->floating($run);
-        ensureFleet($f['server']===$node['serverId'] && $this->api->record($node)['content']!==$run['ip'],
+        ensureFleet($f['server']===$node['serverId'] && (isset($run['manualPrimary']) || $this->api->record($node)['content']!==$run['ip']),
             'IP تست به مقصد فعلی DNS یا سرور دیگری تبدیل شده است.');
         $this->api->checkUnused($run['ip']);
         $run['answer']=$answer;
@@ -909,13 +1028,16 @@ final class FleetFloatScan
     private function cleanup(array &$run,array $node,int $now): void
     {
         if ($this->floating($run)['server']!==null) { $this->wait($run,$now); return; }
-        ensureFleet($this->api->record($node)['content']!==$run['ip'],'آدرس تست در DNS به کار رفته است.');
+        ensureFleet(isset($run['manualPrimary']) || $this->api->record($node)['content']!==$run['ip'],'آدرس تست در DNS به کار رفته است.');
         $this->api->checkUnused($run['ip']);
         $inventory=$this->api->inventory();
-        $server=$this->api->server($node,$inventory);
-        $assigned=array_column(array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']),'ip');
-        $result=$this->api->persistFloating($node,$server,$assigned,[$run['ip']]);
-        ensureFleet(!in_array($run['ip'],$result['present'],true),'پاک‌سازی IP روی سرور تأیید نشد.');
+        $server=$this->targetServer($run,$node,$inventory);
+        if (isset($run['manualPrimary'])) { $this->api->removeScanFloating($node,$server,$run['ip']); }
+        else {
+            $assigned=array_column(array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']),'ip');
+            $result=$this->api->persistFloating($node,$server,$assigned,[$run['ip']]);
+            ensureFleet(!in_array($run['ip'],$result['present'],true),'پاک‌سازی IP روی سرور تأیید نشد.');
+        }
         if (isset($run['retiredAt']) && $run['answer']!=='green') {
             if (!empty($run['autoRetire']) && $run['answer']==='red') { $this->transition($run,'verify-delete',$now); }
             else { $this->finishRetiredAttempt($run,$now); }
@@ -1320,7 +1442,17 @@ final class FleetFloatScan
         if ($this->automation?->paused()) { return; }
         $this->advanceVerification($now);
         if ($this->automation?->paused()) { return; }
-        $run=$this->processRequests($this->db->get('float-scan'),$now);
+        $this->advanceRun($this->processRequests($this->db->get('float-scan'),$now),$now);
+    }
+
+    public function advanceWhilePaused(int $now): void
+    {
+        $run=self::pausedBatch($this->db);
+        if ($run) { $this->advanceRun($this->processRequests($run,$now,true),$now); }
+    }
+
+    private function advanceRun(array $run,int $now): void
+    {
         if (($run['stage']??'')==='scanning') { $this->advanceBatch($run,$now); return; }
         if (in_array($run['stage']??null,['batch-publish','batch-publishing'],true) && !empty($run['lanes'])) {
             $run=$this->advanceLanes($run,$now);
