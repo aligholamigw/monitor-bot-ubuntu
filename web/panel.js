@@ -554,46 +554,87 @@ function floatScanCard() {
 
 function floatScanForm(options) {
   const configs=options.entries||[];
-  const targets=entries().filter(([,node])=>node.mode==='live' && node.user==='root' && configs.some(x=>node.hosts.includes(x.panel+':'+x.host)));
   const servers=new Map((options.servers||[]).map(s=>[s.id,s]));
-  const directZones=new Set(targets.filter(([,node])=>!node.edge).map(([,node])=>servers.get(node.serverId)?.zone).filter(Boolean));
+  const targets=entries().filter(([,node])=>{
+    const server=servers.get(node.serverId);
+    return node.user==='root' && server?.status==='running' && server.ip &&
+      configs.some(x=>node.hosts.includes(x.panel+':'+x.host));
+  });
+  const directZones=new Set(targets.filter(([,node])=>node.mode==='live' && !node.edge)
+    .map(([,node])=>servers.get(node.serverId)?.zone).filter(Boolean));
   const slots=options.slots||0;
   if (slots===0) {
     dialog('اسکن شناور','<p>از سقف ۱۰۰ شناور، ظرفیت آزادی برای ساخت IP جدید وجود ندارد.</p>');
     return;
   }
   if (!targets.length) {
-    dialog('اسکن شناور','<p>برای اسکن، یک سرور واقعی با SSH کاربر root و کانفیگ منطبق با مانیتورینگ لازم است.</p>'+
+    dialog('اسکن شناور','<p>یک سرور روشن در هتزنر با SSH کاربر root و کانفیگ اشتراک منطبق با مانیتورینگ لازم است.</p>'+
       btn('اشتراک‌های گوداپنل','inventory-subs'));
     return;
   }
-  dialog('اسکن IPv4 شناور','<form id="float-scan-form" class="host-form"><label>سرور تست'+
-    select('id',Object.fromEntries([['',directZones.size?'انتخاب خودکار · سرورهای مستقیم':'یک سرور را انتخاب کنید'],
-      ...targets.map(([id,node])=>[id,node.name+(node.edge?' · فقط انتخاب دستی':'')])]),'')+'</label>'+
+  const selection=directZones.size?{auto:'انتخاب خودکار · سرورهای مستقیم',manual:'انتخاب دستی'}:{manual:'انتخاب دستی'};
+  dialog('اسکن IPv4 شناور','<form id="float-scan-form" class="host-form"><label>روش انتخاب سرور'+
+    select('selection',selection,Object.keys(selection)[0])+'</label><div id="float-scan-node"></div>'+
     '<div id="float-scan-target"></div><div class="fields">'+
     '<label>هدف IP سالم<input name="count" type="number" min="1" max="'+slots+'" value="1" required></label>'+
     '<label>سقف ساخت<input name="budget" type="number" min="1" max="'+slots+'" value="'+Math.min(20,slots)+'" required></label></div>'+
     floatCheckFields(['upload'])+'<label class="host-checkbox"><input type="checkbox" name="retestFiltered">'+
     'بازآزمایی IPهای دارای سابقهٔ فیلتر</label>'+
     '<p class="tip">'+num(slots)+' جای خالی از سقف ۱۰۰. اتصال و گزینه‌های انتخابی در یک دور بررسی می‌شوند. با ظرفیت آزاد هر دو مانیتورینگ، دو IP هم‌زمان بررسی می‌شوند.</p>'+
-    '<div class="actions"><button class="primary">بررسی و شروع</button>'+btn('انصراف','close')+'</div></form>');
+    '<p id="float-scan-probe-status" role="status" aria-live="polite"></p>'+
+    '<div class="actions">'+btn('بررسی اتصال','float-scan-probe')+
+    '<button type="submit" class="primary">شروع اسکن</button>'+btn('انصراف','close')+'</div></form>');
   const form=$('#float-scan-form');
+  const probeButton=form.querySelector('[data-do="float-scan-probe"]');
+  const start=form.querySelector('[type="submit"]');
+  const status=$('#float-scan-probe-status');
   form.elements.count.oninput=()=>{ form.elements.budget.min=form.elements.count.value||1; };
+  const resetProbe=()=>{
+    delete form.dataset.probe;
+    const manual=form.elements.selection.value==='manual';
+    const valid=Boolean(form.elements.loc?.value && (!manual || (form.elements.id?.value && form.elements.entry?.value)));
+    status.textContent=manual && valid?'برای شروع، اتصال همین سرور و کانفیگ را بررسی کن.':'';
+    probeButton.hidden=!manual;
+    probeButton.disabled=!valid;
+    start.disabled=!valid || manual;
+  };
   const update=()=>{
-    const node=cfg.nodes[form.elements.id.value];
+    const id=form.elements.id?.value;
+    const node=cfg.nodes[id];
+    if (form.elements.selection.value==='manual' && !node) {
+      $('#float-scan-target').innerHTML='';
+      resetProbe();
+      return;
+    }
     const available=node?configs.filter(x=>node.hosts.includes(x.panel+':'+x.host)):[];
     const locations=(options.locations||[]).filter(l=>node?l.network_zone===servers.get(node.serverId)?.zone:directZones.has(l.network_zone));
-    const preferred=data.floatProfiles?.[form.elements.id.value]?.entry;
+    const preferred=data.floatProfiles?.[id]?.entry;
     $('#float-scan-target').innerHTML=(node?'<label>کانفیگ تست'+select('entry',Object.fromEntries(available.map(x=>
-      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),preferred||available[0]?.id)+'</label>':
+      [x.id,(x.name||x.host)+' · '+x.host+':'+x.port])),available.some(x=>x.id===preferred)?preferred:available[0]?.id)+'</label>':
       '<small>ربات برای لوکیشن انتخابی، یک سرور مستقیم سالم و کانفیگ منطبق رو انتخاب می‌کنه.</small>')+
       '<label>لوکیشن IPv4'+select('loc',Object.fromEntries(locations.map(l=>
       [l.name,[l.name,l.city,l.country].filter(Boolean).join(' · ')])),locations[0]?.name)+'</label>'+
       (locations.length?'':'<small>لوکیشن سازگار پیدا نشد. فهرست هتزنر یا سرور انتخابی رو بررسی کن.</small>');
-    form.querySelector('button.primary').disabled=!locations.length;
+    resetProbe();
   };
-  form.elements.id.onchange=update;
-  update();
+  const chooseMode=()=>{
+    const manual=form.elements.selection.value==='manual';
+    $('#float-scan-node').innerHTML=manual?'<label>سرور تست'+
+      select('id',Object.fromEntries([['','یک سرور را انتخاب کن'],
+        ...targets.map(([id,node])=>[id,node.name+' · '+modes[node.mode]])]),'')+
+      '</label><small>اسکن با انتخاب دستی در هر حالت پایش قابل اجراست. حالت فعلی سرور حفظ می‌شود.</small>':'';
+    update();
+  };
+  form.addEventListener('change',event=>{
+    if (event.target.name==='selection') chooseMode();
+    else if (event.target.name==='id') update();
+    else if (['entry','loc'].includes(event.target.name)) resetProbe();
+  });
+  chooseMode();
+}
+
+function floatScanChoice(form) {
+  return ['selection','id','entry','loc'].map(name=>form.elements[name]?.value||'').join('\n');
 }
 
 function stock(ownersOnly=false) {
@@ -1326,6 +1367,25 @@ document.addEventListener('click', (e) => {
       case 'float-scan-open':
         floatScanForm(await api('float-scan-options'));
         break;
+      case 'float-scan-probe': {
+        const form=$('#float-scan-form');
+        const choice=floatScanChoice(form);
+        const {id,entry,loc}=Object.fromEntries(new FormData(form));
+        const status=$('#float-scan-probe-status');
+        form.querySelector('[type="submit"]').disabled=true;
+        delete form.dataset.probe;
+        status.textContent='در حال بررسی SSH و کانفیگ مانیتورینگ…';
+        try {
+          const result=await api(op,{id,entry,loc,revision:editRevision});
+          if (!form.isConnected || choice!==floatScanChoice(form)) break;
+          form.dataset.probe=result.probe;
+          form.querySelector('[type="submit"]').disabled=false;
+          status.textContent=result.message;
+        } catch (error) {
+          if (form.isConnected && choice===floatScanChoice(form)) status.textContent=error.message;
+        }
+        break;
+      }
       case 'float-scan-archive':
         if (confirm('دور فعلی بایگانی شود؟ نتایج در دیتابیس می‌مانند. درخواست‌های شروع‌نشدهٔ همین دور بسته می‌شوند و IPهای موجود در حساب هتزنر باقی می‌مانند.')) {
           floatScanOffset=0;
@@ -1682,10 +1742,12 @@ document.addEventListener('submit', (e) => {
     if (formName==='float-scan-form') {
       const checks=formData.getAll('checks');
       if (!checks.length) throw Error('حداقل یکی از تست‌های آپلود، دانلود یا جیتر را انتخاب کنید.');
+      const probe=form.dataset.probe;
+      if (d.selection==='manual' && !probe) throw Error('ابتدا اتصال سرور را بررسی کنید.');
       if (confirm('برای رسیدن به '+d.count+' IP سالم، حداکثر '+d.budget+' شناور هزینه‌دار در '+d.loc+
         ' ساخته شود؟ بعد از رسیدن به هدف یا نزدیک شدن به پایان ساعت اول، فقط IPهای قرمزِ تأییدشدهٔ همین دور حذف می‌شوند.')) {
         floatScanOffset=0;
-        await act('float-scan-start',{...d,checks,retestFiltered:formData.has('retestFiltered'),confirm:true});
+        await act('float-scan-start',{...d,probe,checks,retestFiltered:formData.has('retestFiltered'),confirm:true});
       }
       return;
     }

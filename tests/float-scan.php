@@ -14,6 +14,7 @@ final class FloatScanProvider extends FleetApi
     public bool $lostBeforeCreate=false;
     public bool $deferDelete=false;
     public bool $failDeleteOnce=false;
+    public bool $failSsh=false;
     public int $existingCount=10;
     private int $nextId=55;
 
@@ -34,7 +35,10 @@ final class FloatScanProvider extends FleetApi
         check(in_array($ip,array_column($this->floating,'ip'),true),'active IP can never enter the scan');
         ensureFleet(!in_array($ip,array_column($this->records,'content'),true),'still in DNS');
     }
-    public function ssh(array $node,array $server,?string $ip=null): bool { return true; }
+    public function ssh(array $node,array $server,?string $ip=null): bool {
+        ensureFleet(!$this->failSsh,'fixture SSH unavailable');
+        return true;
+    }
     public function floatingLocations(): array {
         return [['name'=>'fsn1','network_zone'=>'eu'],['name'=>'ash','network_zone'=>'us']];
     }
@@ -102,7 +106,7 @@ final class FloatScanProvider extends FleetApi
 
 foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-location','target-with-red','capacity',
     'no-live-capacity','first-hour','parallel-cdn','live-fallback','two-monitors','parallel-stop','known-deleted','known-not-deleted',
-    'retest-filter-history','archive-held-batch',
+    'retest-filter-history','archive-held-batch','paused-manual-scan',
     'mixed-approve','mixed-approve-idle','mixed-retest','mixed-retest-idle','partial-primary','foreign-result',
     'stop-continue','manual-finish','manual-finish-active','close-live','free-delete','free-approve',
     'verify-ready','verify-outside','verify-previous','verify-no-alternate','verify-quarantine','verify-retired-delete',
@@ -147,6 +151,41 @@ foreach (['green','red','unknown','lost-create','create-unconfirmed','wrong-loca
         };
         try {
             $fresh($now);
+            if ($case==='paused-manual-scan') {
+                $cfg=$db->settings();
+                $cfg['nodes']['x']['mode']='paused';
+                $db->saveSettings($cfg);
+                $cfg=$provider->cfg=$db->settings();
+                $panel=new FleetPanel($db,$provider);
+                $choice=['id'=>'x','entry'=>array_key_first($entries),'loc'=>'fsn1','revision'=>$cfg['revision']];
+                $start=$choice+['count'=>1,'budget'=>1,'confirm'=>true];
+                foreach ([$start,$start+['selection'=>'manual'],array_replace($start,['id'=>''])] as $unverified) {
+                    try { $panel->run('float-scan-start',$unverified); throw new RuntimeException('paused node accepted without a check'); }
+                    catch (FleetError) {}
+                }
+                $provider->failSsh=true;
+                try { $panel->run('float-scan-probe',$choice); throw new RuntimeException('unreachable SSH accepted'); }
+                catch (FleetError) {}
+                $provider->failSsh=false;
+                $probe=$panel->run('float-scan-probe',$choice)['probe'];
+                check(!$provider->steps && !$db->get('float-scan') && strlen($probe)===32,'checking connectivity must not create an IP or start a scan');
+                $start+=['selection'=>'manual','probe'=>$probe];
+                try { $panel->run('float-scan-start',array_replace($start,['loc'=>'ash'])); throw new RuntimeException('changed selection accepted'); }
+                catch (FleetError) {}
+                $provider->records['relay.example.org']=['id'=>'test-record','content'=>'1.1.1.9'];
+                try { $panel->run('float-scan-start',$start); throw new RuntimeException('changed DNS accepted'); }
+                catch (FleetError) {}
+                unset($provider->records['relay.example.org']);
+                $panel->run('float-scan-start',$start);
+                check(!$db->get('float-scan-probe:x') && $db->settings()['nodes']['x']['mode']==='paused',
+                    'manual selection should consume its check and preserve the paused mode');
+                foreach ([4,20,36,52,64,76,84,92,100,108] as $delay) { $advance($now+$delay); }
+                check(count($live->liveRequests)===1 && str_contains($live->jobs['job-1']['_source'],'@1.1.1.2:2053')
+                    && in_array('attach',$provider->steps,true) && in_array('rename',$provider->steps,true) && !$provider->dnsChanges
+                    && $db->settings()['nodes']['x']['mode']==='paused',
+                    'the explicit paused target should complete Live and publish its healthy temporary IP without changing DNS');
+                return;
+            }
             if ($case==='archive-held-batch') {
                 $held=['batch'=>'held-round','stage'=>'hold','resume'=>'batch-delete','endReason'=>'finalized',
                     'finishRequested'=>true,'identity'=>[7],'nodeName'=>'test','budget'=>2,'built'=>1,'lanes'=>[]];

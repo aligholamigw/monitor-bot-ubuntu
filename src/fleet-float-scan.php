@@ -6,6 +6,7 @@ final class FleetFloatScan
 {
     use FleetFloatVerification;
     public const ACCOUNT_LIMIT=100;
+    private const MANUAL_PROBE_TTL=300;
     private const RETEST_DELAY=3600;
     private const WINDOW_SECONDS=3600;
     public const LIVE_SLOTS=['floating_active','floating_active_2'];
@@ -148,7 +149,59 @@ final class FleetFloatScan
             'hostPin'=>hash('sha256',$node['hostKey'])];
         $state=$db->get('state:'.$run['node']);
         if (!empty($run['inPlace'])) { $state['ip']=$run['recordIp']; }
-        return (new FleetReview($db,new FleetApi($cfg,$db->base)))->matched($link,$node,$state,$now,empty($run['inPlace']));
+        $manual=self::manualTarget($run);
+        if ($manual && !empty($db->get('pg:'.$run['node'])['job'])) { return null; }
+        $matched=(new FleetReview($db,new FleetApi($cfg,$db->base)))
+            ->matched($link,$node,$state,$now,empty($run['inPlace']),$manual);
+        if ($manual && isset($run['manualCheck']) && (($state['ip']??null)!==$run['manualCheck'][0]
+            || !$matched || hash('sha256',$matched['source'])!==$run['manualCheck'][1])) { return null; }
+        return $matched;
+    }
+
+    private static function manualTarget(array $run): bool
+    {
+        return isset($run['manualSelection']) && $run['manualSelection']===[$run['node'],$run['entry']];
+    }
+
+    private function namedTarget(string $nodeId,string $entry,string $zone,array $inventory,int $now,bool $manual): array
+    {
+        $node=$this->api->cfg['nodes'][$nodeId]??null;
+        ensureFleet($node && ($manual || $node['mode']==='live') && $node['user']==='root',
+            'سرور تست با SSH کاربر root لازم است.');
+        $server=$this->api->server($node,$inventory);
+        ensureFleet($zone===$server['zone'],'لوکیشن باید در منطقهٔ شبکهٔ سرور باشد.');
+        $target=['node'=>$nodeId,'nodeName'=>$node['name'],'entry'=>$entry,'identity'=>self::identity($node),
+            'zone'=>$zone,'prefix'=>$this->api->cfg['prefix'],'directOnly'=>false];
+        if ($manual) { $target['manualSelection']=[$nodeId,$entry]; }
+        $matched=self::source($this->db,$target,$now);
+        ensureFleet($matched!==null,'کانفیگ انتخابی، IP فعلی و سلامت تازهٔ سرور تست باید در مانیتورینگ تأیید شوند.');
+        $checked=[];
+        if ($manual) {
+            $active=$this->db->get('state:'.$nodeId)['ip'];
+            $record=$this->api->record($node);
+            $assigned=array_filter($inventory['floats'],static fn($f)=>$f['server']===$server['id'] && !$f['blocked']);
+            ensureFleet($record['content']===$active && ($active===$server['ip'] || in_array($active,array_column($assigned,'ip'),true)),
+                'DNS و مالکیت IP کانفیگ روی سرور انتخابی تأیید نشد.');
+            $target['manualCheck']=[$active,hash('sha256',$matched['source'])];
+            $checked=[$server['ip'],$record['id']??null,...$target['manualCheck']];
+            ensureFleet($target['prefix']!=='','پیشوند مخزن شناور را تنظیم کنید.');
+        }
+        $this->api->ssh($node,$server);
+        return [$target,$checked];
+    }
+
+    public function probeManual(string $id,string $entry,string $location,int $now): array
+    {
+        ensureFleet($id!=='' && $entry!=='','سرور و کانفیگ تست را انتخاب کنید.');
+        $zone=array_column($this->api->floatingLocations(),null,'name')[$location]['network_zone']??'';
+        ensureFleet($zone!=='','لوکیشن معتبر هتزنر انتخاب کنید.');
+        [, $checked]=$this->namedTarget($id,$entry,$zone,$this->api->inventory(),$now,true);
+        $token=bin2hex(random_bytes(16));
+        $this->db->set('float-scan-probe:'.$id,[
+            'token'=>$token,'entry'=>$entry,'location'=>$location,'checked'=>$checked,
+            'revision'=>$this->api->cfg['revision'],'expires'=>$now+self::MANUAL_PROBE_TTL,
+        ]);
+        return ['probe'=>$token,'message'=>'SSH، مالکیت IP و کانفیگ انتخابی تأیید شدند.'];
     }
 
     public static function intent(FleetStore $db,int $now,array $usedTickets=[]): ?array
@@ -169,10 +222,17 @@ final class FleetFloatScan
     }
 
     public function start(string $nodeId,string $entry,string $location,int $count,int $retest,int $now,?int $budget=null,
-        ?array $checks=null,bool $retestFiltered=false): void
+        ?array $checks=null,bool $retestFiltered=false,?string $manualProbe=null): void
     {
         $previous=$this->db->get('float-scan');
         ensureFleet(!isset($previous['stage']) || $previous['stage']==='done','ابتدا اسکن جاری را تکمیل کنید.');
+        if ($manualProbe!==null) {
+            $probe=$this->db->get('float-scan-probe:'.$nodeId);
+            ensureFleet($retest===0 && $nodeId!=='' && is_string($probe['token']??null) && hash_equals($probe['token'],$manualProbe)
+                && $probe['entry']===$entry && $probe['location']===$location
+                && $probe['revision']===$this->api->cfg['revision'] && $now<$probe['expires'],
+                'ابتدا اتصال همین سرور و کانفیگ را بررسی کنید.');
+        }
         $inventory=$this->api->inventory();
         if ($retest>0) {
             $item=$this->result($retest);
@@ -186,15 +246,10 @@ final class FleetFloatScan
         if ($nodeId==='') {
             $target=$this->selectTestTarget([],$inventory,$zone,$now);
         } else {
-            $node=$this->api->cfg['nodes'][$nodeId]??null;
-            ensureFleet($node && $node['mode']==='live' && $node['user']==='root','سرور تست واقعی با SSH کاربر root لازم است.');
-            $server=$this->api->server($node,$inventory);
-            ensureFleet($zone===$server['zone'],'لوکیشن باید در منطقهٔ شبکهٔ سرور باشد.');
-            $target=['node'=>$nodeId,'nodeName'=>$node['name'],'entry'=>$entry,'identity'=>self::identity($node),
-                'zone'=>$zone,'prefix'=>$this->api->cfg['prefix'],'directOnly'=>false];
-            ensureFleet(self::source($this->db,$target,$now)!==null,
-                'کانفیگ فعال، IP فعلی و سلامت تازهٔ سرور تست باید در مانیتورینگ تأیید شوند.');
-            $this->api->ssh($node,$server);
+            [$target,$checked]=$this->namedTarget($nodeId,$entry,$zone,$inventory,$now,$manualProbe!==null);
+            if ($manualProbe!==null) {
+                ensureFleet($checked===$probe['checked'],'IP، DNS یا کانفیگ عوض شده است. اتصال را دوباره بررسی کنید.');
+            }
         }
         $run=$target+['stage'=>'ready','loc'=>$location,
             'remaining'=>$count,'total'=>$count,'done'=>0,'next'=>$now,'retest'=>$retest,
@@ -213,7 +268,17 @@ final class FleetFloatScan
                 'remaining'=>$budget,'built'=>0,'green'=>0,'red'=>0,'published'=>0,'deleted'=>0,'greenIds'=>[],'redIds'=>[],
                 'firstHour'=>true,'stage'=>'scanning','lanes'=>[],'unknown'=>0,'review'=>0,'skipped'=>0,'retestFiltered'=>$retestFiltered]);
         }
-        $this->save($run);
+        if ($manualProbe===null) { $this->save($run); return; }
+        $db=$this->db;
+        $db->db->beginTransaction();
+        try {
+            $this->save($run);
+            $db->set('float-scan-probe:'.$nodeId,[]);
+            $db->db->commit();
+        } catch (Throwable $error) {
+            $db->db->rollBack();
+            throw $error;
+        }
     }
 
     private function result(int $fid): array

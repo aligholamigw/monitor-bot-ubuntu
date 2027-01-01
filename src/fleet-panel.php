@@ -369,14 +369,19 @@ final class FleetPanel {
         }
         if ($action==='float-scan-options') {
             $catalog=new FleetCatalog($db);
-            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$db->get('inventory')['servers']??[],
+            return $catalog->view()+['locations'=>$api->floatingLocations(),'servers'=>$api->inventory()['servers'],
                 'slots'=>max(0,FleetFloatScan::ACCOUNT_LIMIT-$api->floatingCount())];
         }
-        if (in_array($action,['float-scan-start','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
+        if (in_array($action,['float-scan-start','float-scan-probe','float-scan-retest','float-scan-approve','float-scan-stop','float-scan-resume',
             'float-scan-continue','float-scan-finalize','float-scan-archive','float-free-delete','float-free-approve'],true)) {
             return $db->locked(function() use ($db,$api,$c,$action,$d,$id) {
                 ensureFleet($db->settings()['revision']===$c['revision'],'تنظیمات سرور تغییر کرده است.');
                 $scan=new FleetFloatScan($db,$api);
+                if ($action==='float-scan-probe') {
+                    ensureFleet(($d['revision']??null)===$c['revision'] && is_string($d['entry']??null)
+                        && is_string($d['loc']??null),'تنظیمات یا انتخاب سرور تغییر کرده است. فرم را دوباره باز کنید.');
+                    return $scan->probeManual($id,$d['entry'],$d['loc'],time());
+                }
                 if ($action==='float-scan-stop') {
                     ensureFleet(!isset($d['batch']) || is_string($d['batch']),'شناسهٔ دور اسکن نامعتبر است.');
                     $scan->stop(time(),$d['batch']??null);
@@ -424,9 +429,11 @@ final class FleetPanel {
                 }
                 $count=filter_var($d['count']??0,FILTER_VALIDATE_INT);
                 $budget=filter_var($d['budget']??$d['count']??0,FILTER_VALIDATE_INT);
+                $manual=($d['selection']??null)==='manual';
+                ensureFleet(!$manual || (is_string($d['probe']??null) && $d['probe']!==''),'ابتدا اتصال سرور را بررسی کنید.');
                 $scan->start($id,(string)($d['entry']??''),(string)($d['loc']??''),$count===false?0:$count,
                     0,time(),$budget===false?0:$budget,FleetFloatScan::checks($d['checks']??null),
-                    ($d['retestFiltered']??false)===true);
+                    ($d['retestFiltered']??false)===true,$manual?$d['probe']:null);
                 return ['message'=>'اسکن شناور ثبت شد.'];
             });
         }
