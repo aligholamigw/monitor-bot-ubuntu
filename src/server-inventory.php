@@ -76,6 +76,28 @@ final class ServerInventory
         return $hosts;
     }
 
+    public function collectDue(int $now): void
+    {
+        $telemetry=new ServerTelemetry($this->db);
+        $hosts=$this->db->sql('SELECT h.*,
+            COALESCE((SELECT MAX(at) FROM server_samples WHERE target=\'ssh:\'||h.id),0) AS last_sample
+            FROM inventory_hosts h WHERE last_sample<=? ORDER BY last_sample,h.id LIMIT 4',[$now-60])->fetchAll();
+        if ($hosts) { $this->collectSamples($hosts,$telemetry); }
+    }
+
+    private function collectSamples(array $hosts,ServerTelemetry $telemetry): array
+    {
+        $samples=$this->ssh->samples($hosts);
+        try {
+            foreach ($samples as $id=>$sample) {
+                $telemetry->write('ssh:'.$id,$sample['at']??time(),$sample,!isset($sample['error']));
+            }
+        } catch (Throwable $failure) {
+            Diagnostics::write($this->db->base,'telemetry.ssh_error',Diagnostics::error($failure));
+        }
+        return $samples;
+    }
+
     private function move(array $input): array
     {
         $panel=filter_var($input['panel']??null,FILTER_VALIDATE_INT);
@@ -130,15 +152,7 @@ final class ServerInventory
         if ($action==='inventory-sample') {
             $ids=$input['ids']??[];
             ensureFleet(is_array($ids) && count($ids)>0 && count($ids)<=4,'در هر درخواست حداکثر چهار سرور بررسی می‌شوند.');
-            $samples=$this->ssh->samples(array_map($this->get(...),array_values(array_unique($ids))));
-            try {
-                $telemetry=new ServerTelemetry($this->db);
-                foreach ($samples as $id=>$sample) {
-                    $telemetry->write('ssh:'.$id,time(),$sample,!isset($sample['error']));
-                }
-            } catch (Throwable $failure) {
-                Diagnostics::write($this->db->base,'telemetry.ssh_error',Diagnostics::error($failure));
-            }
+            $samples=$this->collectSamples(array_map($this->get(...),array_values(array_unique($ids))),new ServerTelemetry($this->db));
             return ['samples'=>$samples];
         }
         if ($action==='inventory-rename') {

@@ -4,7 +4,7 @@ declare(strict_types=1);
 final class ServerTelemetry
 {
     private static ?WeakMap $initialized=null;
-    public const RETENTION = 259200;
+    public const RETENTION = 8 * 86400;
     public const INTERVAL = 30;
 
     public function __construct(private FleetStore $db)
@@ -26,7 +26,9 @@ final class ServerTelemetry
 
     public function write(string $target,int $at,array $sample,bool $available): void
     {
-        $this->db->sql('INSERT OR REPLACE INTO server_samples VALUES(?,?,?,?,?,?,?)',[
+        $this->db->sql('INSERT INTO server_samples VALUES(?,?,?,?,?,?,?) ON CONFLICT(target,at) DO UPDATE SET
+            rx=excluded.rx,tx=excluded.tx,cpu=excluded.cpu,ram=excluded.ram,status=excluded.status
+            WHERE excluded.status=1 OR server_samples.status=0',[
             $target,intdiv($at,self::INTERVAL)*self::INTERVAL,$sample['rx']??null,$sample['tx']??null,
             $sample['cpu']??null,$sample['ram']??null,(int)$available,
         ]);
@@ -41,7 +43,7 @@ final class ServerTelemetry
     {
         $until=min($now,$until ?: $now);
         $from=max($from ?: $until-3600,$now-self::RETENTION);
-        ensureFleet($until-$from>=300,'بازه باید دست‌کم پنج دقیقه و در سه روز اخیر باشد.');
+        ensureFleet($until-$from>=300,'بازه باید دست‌کم پنج دقیقه و در هشت روز اخیر باشد.');
         $step=max(self::INTERVAL,(int)ceil(($until-$from)/(300*self::INTERVAL))*self::INTERVAL);
         $start=intdiv($from,$step)*$step;
         $result=$this->readHistory($target,$from,$until,$step,$start,$now-self::RETENTION);
@@ -49,6 +51,87 @@ final class ServerTelemetry
             $result['previous']=$this->readHistory($target,$from-86400,$until-86400,$step,$start-86400,$now-self::RETENTION);
         }
         return $result;
+    }
+
+    public function fleetHistory(array $panels,int $hours,int $now,bool $compare): array
+    {
+        $targets=$this->fleetTargets($panels);
+        $from=$now-$hours*3600;
+        $step=max(60,(int)ceil($hours*3600/(300*60))*60);
+        $start=intdiv($from,$step)*$step;
+        $result=$this->fleetSeries($targets,$from,$now,$step,$start,$now);
+        if ($compare) {
+            $result['previous']=$this->fleetSeries($targets,$from-86400,$now-86400,$step,$start-86400,$now);
+        }
+        return $result;
+    }
+
+    private function fleetTargets(array $panels): array
+    {
+        $db=$this->db;
+        $servers=array_column($db->get('inventory')['servers']??[],null,'id');
+        $links=$db->get('links');
+        $targets=[];
+        $identity=static function(string $address,string $fallback): string {
+            $address=strtolower(rtrim(trim($address),'.'));
+            $packed=inet_pton($address);
+            return $address===''?$fallback:'addr:'.($packed!==false?inet_ntop($packed):$address);
+        };
+        foreach ($db->settings()['nodes'] as $id=>$node) {
+            if (empty($node['edge'])) { continue; }
+            $key='edge:'.$id;
+            $targets[$key]=[$identity($servers[$node['serverId']??0]['ip']??'',$key),0];
+        }
+        foreach ($panels as $panel) {
+            if (!$panel['enabled']) { continue; }
+            foreach ($panel['nodes'] as $node) {
+                if (empty($node['key'])) { continue; }
+                $targets[$node['key']]=[$identity($node['address'],$node['key']),1];
+            }
+        }
+        if ($db->sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_hosts'")->fetchColumn()) {
+            foreach ($db->sql('SELECT id,ip FROM inventory_hosts') as $host) {
+                $key='ssh:'.$host['id'];
+                $edge=$targets['edge:'.($links[$host['id']]['node']??'')]??null;
+                $targets[$key]=[$edge[0]??$identity($host['ip'],$key),2];
+            }
+        }
+        return $targets;
+    }
+
+    private function fleetSeries(array $targets,int $from,int $until,int $step,int $start,int $now): array
+    {
+        $expected=count(array_unique(array_column($targets,0)));
+        $series=[];
+        $summary=['samples'=>0,'peak'=>null];
+        $rows=[];
+        if ($expected) {
+            // Average each source first so a faster sampler cannot inflate a host's share of a graph bucket.
+            $rows=$this->db->sql("WITH sources AS (
+                SELECT key AS target,json_extract(value,'$[0]') AS host,json_extract(value,'$[1]') AS priority FROM json_each(?)
+            ), source_means AS (
+                SELECT (s.at-?)/? AS bucket,p.host,p.priority,s.target,AVG(s.rx) AS rx,AVG(s.tx) AS tx
+                FROM sources p JOIN server_samples s ON s.target=p.target AND s.at BETWEEN ? AND ?
+                WHERE s.status=1 AND s.rx IS NOT NULL AND s.tx IS NOT NULL
+                GROUP BY s.target,bucket
+            ), ranked AS (
+                SELECT bucket,rx,tx,ROW_NUMBER() OVER (PARTITION BY bucket,host ORDER BY priority,target) AS position
+                FROM source_means
+            ) SELECT bucket,ROUND(SUM(rx),1) AS rx,ROUND(SUM(tx),1) AS tx,COUNT(*) AS covered
+              FROM ranked WHERE position=1 GROUP BY bucket",
+                [json_encode($targets,JSON_THROW_ON_ERROR),$start,$step,max($from,$now-self::RETENTION),$until])
+                ->fetchAll(PDO::FETCH_UNIQUE|PDO::FETCH_ASSOC);
+        }
+        for ($time=$start,$i=0;$time<=$until;$time+=$step,$i++) {
+            $row=$rows[$i]??null;
+            $covered=(int)($row['covered']??0);
+            $series[]=[$time,$row?(float)$row['rx']:null,$row?(float)$row['tx']:null,null,null,$covered,$row?$expected-$covered:0,false];
+            if ($row) {
+                $summary['samples']++;
+                $summary['peak']=max($summary['peak'],(float)$row['rx']+(float)$row['tx']);
+            }
+        }
+        return compact('from','until','step','series','summary','expected');
     }
 
     private function readHistory(string $target,int $from,int $until,int $step,int $start,int $floor): array

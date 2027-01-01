@@ -1384,6 +1384,14 @@ nav button {
 .plot-summary span { display:inline-flex; align-items:center; gap:5px; }
 .plot-summary span::before { content:''; width:16px; border-top:3px solid var(--teal); }
 .plot-summary .prior::before { border-top:2px dashed #536fa1; }
+.plot-summary .fleet-tx::before { border-color:#236caf; }
+.fleet-traffic { margin:0; min-width:0; }
+.fleet-traffic h2 { margin:0; }
+.fleet-traffic .telemetry-controls { align-items:center; margin:0; }
+.fleet-traffic .telemetry-controls label { flex:0 1 auto; }
+.fleet-traffic .telemetry-controls label:first-child { display:flex; flex-direction:row; align-items:center; gap:7px; }
+.fleet-traffic .telemetry-controls select { width:auto; }
+.fleet-traffic .telemetry-plot .plot-area canvas { height:238px; }
 .plot-summary b,.telemetry-cursor bdi { font-variant-numeric:tabular-nums; color:var(--ink); }
 .plot-summary strong { margin-inline-start:auto; }
 .telemetry-cursor { margin-top:5px; border-top:1px solid var(--line); min-height:46px; }
@@ -1397,6 +1405,7 @@ nav button {
 .review-filters label { flex:1 1 140px; }
 .review-filters input, .review-filters select { width:100%; }
 @media(max-width:720px) {
+  .fleet-traffic .telemetry-plot .plot-area canvas { height:188px; }
   .pulse-banner { padding:12px; gap:8px; }
   .pulse-banner > span { display:none; }
   .pulse-domain { justify-content:space-between; width:100%; }

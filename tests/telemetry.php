@@ -80,7 +80,22 @@ try {
         'prior-day slots outside retention remain empty and aligned');
     $telemetry->write($key,$now-ServerTelemetry::RETENTION-60,['rx'=>10],true);
     $telemetry->trim($now);
-    verifyTelemetry(!$db->sql('SELECT 1 FROM server_samples WHERE at<?',[$now-ServerTelemetry::RETENTION])->fetchColumn(),'three-day retention');
+    verifyTelemetry(!$db->sql('SELECT 1 FROM server_samples WHERE at<?',[$now-ServerTelemetry::RETENTION])->fetchColumn(),'bounded history retention');
+    $pg=$panels['p1']['nodes'][0]['key'];
+    $duplicate=$panels['p2']['nodes'][0]['key'];
+    $other=$panels['p1']['nodes'][1]['key'];
+    $oldAt=$now-6*86400;
+    $telemetry->write($pg,$oldAt,['rx'=>200,'tx'=>100],true);
+    $telemetry->write($duplicate,$oldAt,['rx'=>200,'tx'=>100],true);
+    $telemetry->write($other,$oldAt,['rx'=>0,'tx'=>400],true);
+    $telemetry->write($other,$oldAt,[],false);
+    $rollup=$telemetry->fleetHistory($panels,168,$now,true);
+    $bucket=array_values(array_filter($rollup['series'],fn($p)=>$p[0]<=$oldAt && $oldAt<$p[0]+$rollup['step']))[0];
+    verifyTelemetry($rollup['expected']===2 && $bucket[1]===200.0 && $bucket[2]===500.0 && $bucket[5]===2 && !$bucket[6] &&
+        count($rollup['series'])===count($rollup['previous']['series']) && $rollup['series'][0][0]-$rollup['previous']['series'][0][0]===86400,
+        'weekly total keeps old traffic, preserves zero, deduplicates hosts and aligns prior-day comparison');
+    verifyTelemetry(count(array_filter($rollup['series'],fn($p)=>$p[1]===null && $p[2]===null))>0,
+        'unmeasured fleet buckets remain gaps rather than zero traffic');
     $observer->configure('p1',['enabled'=>false]);
     $before=count($api->requests);
     $observer->collect('p1',$now+90);

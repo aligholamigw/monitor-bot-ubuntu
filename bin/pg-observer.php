@@ -8,7 +8,6 @@ umask(0077);
 $db=new FleetStore($base);
 $panel=$argv[1];
 $observer=new PasarGuardObserver($db);
-$automation=new AutomationPause($base['data_dir']);
 $lock=fopen($base['data_dir'].'/pg-observer-'.$panel.'.lock','c');
 if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) { exit; }
 $previous=[];
@@ -20,11 +19,9 @@ while (true) {
         $config=$observer->config($panel);
         if ($config!==$previous) { $last=0; $backoff=0; $previous=$config; }
         if (!empty($config['enabled']) && $now-$last>=max($backoff,$observer->interval($panel,$now))) {
-            $ok=$automation->run(fn()=>$observer->collect($panel,$now));
-            if ($ok!==null) {
-                $last=$now;
-                $backoff=$ok?0:min(300,max(60,$backoff*2));
-            }
+            $ok=$observer->collect($panel,$now);
+            $last=$now;
+            $backoff=$ok?0:min(300,max(60,$backoff*2));
         }
     } catch (Throwable $failure) {
         Diagnostics::write($base,'telemetry.worker',['panel'=>$panel]+Diagnostics::error($failure));

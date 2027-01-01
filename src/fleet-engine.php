@@ -277,11 +277,11 @@ final class FleetEngine {
         $this->db->set('state:'.$id,$st);
         return $added;
     }
-    public function tick(array $feeds,int $now): void {
+    public function tick(array $feeds,int $now,bool $observeOnly=false): void {
         $db=$this->db;
-        $this->watchReboots($now);
+        if (!$observeOnly) { $this->watchReboots($now); }
         foreach($this->api->cfg['nodes'] as $id=>$n) {
-            if ($this->automation?->paused()) { return; }
+            $readOnly=$observeOnly || $this->automation?->paused();
             $st=$db->get('state:'.$id); $previous=$st['error']??'';
             $job=$db->get('job:'.$id);
             $before=$st['streak']??0;
@@ -298,7 +298,7 @@ final class FleetEngine {
                 self::countRound($st,$signal,max($n['floor'],$st['grace']??0));
                 // Reach the primary IP even when the edge panel went down with the floating IP.
                 $rebootPending=(bool)$db->get('reboot:'.$id);
-                $liveEdge=$n['edge'] && $n['mode']==='live' && !$job && !$rebootPending && $now>=($st['grace']??0);
+                $liveEdge=!$readOnly && $n['edge'] && $n['mode']==='live' && !$job && !$rebootPending && $now>=($st['grace']??0);
                 if ($st['signal']==='healthy' && isset($st['newIp']) && $st['ip']===$st['newIp']
                     && min(array_column($st['votes'],'ts'))>max($st['lastChange']??0,$st['repairAt']??0)) {
                     unset($st['newIp']); $db->event($n['name'],'recover','سلامت IP جدید تأیید شد.');
@@ -316,14 +316,14 @@ final class FleetEngine {
                 }
                 $phase='direct'; $edgeError=null;
                 $pasarReason=null;
-                if ($n['edge'] && !$rebootPending) {
+                if ($n['edge'] && (!$rebootPending || $readOnly)) {
                     $st['traffic_baseline']=$this->trafficBaseline($id,$now);
-                    if ($liveEdge && self::edgeWarning($st,$now,$n['floor'])!==null) {
+                    if ($liveEdge && !$this->automation?->paused() && self::edgeWarning($st,$now,$n['floor'])!==null) {
                         $this->earlyHaproxy($id,$n,$st,null,$now);
                     }
                     try {
                         $edge=$this->api->edge($n);
-                        if ($liveEdge) { $this->earlyHaproxy($id,$n,$st,$edge,$now); }
+                        if ($liveEdge && !$this->automation?->paused()) { $this->earlyHaproxy($id,$n,$st,$edge,$now); }
                         $reference=$st['incident']['base']??$st['traffic_baseline']??$edge['base'];
                         if (isset($st['early_haproxy']) && !$st['early_haproxy']['baseline']) {
                             $st['early_haproxy']['baseline']=$reference;
@@ -350,6 +350,12 @@ final class FleetEngine {
                     }
                     $pasarReason??=self::pasarGuardReason($n,$st,$st['traffic_baseline'],null,$now);
                 }
+                $st['phase']=$phase;
+                $st['edge_error']=$edgeError;
+                if ($readOnly || $this->automation?->paused()) {
+                    $db->set('state:'.$id,$st);
+                    continue;
+                }
                 $watching=!$domainWaiting && !$job && $n['mode']==='live' && $this->watchRotatedEdge($id,$n,$st,$now);
                 if (!$watching && $pasarReason!==null && !$rebootPending && !$job && $n['mode']==='live') {
                     $this->queuePasarGuard($id,$n,$pasarReason,$now);
@@ -359,8 +365,6 @@ final class FleetEngine {
                 $pgPending=!empty($db->get('pg:'.$id)['job']);
                 $likely=!$domainWaiting && $pasarReason===null && !$pgPending && (self::filterConfirmed($st,$n,$now)
                     || ($n['edge'] && self::targetedAfterReload($st,$now)));
-                $st['phase']=$phase;
-                $st['edge_error']=$edgeError;
                 $decision=match(true) {
                     $domainWaiting=>'waiting_for_new_domain',
                     $rebootPending=>'waiting_for_reboot_restore',

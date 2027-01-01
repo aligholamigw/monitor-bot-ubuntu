@@ -158,9 +158,7 @@ try {
     }
     if ($action==='telemetry-nodes') {
         $observer=new PasarGuardObserver($db);
-        if (($d['visible']??false)===true && !(new AutomationPause($config['data_dir']))->paused()) {
-            $observer->noteViewer(time());
-        }
+        if (($d['visible']??false)===true) { $observer->noteViewer(time()); }
         $panels=$observer->view();
         $edges=[];
         foreach ($db->settings()['nodes'] as $id=>$node) {
@@ -168,19 +166,19 @@ try {
             $state=$db->get('state:'.$id);
             $edges[]=['id'=>$id,'key'=>'edge:'.$id,'name'=>$node['name'],'sample'=>$state['edge']??[]];
         }
-        respond(compact('panels','edges'));
+        respond(compact('panels','edges')+['automation'=>(new AutomationPause($config['data_dir']))->status()]);
     }
     if ($action==='telemetry-history') {
         $key=$d['key']??'';
         ensureFleet(is_string($key) && preg_match('/^(?:pg:p[12]:[0-9a-f]{16}:[0-9]{1,20}|(?:ssh|edge):[a-zA-Z0-9_-]{1,64})$/D',$key),'مقصد نمودار معتبر نیست.');
         respond((new ServerTelemetry($db))->history($key,(int)($d['from']??0),(int)($d['until']??0),time(),($d['compare']??false)===true));
     }
+    if ($action==='telemetry-fleet') {
+        $hours=$d['hours']??24;
+        ensureFleet(is_int($hours) && in_array($hours,[6,24,72,168],true),'بازهٔ ترافیک معتبر نیست.');
+        respond((new ServerTelemetry($db))->fleetHistory((new PasarGuardObserver($db))->view(),$hours,time(),($d['compare']??true)===true));
+    }
     if (str_starts_with($action,'inventory-') || str_starts_with($action,'terminal-')) {
-        if ($action==='inventory-sample' && ($d['manual']??false)!==true) {
-            respond((new AutomationPause($config['data_dir']))->run(
-                fn()=>(new ServerInventory($db))->run($action,$d,$terminalOwner))
-                ?? ['samples'=>[],'automationPaused'=>true]);
-        }
         respond((new ServerInventory($db))->run($action,$d,$terminalOwner));
     }
     if ($action==='diagnostics-download') {

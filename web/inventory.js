@@ -141,8 +141,9 @@ function hostCards() {
 
 function inventoryPage() {
   return `<section class="host-overview">
-    <div class="host-intro"><div><h2>آمار سرورها</h2><p>تاریخچهٔ سه‌روزهٔ پاسارگارد و دوکو · اتصال SSH برای مدیریت سرورها</p></div>
+    <div class="host-intro"><div><h2>آمار سرورها</h2><p>ترافیک و مصرف منابع پاسارگارد، دوکو و سرورهای ثبت‌شده با SSH</p></div>
       <div class="row">${btn('اتصال اشتراک‌ها','inventory-subs')}${btn('＋ افزودن سرور','inventory-add','','primary')}</div></div>
+    ${fleetTrafficCard()}
     <div id="telemetry-sources"></div>
     <h2>سرورهای ثبت‌شده با SSH</h2>
     <div class="host-toolbar"><label><span>جست‌وجوی سرور</span><input id="host-search" type="search" autocomplete="off" placeholder="نام یا آدرس IP" value="${esc(hostView.query)}"></label>
@@ -178,7 +179,7 @@ function stopHostReads() {
   hostView.pending.clear();
 }
 
-async function refreshHosts(ids = sampledHosts().map((host)=>host.id),manual=false) {
+async function refreshHosts(ids = sampledHosts().map((host)=>host.id)) {
   if (!hostIsVisible() || !ids.length || hostView.drag) return;
   stopHostReads();
   const ticket=hostView.ticket;
@@ -191,9 +192,8 @@ async function refreshHosts(ids = sampledHosts().map((host)=>host.id),manual=fal
     for (let i=0;i<ids.length && hostIsVisible() && ticket===hostView.ticket;i+=4) {
       const batch=ids.slice(i,i+4);
       try {
-        const response=await api('inventory-sample',{ids:batch,manual},controller.signal);
+        const response=await api('inventory-sample',{ids:batch},controller.signal);
         if (ticket!==hostView.ticket || !hostIsVisible()) return;
-        if (response.automationPaused) return;
         for (const id of batch) {
           const sample=response.samples[id];
           if (sample && !sample.error) {
@@ -227,10 +227,12 @@ async function refreshHosts(ids = sampledHosts().map((host)=>host.id),manual=fal
 
 async function openInventory() {
   stopHostReads();
+  stopFleetTraffic();
   hostView.loading=true;
   hostView.available=false;
   const ticket=hostView.ticket;
   render();
+  refreshFleetTraffic();
   refreshTelemetry();
   try {
     const result=await api('inventory-list');
@@ -381,7 +383,7 @@ async function hostAction(op,id) {
     case 'inventory-link': return linkHost(host,await api('inventory-catalog'));
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
-    case 'inventory-one': refreshHosts([id],true); return;
+    case 'inventory-one': refreshHosts([id]); return;
     case 'inventory-history': return showTelemetry('ssh:'+id,host?.name||'سرور');
     case 'inventory-prev':
     case 'inventory-next':

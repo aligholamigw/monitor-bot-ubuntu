@@ -143,8 +143,8 @@ final class PanelMcp
                 'hours'=>$integer(1,72),'until'=>['type'=>'integer','minimum'=>1],
                 'before'=>['type'=>'number','minimum'=>1],'limit'=>$integer(1,100),
             ]],
-            'get_server_metrics'=>['List known telemetry targets, or read stored traffic, RAM, CPU and traffic drops for one target or exact server name. Data is retained for 72 hours.', [
-                'target'=>$string,'hours'=>$integer(1,72),'until'=>['type'=>'integer','minimum'=>1],
+            'get_server_metrics'=>['List known telemetry targets, or read stored traffic, RAM, CPU and traffic drops for one target or exact server name. Data is retained for eight days.', [
+                'target'=>$string,'hours'=>$integer(1,168),'until'=>['type'=>'integer','minimum'=>1],
                 'include_series'=>['type'=>'boolean'],'compare_previous_day'=>['type'=>'boolean'],
             ]+$page],
             'list_floating_ips'=>['Read the cached Hetzner floating IP inventory, reservations and recent per-network tests. An exact IP filter includes detailed tests and recorded filtering or deletion history.', [

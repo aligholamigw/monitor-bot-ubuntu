@@ -151,10 +151,10 @@ if ((panel)); then
     install -d -m 0755 "$app_dir/web" "$app_dir/web/vendor"
     install -m 0644 "$source_dir"/web/{router.php,index.html,panel.js,panel.css,inventory.js,telemetry.js,review.html,review.js,vazirmatn.woff2,Vazirmatn-LICENSE} "$app_dir/web/"
     install -m 0644 "$source_dir"/web/vendor/{xterm.js,xterm.css,xterm-LICENSE} "$app_dir/web/vendor/"
-    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,haproxy-first-data.php,haproxy-retired-sockets.php,pg-observer.php,inventory-terminal.py,refresh-subscriptions.php} "$app_dir/bin/"
+    install -m 0644 "$source_dir"/bin/{fleet.php,fleet-maintenance.php,fleet-feed.php,haproxy-first-data.php,haproxy-retired-sockets.php,pg-observer.php,inventory-observer.php,inventory-terminal.py,refresh-subscriptions.php} "$app_dir/bin/"
     install -m 0644 "$source_dir"/deploy/{haproxy-first-data.sh,haproxy-retired-sockets.py} "$app_dir/deploy/"
     install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"
-    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,pg-observer@,terminal,web}.service /etc/systemd/system/
+    install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,pg-observer@,inventory-observer,terminal,web}.service /etc/systemd/system/
     install -m 0644 "$source_dir"/deploy/monitor-bot-subscriptions.{service,timer} /etc/systemd/system/
     if [[ -f /etc/systemd/system/monitor-bot-https-renew.service ]]; then
         install -m 0644 "$source_dir/deploy/monitor-bot-https-renew.service" /etc/systemd/system/
@@ -168,7 +168,7 @@ systemctl restart monitor-bot-poll.service
 systemctl is-active --quiet monitor-bot-poll.service || fail 'Polling service did not start. Check journalctl -u monitor-bot-poll.'
 install -m 0644 "$source_dir/deploy/monitor-bot.cron" "$cron_file"
 if ((panel)); then
-    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-pg-observer@p1 monitor-bot-pg-observer@p2 monitor-bot-terminal monitor-bot-web)
+    panel_units=(monitor-bot-fleet-feed@p1 monitor-bot-fleet-feed@p2 monitor-bot-fleet monitor-bot-fleet-maintenance monitor-bot-pg-observer@p1 monitor-bot-pg-observer@p2 monitor-bot-inventory-observer monitor-bot-terminal monitor-bot-web)
     systemctl enable "${panel_units[@]}"
     systemctl restart "${panel_units[@]}"
     sleep 2

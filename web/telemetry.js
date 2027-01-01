@@ -3,6 +3,58 @@
 let telemetryCache=null;
 let telemetryReading=false;
 let telemetryRequest=null;
+let fleetTrafficRequest=null, fleetTrafficDispose=null, fleetTrafficUpdated=0;
+const fleetTrafficOptions={hours:24,compare:true,metrics:{}};
+
+function fleetTrafficCard() {
+  return '<section class="panel fleet-traffic"><div class="telemetry-heading"><h2>مجموع ترافیک سرورها</h2>'+
+    '<div class="telemetry-controls"><label>بازه'+select('fleet-hours',{6:'۶ ساعت',24:'۲۴ ساعت',72:'۳ روز',168:'۷ روز'},fleetTrafficOptions.hours)+'</label>'+
+    '<label class="telemetry-compare"><input type="checkbox" name="fleet-compare" '+(fleetTrafficOptions.compare?'checked':'')+'> مقایسه با روز قبل</label></div>'+
+    '</div><div id="fleet-traffic-body" aria-live="polite">در حال خواندن ترافیک…</div></section>';
+}
+
+function stopFleetTraffic() {
+  fleetTrafficRequest?.abort();
+  fleetTrafficRequest=null;
+  fleetTrafficDispose?.();
+  fleetTrafficDispose=null;
+  fleetTrafficUpdated=0;
+}
+
+async function refreshFleetTraffic(force=false) {
+  const target=$('#fleet-traffic-body');
+  const interval=fleetTrafficOptions.hours>=72?180000:60000;
+  if (!target || page!=='hosts' || (!force && (fleetTrafficRequest || Date.now()-fleetTrafficUpdated<interval))) return;
+  if (force) { fleetTrafficRequest?.abort(); }
+  const request=new AbortController();
+  fleetTrafficRequest=request;
+  try {
+    const history=await api('telemetry-fleet',{hours:fleetTrafficOptions.hours,compare:fleetTrafficOptions.compare},request.signal);
+    if (request.signal.aborted || !target.isConnected) return;
+    fleetTrafficDispose?.();
+    fleetTrafficDispose=null;
+    const latest=history.series.filter(p=>p[5]>0).at(-1);
+    const caption=latest?'آخرین بازه '+date(latest[0])+' · '+num(latest[5])+' از '+num(history.expected)+' سرور':'';
+    const note='<p class="compare-note">'+(caption?caption+' · ':'')+'هر نقطه '+num(history.step/60)+' دقیقه. سایهٔ هشدار یعنی دادهٔ بعضی سرورها نرسیده است.</p>';
+    target.innerHTML=(history.summary.samples || history.previous?.summary.samples)?note+
+      telemetryPlotMarkup('دریافت و ارسال','fleet'):'<p class="telemetry-empty">در این بازه دادهٔ ترافیک ثبت نشده است.</p>';
+    fleetTrafficDispose=target.querySelector('canvas')?
+      bindTelemetryPlot(target.querySelector('canvas'),history,{metrics:fleetTrafficOptions.metrics,smooth:false}):null;
+    fleetTrafficUpdated=Date.now();
+  } catch (error) {
+    if (!request.signal.aborted && target.isConnected && !target.querySelector('canvas')) target.textContent=error.message;
+  } finally { if (fleetTrafficRequest===request) fleetTrafficRequest=null; }
+}
+
+document.addEventListener('change',event=>{
+  const field=event.target;
+  if (!field.closest('.fleet-traffic')) return;
+  if (field.name==='fleet-hours') fleetTrafficOptions.hours=Number(field.value);
+  else if (field.name==='fleet-compare') fleetTrafficOptions.compare=field.checked;
+  else return;
+  refreshFleetTraffic(true);
+});
+setInterval(()=>{ if (!document.hidden && !modal.open) refreshFleetTraffic(); },12000);
 
 function telemetryNumber(value,suffix='') {
   return Number.isFinite(value) ? num(value)+suffix : '—';
@@ -76,7 +128,14 @@ async function refreshTelemetry() {
   telemetryReading=true;
   try {
     const result=await api('telemetry-nodes',{visible:true});
-    if (hostIsVisible() && !modal.open) { telemetryCache=result; telemetryNodes(); }
+    if (hostIsVisible() && !modal.open) {
+      if (result.automation && data.automation!==result.automation) {
+        data.automation=result.automation;
+        renderAutomationBadge();
+      }
+      telemetryCache=result;
+      telemetryNodes();
+    }
   } catch (error) {
     if (hostIsVisible() && !telemetryCache && $('#telemetry-sources')) {
       $('#telemetry-sources').textContent=error.message;
@@ -112,7 +171,7 @@ function telemetryAction(op,id) {
 
 function showTelemetry(key,name) {
   dialog('تاریخچهٔ '+esc(name),'<form id="telemetry-history-form" class="host-form">'+
-    '<div class="telemetry-controls"><label>بازه'+select('hours',{1:'۱ ساعت',6:'۶ ساعت',24:'۲۴ ساعت',48:'۴۸ ساعت',72:'۷۲ ساعت',custom:'دلخواه'},6)+'</label>'+
+    '<div class="telemetry-controls"><label>بازه'+select('hours',{1:'۱ ساعت',6:'۶ ساعت',24:'۲۴ ساعت',48:'۴۸ ساعت',72:'۷۲ ساعت',168:'۷ روز',custom:'دلخواه'},6)+'</label>'+
     '<label>نما'+select('view',{all:'همهٔ شاخص‌ها',traffic:'فقط شبکه',resources:'فقط منابع',drops:'فقط افت‌ها'},'all')+'</label>'+
     '<label class="telemetry-compare"><input type="checkbox" name="compare"> مقایسه با همین ساعت روز قبل</label>'+
     '<label class="telemetry-compare"><input type="checkbox" name="smooth" checked> نمایش روند</label>'+
@@ -174,7 +233,7 @@ function renderTelemetryHistory(target,history,view,controls) {
   const result=(title,value)=>'<div><span>'+title+'</span><strong>'+value+'</strong></div>';
   const comparison=previous && view!=='drops'?'<p class="compare-note">خط‌چین روز قبل · '+date(previous.from)+' تا '+date(previous.until)+
     ' · محاسبه فقط در زمان‌های مشترک'+
-    (previous.partial?' بخشی از روز قبل خارج از سه روز نگهداری است.':'')+'</p>':'';
+    (previous.partial?' بخشی از روز قبل خارج از دورهٔ نگهداری است.':'')+'</p>':'';
   target.innerHTML='<div class="telemetry-summary">'+
     result('بیشینهٔ ترافیک',ltr(hostRate(summary.peak)))+
     result('بیشینهٔ CPU',telemetryNumber(summary.cpu,'٪'))+
@@ -202,6 +261,7 @@ const historyMetrics={
   rx:{label:'دریافت',read:p=>p[1]}, tx:{label:'ارسال',read:p=>p[2]},
   cpu:{label:'CPU',read:p=>p[3]}, ram:{label:'رم',read:p=>p[4]},
 };
+historyMetrics.both={...historyMetrics.total,label:'دریافت و ارسال'};
 
 function telemetryPlotMarkup(title,key) {
   return '<section class="telemetry-plot"><div class="telemetry-heading"><h3>'+title+'</h3>'+
@@ -246,7 +306,8 @@ function bindTelemetryPlot(canvas,history,controls) {
   const plot=canvas.closest('.telemetry-plot'), axis=plot.querySelector('.telemetry-axis').children;
   const guide=plot.querySelector('.plot-guide'), output=plot.querySelector('output');
   const resource=canvas.dataset.metric==='resources';
-  const keys=resource?['cpu','ram']:['total','rx','tx'];
+  const fleet=canvas.dataset.metric==='fleet';
+  const keys=resource?['cpu','ram']:fleet?['both','total','rx','tx']:['total','rx','tx'];
   const format=value=>Number.isFinite(value)?resource?telemetryNumber(value,'٪'):hostRate(value):'—';
   const choices=plot.querySelector('.segmented');
   const slot=canvas.dataset.metric;
@@ -269,18 +330,26 @@ function bindTelemetryPlot(canvas,history,controls) {
     canvas.setAttribute('aria-label',label+' · با کلیدهای چپ و راست زمان را تغییر دهید');
     current=points.map(read);
     old=previous.map(read);
-    const paired=current.flatMap((v,i)=>Number.isFinite(v) && (!previous.length || Number.isFinite(old[i]))?[i]:[]);
+    const paired=current.flatMap((v,i)=>Number.isFinite(v) && (!previous.length || (Number.isFinite(old[i]) &&
+      (!fleet || (!points[i][6] && !previous[i]?.[6]))))?[i]:[]);
     const average=values=>paired.length?paired.reduce((sum,i)=>sum+values[i],0)/paired.length:null;
     const a=average(current), b=previous.length?average(old):null;
     plot.querySelector('.plot-summary').innerHTML='<span>میانگین بازه <b>'+ltr(format(a))+'</b></span>'+
       (previous.length?'<span class="prior">روز قبل <b>'+ltr(format(b))+'</b></span><strong>'+
-        (!paired.length?'بدون دادهٔ مشترک':metricDelta(a,b,resource))+'</strong>':'');
+        (!paired.length?'بدون نمونهٔ کامل مشترک':metricDelta(a,b,resource))+'</strong>':'')+
+      (metric==='both'?'<span class="fleet-rx">دریافت بالا</span><span class="fleet-tx">ارسال پایین</span>':'');
     // Raw extrema set the scale even in trend view.
-    const peak=Math.max(1,...current.filter(Number.isFinite),...old.filter(Number.isFinite));
+    lines=metric==='both' ? [
+      {values:previous.map(historyMetrics.rx.read),color:'#536fa1',prior:true},
+      {values:previous.map(historyMetrics.tx.read),color:'#536fa1',prior:true,negative:true},
+      {values:points.map(historyMetrics.rx.read),color:'#007969'},
+      {values:points.map(historyMetrics.tx.read),color:'#236caf',negative:true},
+    ] : [{values:old,color:'#536fa1',prior:true},{values:current,color:'#007969'}];
+    const peak=Math.max(1,...lines.flatMap(line=>line.values.filter(Number.isFinite)));
     const unit=10**Math.floor(Math.log10(peak));
     maximum=resource?100:Math.ceil(peak*2/unit)*unit/2;
     const radius=controls.smooth?2:0;
-    lines=[trendSeries(old,radius),trendSeries(current,radius)];
+    lines=lines.map(line=>({...line,values:trendSeries(line.values,radius)}));
     paint();
   }
   function inspect(i) {
@@ -291,7 +360,9 @@ function bindTelemetryPlot(canvas,history,controls) {
       return;
     }
     guide.style.left=x(i)+'px';
-    output.innerHTML='<strong>'+date(timestamp(i))+'</strong> <span>بازه '+ltr(format(current[i]))+'</span>'+
+    output.innerHTML='<strong>'+date(timestamp(i))+'</strong> '+
+      (metric==='both'?'<span>دریافت '+ltr(format(points[i][1]))+'</span><span>ارسال '+ltr(format(points[i][2]))+'</span>':
+        '<span>بازه '+ltr(format(current[i]))+'</span>')+
       (previous.length?'<span>روز قبل '+ltr(format(old[i]))+'</span><b>'+metricDelta(current[i],old[i],resource)+'</b>':'')+
       (points[i][7]?tag('افت','warn'):points[i][6]?tag('نمونهٔ ناقص','warn'):'');
   }
@@ -304,12 +375,14 @@ function bindTelemetryPlot(canvas,history,controls) {
     const ctx=canvas.getContext('2d');
     ctx.scale(dpr,dpr);
     const top=12,bottom=h-8;
-    const y=v=>bottom-(bottom-top)*v/maximum;
+    const duplex=metric==='both';
+    const zero=duplex?(top+bottom)/2:bottom;
+    const y=v=>zero-(zero-top)*v/maximum;
     ctx.font='11px Vazir, system-ui';
-    for (const v of [0,maximum/4,maximum/2,maximum*.75,maximum]) {
+    for (const v of duplex?[-maximum,-maximum/2,0,maximum/2,maximum]:[0,maximum/4,maximum/2,maximum*.75,maximum]) {
       ctx.strokeStyle='#e4edef';
       ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(w-right,y(v));ctx.stroke();
-      ctx.fillStyle='#4c6670';ctx.fillText(format(v),1,y(v)+3,left-6);
+      ctx.fillStyle='#4c6670';ctx.fillText(format(Math.abs(v)),1,y(v)+3,left-6);
     }
     const step=(w-left-right)/Math.max(1,points.length-1);
     points.forEach((p,i)=>{
@@ -319,22 +392,22 @@ function bindTelemetryPlot(canvas,history,controls) {
       ctx.fillRect(start,top,Math.max(2,Math.min(w-right,x(i)+step/2)-start),bottom-top);
     });
     ctx.lineJoin='round';
-    lines.forEach((values,k)=>{
-      const color=k?'#007969':'#536fa1';
-      ctx.strokeStyle=color; ctx.fillStyle=color; ctx.lineWidth=k?2.3:2;
-      ctx.setLineDash(k?[]:[5,4]);
+    lines.forEach(({values,color,prior,negative})=>{
+      ctx.strokeStyle=color; ctx.fillStyle=color; ctx.lineWidth=prior?1.8:2.3;
+      ctx.setLineDash(prior?[5,4]:[]);
       let first=null;
-      const fill=ctx.createLinearGradient(0,top,0,bottom);
-      fill.addColorStop(0,'#008c7829');fill.addColorStop(1,'#008c7802');
+      const fill=ctx.createLinearGradient(0,negative?bottom:top,0,zero);
+      fill.addColorStop(0,color+'29');fill.addColorStop(1,color+'04');
       values.forEach((v,i)=>{
         if (!Number.isFinite(v)) return;
-        if (first===null) { first=i;ctx.beginPath();ctx.moveTo(x(i),y(v)); }
-        else ctx.lineTo(x(i),y(v));
+        const pos=y(negative?-v:v);
+        if (first===null) { first=i;ctx.beginPath();ctx.moveTo(x(i),pos); }
+        else ctx.lineTo(x(i),pos);
         if (Number.isFinite(values[i+1])) return;
         ctx.stroke();
-        if (first===i) ctx.fillRect(x(i)-1.5,y(v)-1.5,3,3);
-        else if (k) {
-          ctx.lineTo(x(i),bottom);ctx.lineTo(x(first),bottom);ctx.closePath();
+        if (first===i) ctx.fillRect(x(i)-1.5,pos-1.5,3,3);
+        else if (!prior) {
+          ctx.lineTo(x(i),zero);ctx.lineTo(x(first),zero);ctx.closePath();
           ctx.fillStyle=fill;ctx.fill();ctx.fillStyle=color;
         }
         first=null;

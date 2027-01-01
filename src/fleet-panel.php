@@ -470,22 +470,17 @@ final class FleetPanel {
             if (!$force && ($cached['domain']??'')===$n['dns'] && time()-($cached['at']??0)<120 && empty($cached['error'])) {
                 return ['dns'=>$cached];
             }
-            $refresh=function() use ($api,$n,$db,$c,$id) {
-                try {
-                    $record=$api->record($n);
-                    $cached=['domain'=>$n['dns'],'ip'=>$record['content'],'at'=>time()];
-                } catch (Throwable $error) {
-                    $cached=['domain'=>$n['dns'],'error'=>FleetEngine::error($error),'at'=>time()];
-                }
-                $current=$db->get('dns:'.$id);
-                if ($db->settings()['revision']===$c['revision'] && ($current['at']??0)<=$cached['at']) {
-                    $db->set('dns:'.$id,$cached);
-                }
-                return ['dns'=>$cached];
-            };
-            if ($force) { return $refresh(); }
-            return (new AutomationPause($base['data_dir']))->run($refresh)
-                ?? ['dns'=>($cached['domain']??null)===$n['dns']?$cached:[]];
+            try {
+                $record=$api->record($n);
+                $cached=['domain'=>$n['dns'],'ip'=>$record['content'],'at'=>time()];
+            } catch (Throwable $error) {
+                $cached=['domain'=>$n['dns'],'error'=>FleetEngine::error($error),'at'=>time()];
+            }
+            $current=$db->get('dns:'.$id);
+            if ($db->settings()['revision']===$c['revision'] && ($current['at']??0)<=$cached['at']) {
+                $db->set('dns:'.$id,$cached);
+            }
+            return ['dns'=>$cached];
         }
         if ($action==='probe') {
             ensureFleet((bool)$n,'ابتدا تنظیمات را ذخیره کنید.');

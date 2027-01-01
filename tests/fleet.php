@@ -74,7 +74,7 @@ class DemoApi extends FleetApi {
     public function edge(array $n,bool $reload=false): array {
         if ($reload) { $this->reloads++; return []; }
         if ($this->edgeOffline) { throw new FleetError('edge offline'); }
-        return ['base'=>100,'mbps'=>$this->traffic,'stamp'=>(string)++$this->tick];
+        return ['base'=>100,'mbps'=>$this->traffic,'stamp'=>(string)++$this->tick,'download_mbs'=>2.0,'upload_mbs'=>3.0];
     }
     public function pasarGuardNode(array $n): array { return $this->pg; }
     public function pasarGuardReconnect(array $n): void { $this->pgReconnects++; }
@@ -358,9 +358,21 @@ $pause->run(function() use ($pausePanel) {
 checkFleet((new AutomationPause($dir))->status()==='paused' && $pause->run(fn()=>throw new RuntimeException('admitted paused task'))===null,
     'a new process cannot admit work while paused');
 $db->set('dns:demo',['domain'=>$n['dns'],'ip'=>'1.1.1.3','at'=>1]);
-checkFleet($pausePanel->run('stock-dns',['id'=>'demo'])['dns']['ip']==='1.1.1.3'
-    && $pausePanel->run('stock-dns',['id'=>'demo','force'=>true])['dns']['ip']===$api->ip,
-    'automatic DNS reads use cache during pause and explicit refresh is allowed');
+checkFleet($pausePanel->run('stock-dns',['id'=>'demo'])['dns']['ip']===$api->ip,
+    'read-only DNS status refresh still works during pause');
+$observeCfg=$db->settings();
+$observeCfg['nodes']['demo']=$n;
+$observeCfg['nodes']['demo']['edge']=true;
+$observeCfg['nodes']['demo']['mode']='live';
+$observeApi=new DemoApi($observeCfg,$base);
+$observerEngine=new FleetEngine($db,$observeApi,$pause);
+$observerEngine->tick(sample($now),$now,true);
+$observerEngine->tick(sample($now+60),$now+60,true);
+$observedState=$db->get('state:demo');
+checkFleet($observedState['edge']['at']===$now+60 && $observeApi->tick===2
+    && (int)$db->sql("SELECT COUNT(*) FROM server_samples WHERE target='edge:demo' AND at>=?",[intdiv($now,30)*30])->fetchColumn()>=2
+    && !$observeApi->patches && !$observeApi->reboots && !$observeApi->reloads && !$observeApi->assigns && !$observeApi->steps,
+    'paused fleet reads live edge traffic and records history without mutating a server');
 $rebootsBefore=$api->reboots;
 $pausePanel->run('reboot-server',['id'=>'demo','revision'=>$db->settings()['revision'],'confirm'=>$n['name']]);
 checkFleet($api->reboots===$rebootsBefore+1 && $db->get('reboot:demo'),'the pause still allows an explicit reboot');
@@ -375,7 +387,7 @@ $pausePanel->run('reboot-follow-up',['id'=>'demo','revision'=>$db->settings()['r
 checkFleet(!$db->get('reboot:demo') && $api->reboots===$rebootsBefore+1,'the explicit follow-up restores the rebooted server without another reboot');
 checkFleet($pausePanel->run('automation-set',['paused'=>false])['automation']==='running'
     && $pause->run(fn()=>true)===true,'resuming reopens the worker gate');
-unset($pausePanel);
+unset($pausePanel,$observerEngine);
 $n=$node;
 $n['edge']=true;
 $api=new DemoApi($c,$base);

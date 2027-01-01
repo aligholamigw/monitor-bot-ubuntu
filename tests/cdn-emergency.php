@@ -34,6 +34,17 @@ $tests['CDN threshold one requires fresh red from each of the three primary work
     check(count($api->patches)===1,'one current red on all three networks should trigger once');
 };
 
+$tests['paused automation still records fresh CDN observations without changing DNS']=function(): void {
+    [$app,$api,$cfg]=context(['failure_threshold'=>1]);
+    $now=time()+40;
+    cdnRound($api,$cfg,$now,['mci-thr'=>'down','mkh-thr'=>'blocked','rightel'=>'down']);
+    $app->tick($now,null,true);
+    $target=$app->state['targets'][$cfg['domains'][0]];
+    check($app->state['last_run']===$now && $target['samples']['mci-thr']['status']==='down'
+        && !$api->patches && !$api->liveRequests && empty($target['pending']),
+        'observation continues without submitting replacement tests or DNS writes');
+};
+
 $tests['emergency alias reconciles lost response and returns to a tested A record during Status outage']=function(): void {
     [$app,$api,$cfg,$dir]=context(['failure_threshold'=>1,'require_live_preflight'=>true,
         'live_template'=>'vless://test@cdn.example.org:2053?type=ws']);

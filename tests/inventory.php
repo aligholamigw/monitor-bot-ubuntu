@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once dirname(__DIR__).'/src/automation-pause.php';
 require dirname(__DIR__).'/src/fleet-store.php';
 require dirname(__DIR__).'/src/server-inventory.php';
 
@@ -71,6 +72,12 @@ inventoryCheck($list['hosts']===[array_diff_key($rows[0],['host_key'=>true])+['p
 $panel->run('inventory-sample',['ids'=>[$id]],'fixture');
 inventoryCheck(end($fixture->calls)==='sample','on-demand sample invokes SSH');
 $other=$panel->run('inventory-enroll',array_replace($enroll,['ip'=>'192.0.2.10','confirmed'=>true]),'fixture')['host']['id'];
+$pause=new AutomationPause($dir);
+$pause->setPaused(true);
+$panel->collectDue(time());
+inventoryCheck($db->sql("SELECT cpu FROM server_samples WHERE target=?",['ssh:'.$other])->fetchColumn()==60,
+    'background read-only SSH sampler records history during an automation pause');
+$pause->setPaused(false);
 $bytes=count($fixture->calls);
 $panel->run('inventory-move',['id'=>$other,'panel'=>2],'fixture');
 $ordered=$panel->run('inventory-move',['id'=>$id,'panel'=>2,'before'=>$other],'fixture')['hosts'];

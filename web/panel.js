@@ -113,6 +113,7 @@ function toast(text, error = false) {
 }
 function gate() {
   stopHostReads();
+  stopFleetTraffic();
   csrf = '';
   modal.close();
   $('#gate').hidden = false;
@@ -223,11 +224,6 @@ function nodeIssue(id,n) {
   return '';
 }
 function dashboardPulse(issues) {
-  if (automationStopped()) {
-    return '<section class="pulse-banner attention"><span>'+icon('signal')+'</span><div><h2>'+
-      automationLabels[data.automation]+'</h2><small>آمار زیر از آخرین بررسی است.</small></div>'+
-      btn('تنظیمات','settings')+'</section>';
-  }
   const cdn=data.cdn, domains=Object.entries(cdn.targets);
   const uncertain=domains.filter(([,t])=>!t.current_ip || cdnSamples(t).some(x=>x.state!=='ok'));
   const paused=entries().filter(([,n])=>n.mode==='paused').length;
@@ -235,6 +231,7 @@ function dashboardPulse(issues) {
   if (cfg.hetzner) sources.add('hetzner');
   const sourceNames={hetzner:'هتزنر',p1:'پایش اول',p2:'پایش دوم'};
   const warnings=[
+    automationStopped()?automationLabels[data.automation]:'',
     ...Array.from(sources).filter(k=>data.health?.[k]!=='متصل').map(k=>(sourceNames[k]||'اتصال')+' · دریافت ناموفق'),
     !freshAt(data.beat,90)?'پایش سرورها به‌روز نیست':'',
     ...issues.map(([name,reason])=>ltr(name)+' · '+esc(reason)),
@@ -1026,7 +1023,7 @@ function settings() {
   const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
   return (
     card('عملیات خودکار پنل',
-      '<p>توقف شامل پایش، اسکن‌ها، تغییر DNS و IP، بازیابی سرورها و تمدید خودکار گواهی پنل است. فرمان‌های دستی مثل ری‌بوت در دسترس می‌مانند. صف‌ها تا فعال‌سازی دوباره منتظر می‌مانند.</p>',
+      '<p>پایش، نمودارها و آمار زنده ادامه دارند. با توقف، اسکن‌ها، ساخت و حذف IP، تغییر DNS و IP و بازیابی خودکار سرورها متوقف می‌شوند. فرمان‌های دستی در دسترس‌اند.</p>',
       '<div class="row" id="automation-control" aria-live="polite">'+automationControl()+'</div>')+
     card('دسترسی موقت برای بررسی',
       '<p>نمای فقط‌خواندنی شبکه‌ها، ترافیک و آخرین بازیابی‌ها را برای بررسی قبل از آپدیت به اشتراک بگذارید.</p>',
@@ -1343,7 +1340,7 @@ document.addEventListener('click', (e) => {
   safe(async () => {
     if (pages[op]) {
       if (page !== op) {
-        if (page === 'hosts') stopHostReads();
+        if (page === 'hosts') { stopHostReads(); stopFleetTraffic(); }
         page = op;
         filter = '';
         days = 14;

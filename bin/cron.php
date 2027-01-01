@@ -13,16 +13,15 @@ try {
     $until = microtime(true) + 50;
     do {
         $iteration = microtime(true);
-        if ($automation->paused()) { break; }
         try {
-            $automation->run(function() use ($automation,$until) {
+            $run=function(bool $observeOnly) use ($automation,$until) {
                 [$config, $store, $api] = application(max(0.5, min(32, $until - microtime(true))));
                 $app = new App($config, $store, $api);
                 $now = time();
                 if ($now - ($app->state['last_monitor_poll'] ?? 0) >= 60 || $app->state['live']['needs_monitor']) {
                     $app->state['last_monitor_poll'] = $now;
                     $app->state['live']['needs_monitor'] = false;
-                    try { $app->tick($now,$automation); }
+                    try { $app->tick($now,$observeOnly?null:$automation,$observeOnly); }
                     finally {
                         $state=$app->state;
                         $targets=[];
@@ -36,10 +35,12 @@ try {
                             'scan_paused'=>$state['scan']['paused'],'manual_paused'=>$state['manual']['paused']]);
                     }
                 }
-                if (!$automation->paused()) { $app->liveStep(time()); }
-                if ($automation->paused()) { $app->save(); }
+                if (!$observeOnly && !$automation->paused()) { $app->liveStep(time()); }
+                if ($observeOnly || $automation->paused()) { $app->save(); }
                 else { $app->flush(); }
-            });
+                return true;
+            };
+            if (!$automation->run(fn()=>$run(false))) { $run(true); break; }
         } catch (Throwable $e) {
             if ($e->getMessage() !== 'BUSY') { throw $e; }
         }

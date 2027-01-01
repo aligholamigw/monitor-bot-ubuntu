@@ -469,12 +469,12 @@ final class App
             $this->alert('patch-' . $domain, "⚠️ پاسخ تغییر DNS برای {$domain} قطعی نیست؛ اجرای بعدی ابتدا وضعیت Cloudflare را تطبیق می‌دهد.");
         }
     }
-    public function tick(?int $clock = null, ?AutomationPause $automation = null): void
+    public function tick(?int $clock = null, ?AutomationPause $automation = null, bool $observeOnly = false): void
     {
         $now = $clock ?? time();
         foreach ($this->config['domains'] as $domain) {
             $request = $this->state['targets'][$domain]['check_now'] ?? null;
-            if ($request && ($request['expires'] < $now || $this->state['paused'] || $this->state['dry_run'])) {
+            if (!$observeOnly && $request && ($request['expires'] < $now || $this->state['paused'] || $this->state['dry_run'])) {
                 unset($this->state['targets'][$domain]['check_now']);
                 $this->queue("⏱ درخواست فوری {$domain} پایان یافت.");
             }
@@ -510,7 +510,7 @@ final class App
         $simulated = [];
         foreach ($this->config['domains'] as $domain) {
             if ($automation?->paused()) { return; }
-            if (!empty($this->state['targets'][$domain]['pending']) && isset($dns[$domain])) {
+            if (!$observeOnly && !empty($this->state['targets'][$domain]['pending']) && isset($dns[$domain])) {
                 $this->reconcile($domain, $dns[$domain], $now, false);
                 $current=$this->state['targets'][$domain]['current_ip'];
                 if ($current && empty($this->state['targets'][$domain]['emergency_active'])) {
@@ -519,7 +519,7 @@ final class App
             }
         }
         if ($automation?->paused()) { return; }
-        $this->restoreCdnEmergency($dns,$now);
+        if (!$observeOnly) { $this->restoreCdnEmergency($dns,$now); }
         if ($automation?->paused()) { return; }
         try { $data = $this->api->monitor(); }
         catch (Throwable $e) {
@@ -547,7 +547,7 @@ final class App
                 && ($sources[$c['source_id'] ?? '']['name'] ?? '') === $this->config['source_name']
                 && ($sources[$c['source_id'] ?? '']['enabled'] ?? false) === true));
             if (count($matches) !== 1) {
-                $this->cancelUnsent($domain);
+                if (!$observeOnly) { $this->cancelUnsent($domain); }
                 $t['rotation_note'] = 'برای این دامنه دقیقاً یک کانفیگ فعال پیدا نشد.';
                 $t['samples'] = []; $this->alert('config-' . $domain, "⚠️ برای {$domain} دقیقاً یک کانفیگ فعال پیدا نشد؛ تعویض متوقف شد."); continue;
             }
@@ -605,6 +605,10 @@ final class App
                 }
                 if ($red && ($s['count'] ?? 0) >= $this->state['threshold']) { $trigger[] = $worker; }
                 if (($status === 'ok' || $acceptedWeak) && $ts > ($t['not_before'] ?? 0)) { $healthy++; }
+            }
+            if ($observeOnly) {
+                $t['rotation_note'] = 'پایش فعال است. تعویض خودکار از تنظیمات پنل متوقف است.';
+                continue;
             }
             if (!isset($dns[$domain])) {
                 $t['rotation_note'] = 'رکورد فعلی Cloudflare خوانده نشد.';
