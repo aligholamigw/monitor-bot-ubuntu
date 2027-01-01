@@ -260,6 +260,7 @@ final class FleetPanel {
             }
         }
         return compact('reviews','reviewHistory','floatProfiles','subscriptionsView','floatScan','states','inventory','jobs','pool','cdn','report','metrics','dnsRecords')+['config'=>FleetStore::visible($c),'health'=>$db->get('health'),
+            'automation'=>(new AutomationPause($base['data_dir']))->status(),
             'key'=>is_file($pub)?trim(file_get_contents($pub)):'','time'=>time(),'beat'=>$db->get('beat',0),
             'sources'=>[!empty($base['backup_monitor_url']),!empty($base['monitor_url'])]];
     }
@@ -305,6 +306,20 @@ final class FleetPanel {
     public function run(string $action,array $d): array {
         $db=$this->db; $c=$db->settings(); $base=$db->base;
         if ($action==='snapshot') { return $this->snapshot($c,$d); }
+        if ($action==='automation-status' || $action==='automation-set') {
+            $automation=new AutomationPause($base['data_dir']);
+            if ($action==='automation-status') { return ['automation'=>$automation->status()]; }
+            ensureFleet(is_bool($d['paused']??null),'وضعیت عملیات خودکار معتبر نیست.');
+            $automation->setPaused($d['paused']);
+            $status=$automation->status();
+            $message=match($status) {
+                'paused'=>'عملیات خودکار متوقف شد.',
+                'stopping'=>'شروع کار خودکار جدید متوقف شد. کارهای در جریان در حال پایان‌اند.',
+                default=>'عملیات خودکار فعال شد.',
+            };
+            $db->event('Panel','control',$message,false);
+            return ['automation'=>$status,'message'=>$message];
+        }
         if ($action==='cdn') {
             $app=new App($base,new Store($base['data_dir']),new Network($base));
             if (($d['cmd']??'')==='emergency') {
@@ -451,20 +466,26 @@ final class FleetPanel {
         }
         if ($action==='stock-dns' && $n) {
             $cached=$db->get('dns:'.$id);
-            if (empty($d['force']) && ($cached['domain']??'')===$n['dns'] && time()-($cached['at']??0)<120 && empty($cached['error'])) {
+            $force=($d['force']??false)===true;
+            if (!$force && ($cached['domain']??'')===$n['dns'] && time()-($cached['at']??0)<120 && empty($cached['error'])) {
                 return ['dns'=>$cached];
             }
-            try {
-                $record=$api->record($n);
-                $cached=['domain'=>$n['dns'],'ip'=>$record['content'],'at'=>time()];
-            } catch (Throwable $error) {
-                $cached=['domain'=>$n['dns'],'error'=>FleetEngine::error($error),'at'=>time()];
-            }
-            $current=$db->get('dns:'.$id);
-            if ($db->settings()['revision']===$c['revision'] && ($current['at']??0)<=$cached['at']) {
-                $db->set('dns:'.$id,$cached);
-            }
-            return ['dns'=>$cached];
+            $refresh=function() use ($api,$n,$db,$c,$id) {
+                try {
+                    $record=$api->record($n);
+                    $cached=['domain'=>$n['dns'],'ip'=>$record['content'],'at'=>time()];
+                } catch (Throwable $error) {
+                    $cached=['domain'=>$n['dns'],'error'=>FleetEngine::error($error),'at'=>time()];
+                }
+                $current=$db->get('dns:'.$id);
+                if ($db->settings()['revision']===$c['revision'] && ($current['at']??0)<=$cached['at']) {
+                    $db->set('dns:'.$id,$cached);
+                }
+                return ['dns'=>$cached];
+            };
+            if ($force) { return $refresh(); }
+            return (new AutomationPause($base['data_dir']))->run($refresh)
+                ?? ['dns'=>($cached['domain']??null)===$n['dns']?$cached:[]];
         }
         if ($action==='probe') {
             ensureFleet((bool)$n,'ابتدا تنظیمات را ذخیره کنید.');
@@ -528,14 +549,23 @@ final class FleetPanel {
             }
             if ($action==='reboot-server') {
                 ensureFleet($n && ($d['confirm']??'')===$n['name'],'نام سرور و تأیید ری‌بوت را بررسی کنید.');
+                $paused=(new AutomationPause($base['data_dir']))->paused();
+                $followUp=$paused?' پس از بوت، «بررسی و بازیابی پس از ری‌بوت» را روی همین سرور بزنید.'
+                    :' وضعیت بوت و بازیابی شناورها در پس‌زمینه بررسی می‌شود.';
                 try {
                     (new FleetEngine($db,$api))->manualReboot($id,$n,time());
                 } catch (Throwable $error) {
                     if (!$db->get('reboot:'.$id)) { throw $error; }
                     Diagnostics::write($base,'fleet.manual_reboot_unknown',['node'=>$n['name']]+Diagnostics::error($error));
-                    return ['message'=>'پاسخ هتزنر قطعی نیست. وضعیت بوت در پس‌زمینه بررسی می‌شود.'];
+                    return ['message'=>'پاسخ هتزنر قطعی نیست.'.$followUp];
                 }
-                return ['message'=>'درخواست ری‌بوت ثبت شد. بازیابی شناورها در پس‌زمینه انجام می‌شود.'];
+                return ['message'=>'درخواست ری‌بوت ثبت شد.'.$followUp];
+            }
+            if ($action==='reboot-follow-up') {
+                ensureFleet($n && ($d['confirm']??false)===true && $db->get('reboot:'.$id),'درخواست ری‌بوت در انتظار بررسی نیست.');
+                $pending=(new FleetEngine($db,$api))->reconcileReboot($id,$n,time(),true);
+                return ['message'=>$pending?'بازگشت سرور و شناورها هنوز تأیید نشده است. دوباره بررسی کنید.'
+                    :'بازگشت سرور و شناورها تأیید شد.'];
             }
             if ($action==='repair' && $n) {
                 $st=$db->get('state:'.$id);

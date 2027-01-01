@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__ . '/automation-pause.php';
 require_once __DIR__ . '/live.php';
 require_once __DIR__ . '/bot-ui.php';
 require_once __DIR__ . '/dashboard.php';
@@ -468,7 +469,7 @@ final class App
             $this->alert('patch-' . $domain, "⚠️ پاسخ تغییر DNS برای {$domain} قطعی نیست؛ اجرای بعدی ابتدا وضعیت Cloudflare را تطبیق می‌دهد.");
         }
     }
-    public function tick(?int $clock = null): void
+    public function tick(?int $clock = null, ?AutomationPause $automation = null): void
     {
         $now = $clock ?? time();
         foreach ($this->config['domains'] as $domain) {
@@ -481,6 +482,7 @@ final class App
         // Reconcile pending DNS actions even if monitoring becomes unavailable.
         $dns = [];
         foreach ($this->config['domains'] as $domain) {
+            if ($automation?->paused()) { return; }
             $this->target($domain);
             unset($this->state['targets'][$domain]['rotation_note']);
             try {
@@ -507,6 +509,7 @@ final class App
         }
         $simulated = [];
         foreach ($this->config['domains'] as $domain) {
+            if ($automation?->paused()) { return; }
             if (!empty($this->state['targets'][$domain]['pending']) && isset($dns[$domain])) {
                 $this->reconcile($domain, $dns[$domain], $now, false);
                 $current=$this->state['targets'][$domain]['current_ip'];
@@ -515,7 +518,9 @@ final class App
                 }
             }
         }
+        if ($automation?->paused()) { return; }
         $this->restoreCdnEmergency($dns,$now);
+        if ($automation?->paused()) { return; }
         try { $data = $this->api->monitor(); }
         catch (Throwable $e) {
             foreach ($this->state['targets'] as &$target) { $target['samples'] = []; } unset($target);
@@ -534,6 +539,7 @@ final class App
         $sources = array_column($data['sources'], null, 'id');
         $workers = array_column($data['workers'], null, 'id');
         foreach ($this->config['domains'] as $domain) {
+            if ($automation?->paused()) { return; }
             $this->target($domain); $t =& $this->state['targets'][$domain];
             if (!empty($t['emergency_active']) || ($dns[$domain]['type']??null)==='CNAME') { continue; }
             $matches = array_values(array_filter($data['configs'], fn($c) => ($c['enabled'] ?? false) === true

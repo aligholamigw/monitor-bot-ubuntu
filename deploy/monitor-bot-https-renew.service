@@ -6,4 +6,4 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/certbot renew --quiet --config-dir /etc/monitor-bot-https/acme --work-dir /var/lib/monitor-bot-https-acme --logs-dir /var/log/monitor-bot-https-acme --deploy-hook "/usr/bin/systemctl try-restart monitor-bot-https.service"
+ExecStart=/bin/sh -ec 'exec 9</var/lib/monitor-bot/automation.lock; /usr/bin/flock -s 9; if [ -d /var/lib/monitor-bot/automation-paused ]; then exit 0; fi; exec /usr/bin/certbot renew --quiet --config-dir /etc/monitor-bot-https/acme --work-dir /var/lib/monitor-bot-https-acme --logs-dir /var/log/monitor-bot-https-acme --deploy-hook "/usr/bin/systemctl try-restart monitor-bot-https.service"'

@@ -8,36 +8,41 @@ try {
     $runner = fopen($config['data_dir'] . '/runner.lock', 'c');
     if (!$runner || !flock($runner, LOCK_EX | LOCK_NB)) { exit(0); }
     unset($store, $api);
+    $automation = new AutomationPause($config['data_dir']);
     // One bounded minute slice. Sleep without the state lock, so webhooks can respond.
     $until = microtime(true) + 50;
     do {
         $iteration = microtime(true);
+        if ($automation->paused()) { break; }
         try {
-            [$config, $store, $api] = application(max(0.5, min(32, $until - microtime(true))));
-            $app = new App($config, $store, $api);
-            $now = time();
-            if ($now - ($app->state['last_monitor_poll'] ?? 0) >= 60 || $app->state['live']['needs_monitor']) {
-                $app->state['last_monitor_poll'] = $now;
-                $app->state['live']['needs_monitor'] = false;
-                try { $app->tick($now); }
-                finally {
-                    $state=$app->state;
-                    $targets=[];
-                    foreach ($state['targets'] as $domain=>$target) {
-                        $targets[$domain]=array_intersect_key($target,array_flip(['samples','rotation_note','current_ip','not_before','changed_at','awaiting_health']));
-                        $targets[$domain]['pending']=array_intersect_key($target['pending']??[],array_flip(['old','new','attempts','eligible_until','live_retry_after']));
+            $automation->run(function() use ($automation,$until) {
+                [$config, $store, $api] = application(max(0.5, min(32, $until - microtime(true))));
+                $app = new App($config, $store, $api);
+                $now = time();
+                if ($now - ($app->state['last_monitor_poll'] ?? 0) >= 60 || $app->state['live']['needs_monitor']) {
+                    $app->state['last_monitor_poll'] = $now;
+                    $app->state['live']['needs_monitor'] = false;
+                    try { $app->tick($now,$automation); }
+                    finally {
+                        $state=$app->state;
+                        $targets=[];
+                        foreach ($state['targets'] as $domain=>$target) {
+                            $targets[$domain]=array_intersect_key($target,array_flip(['samples','rotation_note','current_ip','not_before','changed_at','awaiting_health']));
+                            $targets[$domain]['pending']=array_intersect_key($target['pending']??[],array_flip(['old','new','attempts','eligible_until','live_retry_after']));
+                        }
+                        Diagnostics::write($config,'cdn.round',['mode'=>$state['dry_run']?'dry_run':'live','paused'=>$state['paused'],
+                            'threshold'=>$state['threshold'],'operator_policy'=>$config['operator_policy'],'targets'=>$targets,
+                            'connections'=>$state['connection']??[], 'pool'=>array_count_values(array_column($state['pool'],'status')),
+                            'scan_paused'=>$state['scan']['paused'],'manual_paused'=>$state['manual']['paused']]);
                     }
-                    Diagnostics::write($config,'cdn.round',['mode'=>$state['dry_run']?'dry_run':'live','paused'=>$state['paused'],
-                        'threshold'=>$state['threshold'],'operator_policy'=>$config['operator_policy'],'targets'=>$targets,
-                        'connections'=>$state['connection']??[], 'pool'=>array_count_values(array_column($state['pool'],'status')),
-                        'scan_paused'=>$state['scan']['paused'],'manual_paused'=>$state['manual']['paused']]);
                 }
-            }
-            $app->liveStep(time());
-            $app->flush();
+                if (!$automation->paused()) { $app->liveStep(time()); }
+                if ($automation->paused()) { $app->save(); }
+                else { $app->flush(); }
+            });
         } catch (Throwable $e) {
             if ($e->getMessage() !== 'BUSY') { throw $e; }
-        } finally { unset($app, $store, $api); }
+        }
         $sleep = max(0, 10 - (microtime(true) - $iteration));
         if (microtime(true) + $sleep + 0.5 >= $until) { break; }
         if ($sleep > 0) { usleep((int)($sleep * 1000000)); }

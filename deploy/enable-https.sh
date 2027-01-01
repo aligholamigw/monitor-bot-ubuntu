@@ -107,6 +107,7 @@ install -m 0644 "$deploy_dir/../web/router.php" /opt/monitor-bot/web/router.php.
 mv -f -- /opt/monitor-bot/web/router.php.next /opt/monitor-bot/web/router.php
 printf '%s\n' "$origin" >"$private_dir/web-origin"
 install -m 0640 -o root -g monitorbot "$private_dir/web-origin" "$origin_file"
+runuser -u monitorbot -- touch -- /var/lib/monitor-bot/automation.lock
 install -m 0644 "$deploy_dir"/monitor-bot-https{.service,-renew.service,-renew.timer} /etc/systemd/system/
 systemctl daemon-reload
 systemctl restart monitor-bot-https.service

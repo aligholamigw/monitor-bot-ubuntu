@@ -245,7 +245,9 @@ final class ServerInventory
         ensureFleet(($input['confirm']??'')===$token,'مقصد یا فهرست شناورها تغییر کرده است.');
         if ($node) {
             (new FleetEngine($db,$api))->manualReboot($id,$node,time());
-            return ['message'=>'درخواست ثبت شد. بازگشت سرور و شناورها در پایش بررسی می‌شود.'];
+            return ['message'=>'درخواست ری‌بوت ثبت شد.'.((new AutomationPause($db->base['data_dir']))->paused()
+                ?' پس از بوت، «بررسی و بازیابی پس از ری‌بوت» را در جزئیات سرور در بخش پایش بزنید.'
+                :' بازگشت سرور و شناورها در پایش بررسی می‌شود.')];
         }
         $boot=$this->ssh->shellCommand($host,"cat /proc/sys/kernel/random/boot_id\n");
         ensureFleet(preg_match('/^[a-f0-9-]{36}$/D',$boot) && $api->localBootId() && $boot!==$api->localBootId(),'ری‌بوت میزبان پنل مجاز نیست.');

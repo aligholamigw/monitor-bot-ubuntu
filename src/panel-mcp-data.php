@@ -66,7 +66,8 @@ final class PanelMcpData
             $cdn['targets'][$domain]=self::only($target,['current_ip','changed_at','not_before','emergency_active'])
                 +['pending'=>self::only($target['pending']??[],['old','new','at','stage','from_emergency'])];
         }
-        return ['time'=>$now,'nodes'=>$nodes,'cdn'=>$cdn,'live'=>$live,'floating'=>[
+        return ['time'=>$now,'automation'=>(new AutomationPause($base['data_dir']))->status(),
+            'nodes'=>$nodes,'cdn'=>$cdn,'live'=>$live,'floating'=>[
             'scan'=>self::only($scan,['stage','goal','built','done','green','red','review','unknown','published','deleted',
                 'nodeName','loc','next','windowEnds','stopRequested','finishRequested','checks']),
             'lanes'=>$lanes,'verification'=>$verification,'deleting'=>$deleting,

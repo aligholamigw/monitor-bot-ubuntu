@@ -53,6 +53,7 @@ fi
 install -d -m 0755 "$app_dir" "$app_dir/src" "$app_dir/bin" "$app_dir/deploy"
 install -d -m 0750 -o root -g monitorbot "$config_dir"
 install -d -m 0750 -o monitorbot -g monitorbot "$data_dir"
+runuser -u monitorbot -- touch -- "$data_dir/automation.lock"
 if [[ -e "$config_dir/fleet.key" ]]; then panel=1; fi
 if ((panel)); then
     if ! /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sodium") ? 0 : 1);' || ! [[ -x /usr/bin/sshpass && -x /usr/bin/ssh && -x /usr/bin/python3 ]]; then
@@ -155,6 +156,9 @@ if ((panel)); then
     install -m 0644 "$source_dir/src/inventory-collector.sh" "$app_dir/src/"
     install -m 0644 "$source_dir"/deploy/monitor-bot-{fleet,fleet-maintenance,fleet-feed@,pg-observer@,terminal,web}.service /etc/systemd/system/
     install -m 0644 "$source_dir"/deploy/monitor-bot-subscriptions.{service,timer} /etc/systemd/system/
+    if [[ -f /etc/systemd/system/monitor-bot-https-renew.service ]]; then
+        install -m 0644 "$source_dir/deploy/monitor-bot-https-renew.service" /etc/systemd/system/
+    fi
 fi
 systemctl daemon-reload
 systemctl enable --now cron.service

@@ -19,7 +19,7 @@ const pages = {
   cdn: 'مانیتورینگ CDN',
   stock: 'مخزن شناور',
   reports: 'گزارش‌ها',
-  settings: 'اتصال‌ها',
+  settings: 'تنظیمات',
 };
 const paths = {
   servers: 'M3 5h18v6H3z M3 15h18v6H3z M6 8h2 M6 18h2',
@@ -223,6 +223,11 @@ function nodeIssue(id,n) {
   return '';
 }
 function dashboardPulse(issues) {
+  if (automationStopped()) {
+    return '<section class="pulse-banner attention"><span>'+icon('signal')+'</span><div><h2>'+
+      automationLabels[data.automation]+'</h2><small>آمار زیر از آخرین بررسی است.</small></div>'+
+      btn('تنظیمات','settings')+'</section>';
+  }
   const cdn=data.cdn, domains=Object.entries(cdn.targets);
   const uncertain=domains.filter(([,t])=>!t.current_ip || cdnSamples(t).some(x=>x.state!=='ok'));
   const paused=entries().filter(([,n])=>n.mode==='paused').length;
@@ -1007,9 +1012,22 @@ function input(name, title, value = '', type = 'text', placeholder = '') {
 }
 const secret = (k, title, c = cfg) =>
   input(k, title, '', 'password', c[k] ? 'ثبت شده • خالی بگذارید تا حفظ شود' : '');
+const automationLabels={running:'عملیات خودکار فعال',stopping:'در حال توقف عملیات خودکار',paused:'عملیات خودکار متوقف'};
+function automationStopped() {
+  return ['stopping','paused'].includes(data?.automation);
+}
+function automationControl() {
+  const status=data.automation || 'running';
+  return automationStopped()
+    ? tag(automationLabels[status],'warn')+(status==='paused'?btn('فعال‌سازی دوباره','automation-set','resume','primary'):'')
+    : tag(automationLabels.running,'good')+btn('توقف همهٔ عملیات خودکار','automation-set','pause','danger');
+}
 function settings() {
   const zones = [...new Set([...entries().map(([, n]) => n.zone), ...Object.keys(cfg.zones), ''])];
   return (
+    card('عملیات خودکار پنل',
+      '<p>توقف شامل پایش، اسکن‌ها، تغییر DNS و IP، بازیابی سرورها و تمدید خودکار گواهی پنل است. فرمان‌های دستی مثل ری‌بوت در دسترس می‌مانند. صف‌ها تا فعال‌سازی دوباره منتظر می‌مانند.</p>',
+      '<div class="row" id="automation-control" aria-live="polite">'+automationControl()+'</div>')+
     card('دسترسی موقت برای بررسی',
       '<p>نمای فقط‌خواندنی شبکه‌ها، ترافیک و آخرین بازیابی‌ها را برای بررسی قبل از آپدیت به اشتراک بگذارید.</p>',
       btn('مدیریت لینک بررسی','review-access'))+
@@ -1226,7 +1244,7 @@ function info(id) {
  ${s.pasarguard?.swap ? '<p>Swap • ' +
     esc(({managed_swap:'فعال', existing_swap:'از قبل فعال', failed:'ناموفق'})[s.pasarguard.swap.result] || '—') +
     (s.pasarguard.swap.error ? ' • ' + esc(s.pasarguard.swap.error) : '') + '</p>' : ''}
- ${j.reboot ? '<p class="tip">در انتظار بازگشت سرور و ثبت دوبارهٔ شناورها</p>' : ''}
+ ${j.reboot ? '<p class="tip">در انتظار بازگشت سرور و ثبت دوبارهٔ شناورها</p>'+btn('بررسی و بازیابی پس از ری‌بوت','reboot-follow-up',id) : ''}
  ${s.repairError ? '<p class="alert">بازیابی • ' + esc(s.repairError) + '</p>' : ''}
  ${s.floating_sync?.at ? '<p>شناورهای ثبت‌شده برای بوت • ' + num(s.floating_sync.assigned?.length || 0) +
     ' · ' + date(s.floating_sync.at) + '</p>' : ''}
@@ -1247,14 +1265,11 @@ function render() {
   if (lastView!==page) $('#nav').innerHTML = Object.entries(pages)
     .map(
       ([k, s]) =>
-        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', switches:'سوئیچ', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'اتصال‌ها' }[k]}</b></button>`,
+        `<button class="${page === k ? 'on' : ''}" aria-label="${s}" data-do="${k}">${icon(k)}<span>${s}</span><b>${{ servers: 'پایش', hosts: 'سرورها', switches:'سوئیچ', cdn: 'CDN', stock: 'مخزن', reports: 'گزارش', settings: 'تنظیمات' }[k]}</b></button>`,
     )
     .join('');
   $('#title').textContent = pages[page];
-  $('#beat').innerHTML = page === 'hosts' ? '' :
-    data.time - data.beat < 90
-      ? tag('فعال • ' + date(data.beat, false), 'good')
-      : tag('پایش سرور به‌روز نیست', 'warn');
+  renderAutomationBadge();
   const content=$('#content');
   const html={ servers, hosts: inventoryPage, switches:serverSwitches, cdn, stock, reports, settings }[page]();
   const polling=['stock','cdn','servers'].includes(page);
@@ -1273,6 +1288,12 @@ function render() {
   } else content.innerHTML=html;
   lastView=page;
   lastMarkup=polling?html:'';
+}
+function renderAutomationBadge() {
+  $('#beat').innerHTML = automationStopped() ? tag(automationLabels[data.automation],'warn') : page === 'hosts' ? '' :
+    data.time - data.beat < 90
+      ? tag('فعال • ' + date(data.beat, false), 'good')
+      : tag('پایش سرور به‌روز نیست', 'warn');
 }
 async function load(enter = false) {
   const ticket = ++seq;
@@ -1336,6 +1357,17 @@ document.addEventListener('click', (e) => {
     if (op.startsWith('inventory-')) { await hostAction(op,id); return; }
     if (op.startsWith('telemetry-')) { await telemetryAction(op,id); return; }
     switch (op) {
+      case 'automation-set': {
+        const paused=id==='pause';
+        if (confirm(paused?'همهٔ عملیات خودکار پنل متوقف شوند؟':'عملیات خودکار و پردازش صف‌ها دوباره فعال شوند؟')) {
+          const result=await api(op,{paused});
+          data.automation=result.automation;
+          renderAutomationBadge();
+          if ($('#automation-control')) $('#automation-control').innerHTML=automationControl();
+          toast(result.message);
+        }
+        break;
+      }
       case 'server-switch-options':
         serverSwitchForm(id,await api(op,{id}));
         break;
@@ -1485,13 +1517,19 @@ document.addEventListener('click', (e) => {
         break;
       case 'server-actions':
         dialog('عملیات ' + ltr(cfg.nodes[id].name),
-          '<p>با ری‌بوت، کل سرور راه‌اندازی می‌شود و ربات شناورها را دوباره بررسی می‌کند.</p><div class="actions">' +
+          '<p>'+ (automationStopped()?'بعد از بوت، بازیابی شناورها را از جزئیات همین سرور اجرا کنید.'
+            :'با ری‌بوت، کل سرور راه‌اندازی می‌شود و ربات شناورها را دوباره بررسی می‌کند.')+'</p><div class="actions">' +
           (cfg.nodes[id].edge ? btn('ری‌استارت HAProxy', 'restart-haproxy', id) : '') +
           btn('Reboot Server', 'reboot-server', id, 'danger') + '</div>');
         break;
       case 'reboot-server':
         if (confirm('کل سرور ' + cfg.nodes[id].name + ' ری‌بوت شود؟ اتصال‌های جاری قطع می‌شوند.')) {
           await act(op, { id, confirm: cfg.nodes[id].name });
+        }
+        break;
+      case 'reboot-follow-up':
+        if (confirm('وضعیت بوت بررسی و شناورهای همین سرور در صورت نیاز بازیابی شوند؟')) {
+          await act(op,{id,confirm:true});
         }
         break;
       case 'diagnostics-download': {
@@ -1832,6 +1870,15 @@ safe(async () => {
 });
 let lastDisplayPoll = 0;
 setInterval(() => {
+  if (csrf && !document.hidden && !busy && page==='settings' && $('#automation-control')) {
+    api('automation-status').then(result=>{
+      if (busy || page!=='settings' || !$('#automation-control') || result.automation===data.automation) return;
+      data.automation=result.automation;
+      renderAutomationBadge();
+      $('#automation-control').innerHTML=automationControl();
+    }).catch(()=>{});
+    return;
+  }
   if (
     csrf &&
     !document.hidden &&

@@ -67,9 +67,10 @@ final class FleetCatalog
         } finally { fclose($lock); }
     }
 
-    public function refreshDue(int $now): void
+    public function refreshDue(int $now,?AutomationPause $automation=null): void
     {
         foreach (['p1','p2'] as $panel) {
+            if ($automation?->paused()) { return; }
             $sub=$this->read($panel);
             $status=$this->db->get('subscription-status:'.$panel);
             if (empty($sub['url']) || ($sub['at']??0)+86400>$now || ($status['attempt']??0)+3600>$now) { continue; }

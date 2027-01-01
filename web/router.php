@@ -158,7 +158,9 @@ try {
     }
     if ($action==='telemetry-nodes') {
         $observer=new PasarGuardObserver($db);
-        if (($d['visible']??false)===true) { $observer->noteViewer(time()); }
+        if (($d['visible']??false)===true && !(new AutomationPause($config['data_dir']))->paused()) {
+            $observer->noteViewer(time());
+        }
         $panels=$observer->view();
         $edges=[];
         foreach ($db->settings()['nodes'] as $id=>$node) {
@@ -174,6 +176,11 @@ try {
         respond((new ServerTelemetry($db))->history($key,(int)($d['from']??0),(int)($d['until']??0),time(),($d['compare']??false)===true));
     }
     if (str_starts_with($action,'inventory-') || str_starts_with($action,'terminal-')) {
+        if ($action==='inventory-sample' && ($d['manual']??false)!==true) {
+            respond((new AutomationPause($config['data_dir']))->run(
+                fn()=>(new ServerInventory($db))->run($action,$d,$terminalOwner))
+                ?? ['samples'=>[],'automationPaused'=>true]);
+        }
         respond((new ServerInventory($db))->run($action,$d,$terminalOwner));
     }
     if ($action==='diagnostics-download') {

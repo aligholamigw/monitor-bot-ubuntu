@@ -12,6 +12,7 @@ if (($config['telegram_mode'] ?? '') !== 'polling') {
 $lock = fopen($config['data_dir'] . '/poll.lock', 'c');
 if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) { exit(0); }
 unset($store);
+$automation = new AutomationPause($config['data_dir']);
 
 // Keep the offset in memory. App::command records each admin update durably.
 // Telegram retries unconfirmed updates after restarts, and the App deduplicates them.
@@ -23,7 +24,8 @@ while (true) {
         $request = ['limit' => 15, 'timeout' => 6, 'allowed_updates' => ['message', 'callback_query']];
         // After a week of inactivity Telegram may start a different update ID sequence.
         if ($offset !== null && time() - $lastUpdate < 6 * 86400) { $request['offset'] = $offset; }
-        $response = (new Network($config, 12))->telegram('getUpdates', $request);
+        $response = $automation->run(fn()=>(new Network($config, 12))->telegram('getUpdates', $request));
+        if ($response === null) { sleep(2); continue; }
         $updates = $response['result'] ?? null;
         if (!is_array($updates)) { throw new RuntimeException('Invalid Telegram updates response.'); }
         if ($lastError !== null) {
@@ -32,17 +34,17 @@ while (true) {
         }
         foreach ($updates as $update) {
             if (!is_array($update) || !is_int($update['update_id'] ?? null)) { continue; }
-            try {
+            $processed=$automation->run(function() use (&$config,$update) {
                 if (isset($config['fleet_key'])) { [$config]=application(); }
                 $store = new Store($config['data_dir']);
                 $app = new App($config, $store, new Network($config, 30));
                 $app->command($update);
                 $app->flush();
-                $offset = $update['update_id'] + 1;
-                $lastUpdate = time();
-            } finally {
-                unset($app, $store);
-            }
+                return true;
+            });
+            if (!$processed) { break; }
+            $offset = $update['update_id'] + 1;
+            $lastUpdate = time();
         }
     } catch (Throwable $error) {
         // A cron-held lock is temporary. Preserve the offset for the unprocessed update.

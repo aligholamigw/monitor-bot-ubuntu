@@ -313,6 +313,7 @@ trait FleetFloatVerification
         $keys=empty($this->api->base['backup_monitor_url'])?[self::VERIFY_KEYS[0]]:self::VERIFY_KEYS;
         $active=self::activeVerifications($db);
         foreach ($active as $key=>$run) {
+            if ($this->automation?->paused()) { return; }
             $this->verification=$key;
             try { $this->advanceItem($run,$now); }
             finally { $this->verification=null; }
@@ -320,11 +321,13 @@ trait FleetFloatVerification
         $active=self::activeVerifications($db);
         $available=array_values(array_diff($keys,array_keys($active)));
         $inventory=null;
+        if ($this->automation?->paused()) { return; }
         $this->drainVerificationInbox($now,count($keys)+1,$inventory);
         if (!$available) { return; }
         $queue=$db->get('float-verification-queue');
         $attempts=count($keys)+1;
         foreach ($queue as $fid=>$request) {
+            if ($this->automation?->paused()) { return; }
             if ($request['next']>$now) { continue; }
             if (!$available || $attempts--<=0) { break; }
             try {

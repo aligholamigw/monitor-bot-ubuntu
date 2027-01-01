@@ -6,4 +6,5 @@ umask(0077);
 [$base]=application();
 $db=new FleetStore($base);
 $db->seedFilteredFloatHistory();
-(new FleetCatalog($db))->refreshDue(time());
+$automation=new AutomationPause($base['data_dir']);
+$automation->run(fn()=>(new FleetCatalog($db))->refreshDue(time(),$automation));

@@ -402,21 +402,28 @@ trait FleetRecovery
     {
         $active=false;
         foreach ($this->api->cfg['nodes'] as $id=>$n) {
+            if ($this->automation?->paused()) { break; }
             if (!$this->db->get('reboot:'.$id)) { continue; }
             $active=true;
-            $st=$this->db->get('state:'.$id);
-            $this->finishReboot($id,$n,$st,$now);
-            $this->db->set('state:'.$id,$st);
+            $this->reconcileReboot($id,$n,$now);
         }
         return $active;
     }
 
-    private function finishReboot(string $id, array $n, array &$st, int $now): bool
+    public function reconcileReboot(string $id,array $n,int $now,bool $manual=false): bool
+    {
+        $st=$this->db->get('state:'.$id);
+        $this->finishReboot($id,$n,$st,$now,$manual);
+        $this->db->set('state:'.$id,$st);
+        return (bool)$this->db->get('reboot:'.$id);
+    }
+
+    private function finishReboot(string $id, array $n, array &$st, int $now,bool $manual): bool
     {
         $job=$this->db->get('reboot:'.$id);
         if (!$job) { return false; }
         if ($now<$job['next']) { return true; }
-        if ($now-$job['at']>=900) {
+        if (!$manual && $now-$job['at']>=900) {
             $this->db->set('reboot:'.$id,[]);
             $this->db->event($n['name'],'reboot-timeout','تا ۱۵ دقیقه بازگشت سرور و شناورها تأیید نشد. بررسی دستی لازم است.');
             return false;

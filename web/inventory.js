@@ -178,7 +178,7 @@ function stopHostReads() {
   hostView.pending.clear();
 }
 
-async function refreshHosts(ids = sampledHosts().map((host)=>host.id)) {
+async function refreshHosts(ids = sampledHosts().map((host)=>host.id),manual=false) {
   if (!hostIsVisible() || !ids.length || hostView.drag) return;
   stopHostReads();
   const ticket=hostView.ticket;
@@ -191,8 +191,9 @@ async function refreshHosts(ids = sampledHosts().map((host)=>host.id)) {
     for (let i=0;i<ids.length && hostIsVisible() && ticket===hostView.ticket;i+=4) {
       const batch=ids.slice(i,i+4);
       try {
-        const response=await api('inventory-sample',{ids:batch},controller.signal);
+        const response=await api('inventory-sample',{ids:batch,manual},controller.signal);
         if (ticket!==hostView.ticket || !hostIsVisible()) return;
+        if (response.automationPaused) return;
         for (const id of batch) {
           const sample=response.samples[id];
           if (sample && !sample.error) {
@@ -380,7 +381,7 @@ async function hostAction(op,id) {
     case 'inventory-link': return linkHost(host,await api('inventory-catalog'));
     case 'inventory-add': return hostWizard();
     case 'inventory-back': return hostWizard(hostProof?.host);
-    case 'inventory-one': refreshHosts([id]); return;
+    case 'inventory-one': refreshHosts([id],true); return;
     case 'inventory-history': return showTelemetry('ssh:'+id,host?.name||'سرور');
     case 'inventory-prev':
     case 'inventory-next':

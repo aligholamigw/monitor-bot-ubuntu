@@ -18,7 +18,7 @@ final class FleetFloatScan
         'node','nodeName','entry','identity','directOnly','provisionedSid'];
     private ?string $lane=null;
 
-    public function __construct(private FleetStore $db,private FleetApi $api) {}
+    public function __construct(private FleetStore $db,private FleetApi $api,private ?AutomationPause $automation=null) {}
 
     public static function checks(mixed $checks): array
     {
@@ -326,6 +326,7 @@ final class FleetFloatScan
         $idle=!isset($run['stage']) || $run['stage']==='done';
         $width=empty($this->api->base['backup_monitor_url'])?1:count(self::LIVE_SLOTS);
         foreach ($requests as $fid=>$request) {
+            if ($this->automation?->paused()) { break; }
             if ($request['next']>$now) { continue; }
             if (!$idle && (($run['retest']??null)===(int)$fid
                 || in_array((int)$fid,array_column($run['lanes']??[],'fid'),true))) {
@@ -1229,6 +1230,7 @@ final class FleetFloatScan
     private function advanceLanes(array $batch,int $now): array
     {
         foreach (array_keys($batch['lanes']) as $lane) {
+            if ($this->automation?->paused()) { break; }
             $batch=$this->db->get('float-scan');
             $this->lane=$lane;
             $candidate=array_replace($batch,$batch['lanes'][$lane]);
@@ -1242,6 +1244,7 @@ final class FleetFloatScan
     private function advanceBatch(array $batch,int $now): void
     {
         $batch=$this->advanceLanes($batch,$now);
+        if ($this->automation?->paused()) { return; }
         $reason=match(true) {
             !empty($batch['finishRequested'])=>'finalized',
             !empty($batch['stopRequested'])=>'stopped',
@@ -1290,6 +1293,7 @@ final class FleetFloatScan
         }
         $this->db->set('float-scan-capacity',[]);
         for ($i=0;$i<min($count,$free);$i++) {
+            if ($this->automation?->paused()) { break; }
             $name='mbscan-'.bin2hex(random_bytes(12));
             $batch['lanes'][$name]=['stage'=>'creating','name'=>$name,'createdAt'=>$now,'next'=>$now+4,'deadline'=>$now+300];
             $batch['windowEnds']??=$now+self::WINDOW_SECONDS;
@@ -1313,13 +1317,15 @@ final class FleetFloatScan
     public function advance(int $now): void
     {
         $this->reconcileFreeDeletions($now);
+        if ($this->automation?->paused()) { return; }
         $this->advanceVerification($now);
+        if ($this->automation?->paused()) { return; }
         $run=$this->processRequests($this->db->get('float-scan'),$now);
         if (($run['stage']??'')==='scanning') { $this->advanceBatch($run,$now); return; }
         if (in_array($run['stage']??null,['batch-publish','batch-publishing'],true) && !empty($run['lanes'])) {
             $run=$this->advanceLanes($run,$now);
         }
-        $this->advanceItem($run,$now);
+        if (!$this->automation?->paused()) { $this->advanceItem($run,$now); }
     }
 
     private function advanceItem(array $run,int $now): void

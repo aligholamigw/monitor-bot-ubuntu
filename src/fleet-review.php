@@ -5,7 +5,7 @@ require_once __DIR__.'/fleet-catalog.php';
 /** The maintenance worker owns the queue. The shared Live scheduler only publishes results. */
 final class FleetReview
 {
-    public function __construct(private FleetStore $db,private FleetApi $api) {}
+    public function __construct(private FleetStore $db,private FleetApi $api,private ?AutomationPause $automation=null) {}
 
     public static function verdict(LiveVerdict $verdict,array $job): string
     {
@@ -354,12 +354,14 @@ final class FleetReview
         $slot=$db->get('review-slot');
         $used=$db->get('used');
         foreach ($links as $host=>$link) {
+            if ($this->automation?->paused()) { break; }
             $id=$link['node']; $node=$cfg['nodes'][$id]??null;
             if (!$node || $link['policy']==='off') { continue; }
             $state=$db->get('state:'.$id);
             $entry=$this->matched($link,$node,$state,$now);
             if (!$entry) { continue; }
             foreach ($inv['floats'] as $f) {
+                if ($this->automation?->paused()) { break 2; }
                 $fid=$f['id']; $ip=$f['ip'];
                 if ($f['server']!==$node['serverId'] || $f['blocked'] || $cfg['prefix']==='' || !str_starts_with($f['name'],$cfg['prefix'])) { continue; }
                 $old=$db->get('retired:'.$ip);

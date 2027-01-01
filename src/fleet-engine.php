@@ -18,7 +18,7 @@ final class FleetEngine {
         'after_rotation'=>'پس از تعویض شناور، قطعی ادامه داشت. درخواست یک ری‌بوت و بازیابی شناورها ثبت شد.',
         'after_outage_repair'=>'اختلال بعد از ترمیم سرویس ادامه دارد. درخواست ری‌بوت ثبت شد.',
     ];
-    public function __construct(public FleetStore $db,public FleetApi $api) {}
+    public function __construct(public FleetStore $db,public FleetApi $api,private ?AutomationPause $automation=null) {}
     public static function domainAwaiting(array $n,array $st): bool {
         return !empty($n['domainPending']) && ($st['domain_verified']??null)!==$n['domainPending'];
     }
@@ -281,6 +281,7 @@ final class FleetEngine {
         $db=$this->db;
         $this->watchReboots($now);
         foreach($this->api->cfg['nodes'] as $id=>$n) {
+            if ($this->automation?->paused()) { return; }
             $st=$db->get('state:'.$id); $previous=$st['error']??'';
             $job=$db->get('job:'.$id);
             $before=$st['streak']??0;

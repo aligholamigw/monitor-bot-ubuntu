@@ -347,6 +347,35 @@ $blocked=false;
 try { $engine->manualReboot('demo',$n,$now+1); } catch(FleetError) { $blocked=true; }
 checkFleet($blocked && $db->get('reboot:demo')['next']===$now+5,'direct server manual reboot schedules immediate recovery watcher');
 $db->set('reboot:demo',[]);
+$db->set('state:demo',[]);
+$pause=new AutomationPause($dir);
+$pausePanel=new FleetPanel($db,$api);
+checkFleet($pausePanel->run('automation-status',[])['automation']==='running','an existing installation starts with automation enabled');
+$pause->run(function() use ($pausePanel) {
+    checkFleet($pausePanel->run('automation-set',['paused'=>true])['automation']==='stopping',
+        'pause accounts for admitted work before reporting that it stopped');
+});
+checkFleet((new AutomationPause($dir))->status()==='paused' && $pause->run(fn()=>throw new RuntimeException('admitted paused task'))===null,
+    'a new process cannot admit work while paused');
+$db->set('dns:demo',['domain'=>$n['dns'],'ip'=>'1.1.1.3','at'=>1]);
+checkFleet($pausePanel->run('stock-dns',['id'=>'demo'])['dns']['ip']==='1.1.1.3'
+    && $pausePanel->run('stock-dns',['id'=>'demo','force'=>true])['dns']['ip']===$api->ip,
+    'automatic DNS reads use cache during pause and explicit refresh is allowed');
+$rebootsBefore=$api->reboots;
+$pausePanel->run('reboot-server',['id'=>'demo','revision'=>$db->settings()['revision'],'confirm'=>$n['name']]);
+checkFleet($api->reboots===$rebootsBefore+1 && $db->get('reboot:demo'),'the pause still allows an explicit reboot');
+$reboot=$db->get('reboot:demo');
+$reboot['at']=time()-1800;
+$reboot['next']=time()-1;
+$db->set('reboot:demo',$reboot);
+$api->boot='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+(new FleetEngine($db,$api,$pause))->watchReboots(time());
+checkFleet((bool)$db->get('reboot:demo'),'a paused automatic reboot watcher cannot advance the reboot');
+$pausePanel->run('reboot-follow-up',['id'=>'demo','revision'=>$db->settings()['revision'],'confirm'=>true]);
+checkFleet(!$db->get('reboot:demo') && $api->reboots===$rebootsBefore+1,'the explicit follow-up restores the rebooted server without another reboot');
+checkFleet($pausePanel->run('automation-set',['paused'=>false])['automation']==='running'
+    && $pause->run(fn()=>true)===true,'resuming reopens the worker gate');
+unset($pausePanel);
 $n=$node;
 $n['edge']=true;
 $api=new DemoApi($c,$base);
